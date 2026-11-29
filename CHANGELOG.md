@@ -5,6 +5,13 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.22.3] - 2026-11-29
+
+- **`mutest` runs a workspace with more than 128 test binaries.** mutest writes one progress
+  journal for each test binary, and chock gave up at the 129th: "too many mutation progress
+  files". The limit now counts only the journals still open; a journal with its terminal row read
+  frees its place and its file handle, and a byte written after that row still stops the run.
+
 ## [0.22.2] - 2026-11-26
 
 - **`dead` takes each method of a proofhouse `#[design]` block as reached,** as it takes a

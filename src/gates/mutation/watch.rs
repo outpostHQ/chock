@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use super::progress::{FILE_LIMIT, LINE_LIMIT, Progress, hex_id};
 
+/// The most journals open at once: mutest writes one for each test binary, and a journal with its
+/// terminal row read holds no file handle and frees its place, so a workspace may have more.
 const FILES_LIMIT: usize = 128;
 // O_NOFOLLOW refuses a symlink planted at a journal's path and O_NONBLOCK a FIFO swapped in for it.
 // Linux numbers them per architecture, and a wrong number drops the guard without an error.
@@ -52,7 +54,8 @@ pub(crate) struct Watch {
 }
 
 struct Journal {
-    file: File,
+    /// `None` once the terminal row is read: a finished journal is checked by its size alone.
+    file: Option<File>,
     identity: (u64, u64),
     read: u64,
     partial: Vec<u8>,
@@ -126,13 +129,9 @@ impl Watch {
                 .into_string()
                 .map_err(|_| "non-UTF-8 mutation progress filename")?;
             let (pid, instance) = journal_name(&name, &self.nonce)?;
-            if seen.len() >= FILES_LIMIT {
-                return Err("too many mutation progress files".to_string());
-            }
             seen.push(name.clone());
             if !self.files.contains_key(&name) {
-                let journal = Journal::open(&entry.path(), &self.nonce)?;
-                self.files.insert(name.clone(), journal);
+                self.admit(&entry.path(), &name)?;
             }
             let journal = self
                 .files
@@ -155,6 +154,19 @@ impl Watch {
         if self.files.keys().any(|name| !seen.contains(name)) {
             return Err("mutation progress file was removed during execution".to_string());
         }
+        Ok(())
+    }
+
+    /// Opens the new journal at `path`, unless `FILES_LIMIT` journals are open already.
+    fn admit(&mut self, path: &Path, name: &str) -> Result<(), String> {
+        let open = self.files.values().filter(|it| it.file.is_some()).count();
+        if open >= FILES_LIMIT {
+            return Err(format!(
+                "too many mutation progress files: {open} test binaries run at once"
+            ));
+        }
+        let journal = Journal::open(path, &self.nonce)?;
+        self.files.insert(name.to_string(), journal);
         Ok(())
     }
 
@@ -228,7 +240,7 @@ impl Journal {
             return Err("mutation progress must be an owner-only regular file".to_string());
         }
         Ok(Self {
-            file,
+            file: Some(file),
             identity: identity(&metadata),
             read: 0,
             partial: Vec::new(),
@@ -251,10 +263,12 @@ impl Journal {
                 "mutation progress was replaced, truncated, or exceeded its bound".to_string(),
             );
         }
+        let Some(file) = self.file.as_mut() else {
+            return self.unchanged_since_its_end(metadata.len());
+        };
         let remaining = metadata.len() - self.read;
         let mut bytes = Vec::new();
-        self.file
-            .by_ref()
+        file.by_ref()
             .take(remaining)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
@@ -273,7 +287,24 @@ impl Journal {
                 }
             }
         }
+        self.release();
         Ok(())
+    }
+
+    /// Closes the file once its terminal row is read whole: mutest writes nothing after it, so a
+    /// size check is all the watch needs, and many test binaries keep few handles open.
+    fn release(&mut self) {
+        if self.progress.ended() && self.partial.is_empty() {
+            self.file = None;
+        }
+    }
+
+    /// A finished journal ends at its terminal row, so one byte more is a write after the end.
+    fn unchanged_since_its_end(&self, len: u64) -> Result<(), String> {
+        if len == self.read {
+            return Ok(());
+        }
+        Err("mutation progress grew after its terminal row".to_string())
     }
 }
 
@@ -349,8 +380,11 @@ mod tests {
     }
 
     fn append(watch: &Watch, file: &Path, seq: u64, event: &str, fields: Value) {
+        // The instance the journal's name carries, as each harness of a run writes its own.
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        let instance = name.rsplit('-').next().unwrap();
         let mut row = json!({"schema":"mutest-progress","version":1,"event":event,
-            "nonce":watch.nonce,"instance_id":INSTANCE,"seq":seq,"elapsed_ms":0});
+            "nonce":watch.nonce,"instance_id":instance,"seq":seq,"elapsed_ms":0});
         row.as_object_mut()
             .unwrap()
             .extend(serde_json::from_value::<serde_json::Map<String, Value>>(fields).unwrap());
@@ -547,7 +581,12 @@ mod tests {
         let writer = OpenOptions::new().write(true).open(&file).unwrap();
         writer.set_len(FILE_LIMIT).unwrap();
         // Model an already consumed prefix without allocating or reading 64 MiB.
-        journal.file.seek(SeekFrom::End(0)).unwrap();
+        journal
+            .file
+            .as_mut()
+            .unwrap()
+            .seek(SeekFrom::End(0))
+            .unwrap();
         journal.read = FILE_LIMIT;
         assert_eq!(journal.update(&file, Instant::now()), Ok(()));
         writer.set_len(FILE_LIMIT + 1).unwrap();
@@ -782,6 +821,46 @@ mod tests {
         );
     }
 
+    /// One harness's whole journal, as mutest writes it for a test binary that it ran to the end.
+    fn finished(watch: &Watch, file: &Path) {
+        header(watch, file);
+        append(watch, file, 1, "phase", json!({"phase":"evaluation"}));
+        let end = json!({"status":"completed","exit_code":0});
+        append(watch, file, 2, "terminal", end);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
+    fn a_run_has_more_finished_test_binaries_than_journals_open_at_once() {
+        let (_root, mut watch, _) = setup();
+        let pid = std::process::id();
+        let mut names = Vec::new();
+        for i in 0..=FILES_LIMIT {
+            let name = format!("{}-{pid}-{i:032x}.jsonl", watch.nonce);
+            finished(&watch, &watch.directory.join(&name));
+            names.push(name);
+        }
+        assert_eq!(watch.poll(), Ok(()));
+        assert_eq!(
+            watch.files.keys().collect::<Vec<_>>(),
+            Vec::from_iter(&names)
+        );
+        assert!(watch.files.values().all(|it| it.file.is_none()));
+        assert_eq!(watch.complete(), Ok(()));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
+    fn a_finished_journal_takes_no_byte_after_its_terminal_row() {
+        let (_root, mut watch, file) = setup();
+        finished(&watch, &file);
+        assert_eq!(watch.poll(), Ok(()));
+        assert_eq!(watch.poll(), Ok(()));
+        append(&watch, &file, 3, "phase", json!({"phase":"evaluation"}));
+        let grown = Err("mutation progress grew after its terminal row".into());
+        assert_eq!(watch.poll(), grown);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
     fn too_many_journals_and_overlong_records_are_refused() {
@@ -797,7 +876,9 @@ mod tests {
                 .open(file)
                 .unwrap();
         }
-        assert_eq!(watch.poll(), Err("too many mutation progress files".into()));
+        let refused =
+            format!("too many mutation progress files: {FILES_LIMIT} test binaries run at once");
+        assert_eq!(watch.poll(), Err(refused));
         let (_other, watch, file) = setup();
         let mut out = OpenOptions::new()
             .create_new(true)

@@ -373,6 +373,11 @@ impl Progress {
         Ok(())
     }
 
+    /// Whether the terminal row is read: mutest writes nothing after it.
+    pub(crate) fn ended(&self) -> bool {
+        self.terminal
+    }
+
     pub(crate) fn complete(&self) -> Result<(), String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
