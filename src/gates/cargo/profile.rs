@@ -547,16 +547,16 @@ fn collect(metadata: &Metadata, floor: Floor) -> Result<Sources, String> {
 fn at_root(root: &Path, floor: Floor) -> Result<Sources, String> {
     Ok(Sources {
         root: slurp(&root.join(MANIFEST))?,
-        config: cargo_config(root)?,
-        clippy: floor::clippy_file(root)?,
+        config: first_of(root, [".cargo/config.toml", ".cargo/config"])?,
+        clippy: first_of(root, [".clippy.toml", "clippy.toml"])?,
         floor,
         ..Sources::default()
     })
 }
 
-/// The root's cargo config: `config.toml` first, then the older name without an extension.
-fn cargo_config(root: &Path) -> Result<Option<(String, String)>, String> {
-    for name in [".cargo/config.toml", ".cargo/config"] {
+/// The first of `names` that is a file, and its text: each tool reads its own names in that order.
+fn first_of(root: &Path, names: [&str; 2]) -> Result<Option<(String, String)>, String> {
+    for name in names {
         let path = root.join(name);
         if path.is_file() {
             return Ok(Some((name.to_string(), slurp(&path)?)));

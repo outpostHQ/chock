@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use crate::exec;
 use crate::gates::metrics::prodlines;
+use crate::gates::outpost::Tested;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
@@ -31,9 +32,6 @@ fn judged(ctx: &Ctx, out: &exec::Output) -> Result<Measurement, String> {
     let code = prodlines::TestCode::of(ctx)?;
     read_scan(out, &|file, line| code.holds(file, line))
 }
-
-/// Whether only tests build a line of a file: the file and its 1-based line.
-type Tested<'a> = &'a dyn Fn(&str, usize) -> bool;
 
 #[derive(Deserialize)]
 struct Scan {

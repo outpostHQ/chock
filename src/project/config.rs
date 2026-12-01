@@ -360,14 +360,7 @@ impl Stage {
 impl Versioned for Config {
     const SCHEMA: u32 = SCHEMA;
     const FILE: &'static str = FILE;
-
-    fn version(&self) -> u32 {
-        self.version
-    }
-
-    fn describe() -> &'static str {
-        "a chock config"
-    }
+    const IS: &'static str = "a chock config";
 }
 
 impl Config {

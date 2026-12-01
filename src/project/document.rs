@@ -15,11 +15,14 @@ pub trait Versioned: DeserializeOwned {
     /// Where it lives, relative to the project root.
     const FILE: &'static str;
 
-    /// The version the parsed document declares.
-    fn version(&self) -> u32;
-
     /// What the document is, for a message a reader can act on.
-    fn describe() -> &'static str;
+    const IS: &'static str;
+}
+
+/// The version a document declares, whatever it holds beside it.
+#[derive(serde::Deserialize)]
+struct Declared {
+    version: u32,
 }
 
 /// Why a document could not be read.
@@ -38,7 +41,7 @@ pub enum Error {
         path: String,
         /// What the parser said.
         reason: String,
-        /// What the document is, as `Versioned::describe` says it.
+        /// What the document is, as `Versioned::IS` says it.
         expected: &'static str,
     },
     /// Written by a chock whose format this one predates, so its numbers may not mean the same.
@@ -82,15 +85,17 @@ pub fn schema_url(document: &str, version: u32) -> String {
 /// # Errors
 /// When the text is not the document, or a later chock wrote it.
 pub fn parse<T: Versioned>(text: &str, path: &str) -> Result<T, Error> {
-    let parsed: T = serde_json::from_str(text).map_err(|e| Error::Unparsable {
+    let unparsable = |e: serde_json::Error| Error::Unparsable {
         path: path.to_string(),
         reason: e.to_string(),
-        expected: T::describe(),
-    })?;
-    if parsed.version() > T::SCHEMA {
+        expected: T::IS,
+    };
+    let parsed: T = serde_json::from_str(text).map_err(unparsable)?;
+    let Declared { version } = serde_json::from_str(text).map_err(unparsable)?;
+    if version > T::SCHEMA {
         return Err(Error::FromTheFuture {
             path: path.to_string(),
-            found: parsed.version(),
+            found: version,
             reads: T::SCHEMA,
         });
     }
@@ -111,6 +116,13 @@ pub fn read<T: Versioned>(root: &Path) -> Result<Option<T>, Error> {
             reason: e.to_string(),
         }),
     }
+}
+
+/// Nanoseconds since the epoch, so a crashed run's file under a reused pid is never in the way.
+pub(crate) fn stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or_default(|since| since.as_nanos())
 }
 
 /// Refuses a relative path: every path chock writes hangs off an absolute project root.
@@ -307,12 +319,7 @@ mod tests {
     impl Versioned for Probe {
         const SCHEMA: u32 = 2;
         const FILE: &'static str = ".chock/probe.json";
-        fn version(&self) -> u32 {
-            self.version
-        }
-        fn describe() -> &'static str {
-            "a probe"
-        }
+        const IS: &'static str = "a probe";
     }
 
     #[test]

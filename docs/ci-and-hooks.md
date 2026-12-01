@@ -115,7 +115,7 @@ Three environment variables change how a run uses the machine:
 
 | Variable | Default | What it sets |
 |---|---|---|
-| `CHOCK_TIMEOUT` | 1800 (30 min) | The seconds one tool may run before chock stops it. |
+| `CHOCK_TIMEOUT` | 1800 (30 min) | The seconds one tool may run before chock stops it. The time that cargo waits for another run's lock has a limit of its own, as long. |
 | `CHOCK_JOBS` | the cores, as memory allows | The build jobs at once. chock then does not read the memory. |
 | `CHOCK_MEMORY` | what is free | The MB one run may use. Gates run side by side only while their recorded peaks fit, and chock stops a tool whose processes hold more. |
 

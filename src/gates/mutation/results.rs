@@ -35,9 +35,7 @@ impl Results {
         let parent = root.join("target/test-scratch");
         crate::project::document::rooted(&parent).map_err(made)?;
         std::fs::create_dir_all(&parent).map_err(made)?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or_default(|since| since.as_nanos());
+        let stamp = crate::project::document::stamp();
         let directory = parent.join(format!("mutest-results-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&directory).map_err(made)?;
         Ok(Self {

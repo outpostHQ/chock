@@ -328,17 +328,19 @@ pub struct Baseline {
 impl Versioned for Baseline {
     const SCHEMA: u32 = SCHEMA;
     const FILE: &'static str = FILE;
-
-    fn version(&self) -> u32 {
-        self.version
-    }
-
-    fn describe() -> &'static str {
-        "a chock baseline"
-    }
+    const IS: &'static str = "a chock baseline";
 }
 
 impl Baseline {
+    /// The root's record, or an empty one where none reads.
+    #[must_use]
+    pub fn of(root: &Path) -> Self {
+        document::read(root)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Self::empty(env!("CARGO_PKG_VERSION")))
+    }
+
     /// A baseline with no records, written by `chock_version`.
     #[must_use]
     pub fn empty(chock_version: &str) -> Self {

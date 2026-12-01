@@ -142,6 +142,16 @@ jobs:
       - name: Every gate this project has switched on
         run: chock run --ci --skip=miri,mutest
 
+      # `del` drops only what a second run may change: its times, its memory, and whether a kept
+      # verdict answered, which `--no-cache` rules out.
+      - name: Every gate gives the same answer on a second run
+        run: |
+          told() { jq -S '[.gates[] | del(.duration_ms, .ran_at, .recalled, .peak_mb, .tests_ms)]' .chock/last-run.json; }
+          told > "$RUNNER_TEMP/first.json"
+          chock run --ci --skip=miri,mutest --no-cache
+          told > "$RUNNER_TEMP/second.json"
+          diff "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/second.json"
+
       # A gate that could not run says why in its own output, which this keeps for reading.
       - name: Processes still running
         if: failure() && runner.os == 'Windows'

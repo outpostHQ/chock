@@ -125,19 +125,17 @@ pub fn unportable<'a>(mut keys: impl Iterator<Item = &'a str>) -> Option<&'a str
 /// # Errors
 /// When cargo cannot run, or fails.
 pub fn metadata(root: &Path) -> Result<String, String> {
-    let out = crate::exec::run(
-        "cargo",
-        &["metadata", "--no-deps", "--format-version", "1"],
-        root,
-    )
-    .map_err(|e| e.to_string())?;
+    cargo_metadata(root, "--no-deps", "failed, so nothing was read")
+}
+
+/// What `cargo metadata` with `flag` prints, or what it could not do and cargo's own reason.
+fn cargo_metadata(root: &Path, flag: &str, failed: &str) -> Result<String, String> {
+    let args = ["metadata", flag, "--format-version", "1"];
+    let out = crate::exec::run("cargo", &args, root).map_err(|e| e.to_string())?;
     if out.success() {
         return Ok(out.stdout);
     }
-    Err(format!(
-        "cargo metadata failed, so nothing was read: {}",
-        cargo_failure(&out)
-    ))
+    Err(format!("cargo metadata {failed}: {}", cargo_failure(&out)))
 }
 
 /// cargo's failure headline plus each `Caused by:`; the headline rarely names what is missing.
@@ -158,19 +156,11 @@ fn cargo_failure(out: &crate::exec::Output) -> String {
 /// # Errors
 /// When cargo cannot run, or cannot resolve the graph.
 pub fn resolved(root: &Path) -> Result<String, String> {
-    let out = crate::exec::run(
-        "cargo",
-        &["metadata", "--format-version", "1", "--all-features"],
+    cargo_metadata(
         root,
+        "--all-features",
+        "could not resolve the dependency graph",
     )
-    .map_err(|e| e.to_string())?;
-    if out.success() {
-        return Ok(out.stdout);
-    }
-    Err(format!(
-        "cargo metadata could not resolve the dependency graph: {}",
-        cargo_failure(&out)
-    ))
 }
 
 /// A compile-fail fixture: a `.rs` file with the `.stderr` its harness compares against beside it.

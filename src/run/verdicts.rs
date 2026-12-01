@@ -116,7 +116,7 @@ impl Reads {
 }
 
 /// What a gate reads when its answer comes from one `outpost` call over the tree.
-pub const OUTPOST: Reads = Reads::tree_and(&["outpost"]).versioned("sites-v1");
+pub const OUTPOST: Reads = Reads::tree_and(&["outpost"]).versioned("sites-v2");
 
 /// One kept verdict, with the key it was kept under.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -8,6 +8,9 @@
     reason = "a failed unwrap or panic in a test is the test failing, which is the point"
 )]
 
+#[path = "../src/testdir/scratch.rs"]
+mod scratch_guard;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use chock::cli::VERSION;
 use chock::project::document;
 use chock::run::report::{Run, SCHEMA, Verdict};
+use scratch_guard::Scratch;
 
 /// Three comment lines, escaped: as real comments they would trip `slop` on this file.
 const OVER_LIMIT: &str = "// the first line\n// the second line\n// the third line\nfn main() {}\n";
@@ -49,33 +53,6 @@ const USAGE_LINES: [&str; 13] = [
 ];
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-
-/// A scratch directory that removes itself; leftovers once made a file watcher saturate the disk.
-struct Scratch(PathBuf);
-
-impl std::ops::Deref for Scratch {
-    type Target = Path;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for Scratch {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // A failed test keeps its directory as evidence.
-        if std::thread::panicking() {
-            return;
-        }
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Mirrors `src/testdir.rs`, which is `#[cfg(test)]`-only and so unreachable from here: scratch
 /// trees go under `target/` because a mutated `PathBuf` is empty and writes then land in the CWD.

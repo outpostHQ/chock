@@ -98,6 +98,12 @@ pub const RETIRED: [&str; 5] = ["laws", "links", "proof", "tla", "verus"];
 /// The version that removed the gates in [`RETIRED`].
 pub const RETIRED_IN: &str = "0.21.0";
 
+/// Every gate's name, in registry order.
+#[must_use]
+pub fn names() -> Vec<&'static str> {
+    registry().iter().map(|gate| gate.name).collect()
+}
+
 /// Every gate that chock knows, opt-in gates and instruments included.
 #[must_use]
 pub fn registry() -> &'static [Gate] {

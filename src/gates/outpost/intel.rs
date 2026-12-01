@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 
 use crate::exec;
-use crate::gates::metrics::dead;
+use crate::gates::metrics::{dead, prodlines};
+use crate::gates::outpost::{Tested, UNKNOWN};
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement, Outcome};
@@ -170,10 +171,12 @@ struct Dead {
     files_indexed: u64,
     #[serde(default)]
     found: Vec<Unreached>,
-    /// The entities the graph cannot know every caller of, kept out of `found`. An outpost that
-    /// does not print it may mix them into `found`, so its answer is refused.
+    /// The lines of the entities the graph cannot know every caller of, kept out of `found`. An
+    /// outpost that does not print it may mix them into `found`, so its answer is refused.
     #[serde(default)]
-    unknown_callers: Option<serde::de::IgnoredAny>,
+    lines_unknown_callers: Option<u64>,
+    #[serde(default)]
+    unknown: Vec<super::Unread>,
 }
 
 #[derive(Deserialize)]
@@ -181,27 +184,51 @@ struct Unreached {
     path: String,
     name: String,
     #[serde(default)]
+    start_line: usize,
+    #[serde(default)]
     lines: u64,
     #[serde(default)]
     origin: String,
 }
 
-/// The `origin` Outpost gives shipped code, the only origin this gate reports.
+/// The `origin` Outpost gives shipped code.
 const SHIPPED: &str = "production";
+
+impl Unreached {
+    /// Whether this is code that ships: what Outpost says so of, and what it cannot place outside
+    /// the code `tested` says only tests build.
+    fn ships(&self, tested: Tested<'_>) -> bool {
+        match self.origin.as_str() {
+            SHIPPED => true,
+            UNKNOWN => !tested(&self.path, self.start_line),
+            _ => false,
+        }
+    }
+}
 
 fn read_unreferenced(out: &exec::Output, ctx: &Ctx) -> Result<Series, String> {
     let read: Dead = super::read(out, "measure")?;
+    answers(&read)?;
+    let code = prodlines::TestCode::of(ctx)?;
+    let mut found = read.found;
+    found.retain(|one| one.ships(&|file, line| code.holds(file, line)));
+    unrooted(&found, ctx)
+}
+
+/// Whether what Outpost read of the tree can say that nothing calls an entity.
+fn answers(read: &Dead) -> Result<(), String> {
+    super::answered(&read.unknown)?;
     if read.files_indexed == 0 {
         return Err(super::nothing_read("reference"));
     }
-    if read.unknown_callers.is_none() {
+    if read.lines_unknown_callers.is_none() {
         return Err(
             "this outpost does not set apart the code whose callers it cannot know, so \
                     its dead code may be live; update outpost"
                 .to_string(),
         );
     }
-    unrooted(&read.found, ctx)
+    Ok(())
 }
 
 /// The shipped findings no root reaches, read against the sources in the tree at `ctx`.
@@ -258,7 +285,6 @@ fn rooted<'a>(
 ) -> Result<BTreeSet<Site<'a>>, String> {
     let shipped: Vec<Site<'a>> = found
         .iter()
-        .filter(|one| one.origin == SHIPPED)
         .map(|one| (one.path.as_str(), one.name.as_str()))
         .collect();
     let mut reached = BTreeSet::new();
@@ -297,7 +323,7 @@ fn keyed(
     entry_point: &dyn Fn(&str, &str) -> Result<bool, String>,
 ) -> Result<Series, String> {
     let mut series = Series::new();
-    for one in found.iter().filter(|one| one.origin == SHIPPED) {
+    for one in found {
         if entry_point(&one.path, &one.name)? {
             continue;
         }
@@ -343,7 +369,7 @@ mod tests {
                 ("src/lib.rs", "fn helper() {}\n"),
             ],
         );
-        let json = r#"{"files_indexed":1,"unknown_callers":[],"found":[
+        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production"}]}"#;
         let series = read_unreferenced(&said(json), &dir).unwrap();
         assert_eq!(series.get("src/lib.rs#helper"), Some(21));
@@ -362,7 +388,7 @@ mod tests {
                 ),
             ],
         );
-        let json = r#"{"files_indexed":1,"unknown_callers":[],"found":[
+        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production",
              "callers":"tests_only"}]}"#;
         let series = read_unreferenced(&said(json), &dir).unwrap();
@@ -390,7 +416,7 @@ mod tests {
                 ),
             ],
         );
-        let json = r#"{"files_indexed":1,"unknown_callers":[],"found":[
+        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"go","lines":4,"origin":"production"}]}"#;
         assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), Series::new());
     }
@@ -409,7 +435,7 @@ mod tests {
                 ("src/lib.rs", src),
             ],
         );
-        let json = r#"{"files_indexed":1,"unknown_callers":[],"found":[
+        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"Java_a_B_c","lines":3,"origin":"production"},
             {"path":"src/lib.rs","name":"read","lines":3,"origin":"production"},
             {"path":"src/lib.rs","name":"mount_of","lines":3,"origin":"production"},
@@ -442,7 +468,6 @@ mod tests {
             unreached("crates/a/src/ffi.rs", "exported", 9, SHIPPED),
             unreached("crates/a/src/lib.rs", "helper", 4, SHIPPED),
             unreached("crates/b/src/lib.rs", "helper", 4, SHIPPED),
-            unreached("crates/a/src/lib.rs", "helper", 4, "test"),
         ];
         let reached = rooted(&found, &exported, &names_helper).unwrap();
         let expected = BTreeSet::from([
@@ -465,7 +490,7 @@ mod tests {
                 ("src/lib.rs", "fn helper() {}\n"),
             ],
         );
-        let json = r#"{"files_indexed":2,"unknown_callers":[],"found":[
+        let json = r#"{"files_indexed":2,"lines_unknown_callers":0,"found":[
             {"path":"py/app.py","name":"read","lines":12,"origin":"production"}]}"#;
         assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), Series::new());
     }
@@ -480,7 +505,7 @@ mod tests {
                 ("src/lib.rs", "fn helper() {}\n"),
             ],
         );
-        let json = r#"{"files_indexed":2,"unknown_callers":[],"found":[
+        let json = r#"{"files_indexed":2,"lines_unknown_callers":0,"found":[
             {"path":"src/gone.rs","name":"helper","lines":3,"origin":"production"}]}"#;
         let err = read_unreferenced(&said(json), &dir).unwrap_err();
         assert!(err.starts_with("outpost indexed src/gone.rs"), "{err}");
@@ -490,9 +515,56 @@ mod tests {
         Unreached {
             path: path.to_string(),
             name: name.to_string(),
+            start_line: 1,
             lines,
             origin: origin.to_string(),
         }
+    }
+
+    /// The contract: code Outpost cannot place is reported unless chock knows it as test code.
+    #[test]
+    fn what_outpost_cannot_place_is_reported_unless_it_is_test_code() {
+        let held = |origin: &str, line: usize| {
+            let mut one = unreached("src/win.rs", "helper", 9, origin);
+            one.start_line = line;
+            one.ships(&|file, line| file == "src/win.rs" && line > 50)
+        };
+        assert_eq!([held(SHIPPED, 1), held(SHIPPED, 60)], [true, true]);
+        assert_eq!([held(UNKNOWN, 1), held(UNKNOWN, 60)], [true, false]);
+        assert_eq!([held("test", 1), held("", 1)], [false, false]);
+    }
+
+    /// What a real tree read on a machine where `cargo metadata` failed: one file of 106, and a pass.
+    #[test]
+    fn rust_outpost_could_not_read_stops_the_gate() {
+        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[],"unknown":[
+            {"language":null,"why":"no analyzer reads this language","files":3},
+            {"language":"rust","why":"`cargo metadata --locked` failed","files":105}]}"#;
+        assert_eq!(
+            read_unreferenced(&said(json), &nowhere_ctx()).unwrap_err(),
+            "outpost could not read 105 Rust file(s): `cargo metadata --locked` failed"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn code_outpost_calls_test_code_is_no_row_and_code_it_cannot_place_is() {
+        let dir = Held::tree(
+            "intel-origins",
+            &[
+                ("Cargo.toml", "[package]\nname = \"p\"\n"),
+                ("src/lib.rs", "fn one() {}\nfn two() {}\nfn three() {}\n"),
+            ],
+        );
+        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
+            {"path":"src/lib.rs","name":"one","lines":1,"origin":"test"},
+            {"path":"src/lib.rs","name":"two","lines":1,"origin":"unknown"},
+            {"path":"src/lib.rs","name":"three","lines":1,"origin":"production"}],"unknown":[
+            {"language":"rust","why":"the index holds no such file","files":1}]}"#;
+        let mut held = Series::new();
+        held.set("src/lib.rs#two", 1);
+        held.set("src/lib.rs#three", 1);
+        assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), held);
     }
 
     #[test]
@@ -788,26 +860,6 @@ mod tests {
     fn shipped_code_only_tests_reach_is_carried_with_its_size() {
         let found = keyed(&[unreached("src/a.rs", "helper", 21, SHIPPED)], &never).unwrap();
         assert_eq!(found.get("src/a.rs#helper"), Some(21));
-    }
-
-    #[test]
-    fn test_code_nothing_references_is_left_alone() {
-        let found = keyed(&[unreached("src/a.rs", "fixture", 9, "test")], &never).unwrap();
-        assert_eq!(found, Series::new());
-    }
-
-    /// The shipped entity comes after the skipped one.
-    #[test]
-    fn a_skipped_entity_is_stepped_over_rather_than_ending_the_read() {
-        let found = keyed(
-            &[
-                unreached("src/a.rs", "fixture", 9, "test"),
-                unreached("src/b.rs", "shipped", 7, SHIPPED),
-            ],
-            &never,
-        )
-        .unwrap();
-        assert_eq!(found.get("src/b.rs#shipped"), Some(7));
     }
 
     /// The entry point comes before the shipped entity.

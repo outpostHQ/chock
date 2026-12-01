@@ -8,13 +8,14 @@ use std::mem::discriminant;
 use std::ops::Range;
 
 use proc_macro2::{TokenStream, TokenTree};
+use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, Block, Meta, Path, Signature};
 
 use crate::gates::metrics::{complexity, prodlines};
 use crate::project;
 use crate::run::baseline::{Keys, Series};
-use crate::run::report::{Detail, Place};
+use crate::run::report::{Detail, Finding, Place};
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// The `duplication` gate: function bodies that copy one another, exactly or nearly.
@@ -23,7 +24,7 @@ pub const GATE: Gate = Gate {
     about: "a function body copied elsewhere in the tree, exactly or near enough to merge",
     group: Group::Quality,
     builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("duplication-v1")),
+    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("duplication-v2")),
     kind: Kind::AnnotatedRatchet {
         measure,
         // Keyed by item, so a new copy the baseline never saw trips the gate.
@@ -77,15 +78,32 @@ impl Shape {
         self.nodes.len()
     }
 
+    /// The form of several functions together; `statements` counts the functions.
+    fn of_run(functions: &[Self]) -> Self {
+        let mut nodes: Vec<u64> = functions.iter().flat_map(|it| it.nodes.clone()).collect();
+        nodes.sort_unstable();
+        Self {
+            digest: functions.iter().fold(SEED, |all, it| mix(all, it.digest)),
+            nodes,
+            statements: functions.len(),
+        }
+    }
+
     /// Whether the body clears both size floors; a smaller one is mostly the names the form erases.
     #[must_use]
     pub fn worth_comparing(&self) -> bool {
         self.size() >= MINIMUM_NODES && self.statements >= MINIMUM_STATEMENTS
     }
+
+    /// Whether a form of several functions is a run: enough of them, and enough of them together.
+    fn worth_merging(&self) -> bool {
+        self.size() >= MINIMUM_NODES && self.statements >= MINIMUM_RUN
+    }
 }
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let mut kept = Vec::new();
+    let mut runs = Vec::new();
     let mut sources = BTreeMap::new();
     for (path, lines) in prodlines::measure(ctx)? {
         let shown = project::relative(&ctx.root, &path);
@@ -94,18 +112,130 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
             continue;
         }
         let source = std::fs::read_to_string(&path).map_err(|e| format!("reading {shown}: {e}"))?;
-        let found = functions(&source, &shown).map_err(|e| format!("{shown}:{e}"))?;
+        let (found, small) = read_source(&source, &shown).map_err(|e| format!("{shown}:{e}"))?;
         kept.extend(found.into_iter().filter(|f| f.shape.worth_comparing()));
+        runs.extend(small);
         sources.insert(shown, source);
     }
     let families = families(kept);
     Ok(Measurement {
         series: series(&families),
-        findings: Vec::new(),
+        findings: repeated(runs),
         details: details(&families, &sources),
         unmeasured: Vec::new(),
         faults: Vec::new(),
     })
+}
+
+/// The functions of one source, and the runs of its small ones.
+fn read_source(source: &str, file: &str) -> Result<(Vec<Function>, Vec<Run>), String> {
+    Ok((functions(source, file)?, small_runs(source, file)?))
+}
+
+/// A run of small functions, under the trait its `impl` block is for.
+type Run = (String, Function);
+
+/// Fewest small functions of one `impl` block that make a run.
+const MINIMUM_RUN: usize = 2;
+
+/// The small functions of each production `impl` block, as one form under the trait the block is
+/// for. Each is under the floors on its own; together they are a copy that no function shows.
+/// # Errors
+/// When `source` does not parse as Rust.
+fn small_runs(source: &str, file: &str) -> Result<Vec<Run>, String> {
+    let parsed = parsed(source)?;
+    let mut read = Runs {
+        file,
+        found: Vec::new(),
+    };
+    read.visit_file(&parsed);
+    Ok(read.found)
+}
+
+struct Runs<'a> {
+    file: &'a str,
+    found: Vec<Run>,
+}
+
+impl<'ast> Visit<'ast> for Runs<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !gated_to_a_harness(&node.attrs) {
+            syn::visit::visit_item_mod(self, node);
+        }
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if gated_to_a_harness(&node.attrs) {
+            return;
+        }
+        let small: Vec<Shape> = node
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(it) if !gated_to_a_harness(&it.attrs) => {
+                    Some(shape(&it.sig, &it.block))
+                }
+                _ => None,
+            })
+            .filter(|shape| !shape.worth_comparing())
+            .collect();
+        let of = node
+            .trait_
+            .as_ref()
+            .map_or_default(|(path, _)| path_text(path));
+        let run = Shape::of_run(&small);
+        if !run.worth_merging() {
+            return;
+        }
+        let ty = node.self_ty.span().source_text().unwrap_or_default();
+        let braces = node.brace_token.span;
+        let name = if of.is_empty() {
+            format!("impl {ty}")
+        } else {
+            format!("impl {of} for {ty}")
+        };
+        self.found.push((
+            of,
+            Function {
+                file: self.file.to_string(),
+                name,
+                shape: run,
+                line: line_of(node.impl_token.span.start().line),
+                last: line_of(braces.close().end().line),
+                bytes: braces.join().byte_range(),
+            },
+        ));
+    }
+}
+
+/// One candidate for each family of runs under one trait that copy one another: the source cannot
+/// say that a macro or a generic `impl` can hold them.
+fn repeated(runs: Vec<Run>) -> Vec<Finding> {
+    let mut by_trait: BTreeMap<String, Vec<Function>> = BTreeMap::new();
+    for (of, run) in runs {
+        by_trait.entry(of).or_default().push(run);
+    }
+    let mut found: Vec<Finding> = by_trait
+        .into_values()
+        .flat_map(families)
+        .filter_map(|family| {
+            let (first, others) = family.split_first()?;
+            let others: Vec<&Function> = others.iter().collect();
+            let count = first.shape.statements;
+            let said = format!("the {count} small functions of this `impl` are copied in another");
+            let mut finding = Finding::at(&first.file, &said)
+                .line(first.line)
+                .item(&first.name)
+                .candidate();
+            finding.places = places(first, &others);
+            finding.fix = Some(
+                "write them once: in a generic `impl`, in the trait or in a macro".to_string(),
+            );
+            Some(finding)
+        })
+        .collect();
+    Finding::sort_by_place(&mut found);
+    found
 }
 
 /// For each duplicated function, the other members of its family and how to merge them. Two
@@ -130,7 +260,16 @@ fn details(families: &[Vec<Function>], sources: &BTreeMap<String, String>) -> De
 }
 
 fn detail(member: &Function, others: &[&Function], sources: &BTreeMap<String, String>) -> Detail {
-    let places = others
+    Detail {
+        line: Some(member.line),
+        places: places(member, others),
+        fix: Some(merge(member, others, sources)),
+    }
+}
+
+/// Where the copies of `member` are, and how alike each is.
+fn places(member: &Function, others: &[&Function]) -> Vec<Place> {
+    others
         .iter()
         .map(|other| {
             let role = if other.shape.digest == member.shape.digest {
@@ -143,12 +282,7 @@ fn detail(member: &Function, others: &[&Function], sources: &BTreeMap<String, St
                 .through(other.last)
                 .item(&other.name)
         })
-        .collect();
-    Detail {
-        line: Some(member.line),
-        places,
-        fix: Some(merge(member, others, sources)),
-    }
+        .collect()
 }
 
 /// Most differing pairs a fix line names; the rest are counted.
@@ -379,13 +513,7 @@ impl Linked {
 /// # Errors
 /// When `source` does not parse as Rust.
 pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
-    let parsed = syn::parse_file(source).map_err(|e| {
-        format!(
-            "{}: {e}",
-            u32::try_from(e.span().start().line).unwrap_or(u32::MAX)
-        )
-    })?;
-    Ok(complexity::bodies(&parsed, &gated_to_a_harness)
+    Ok(complexity::bodies(&parsed(source)?, &gated_to_a_harness)
         .into_iter()
         .filter(|found| !gated_to_a_harness(found.attrs))
         .map(|found| {
@@ -402,6 +530,10 @@ pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
         .collect())
 }
 
+fn parsed(source: &str) -> Result<syn::File, String> {
+    syn::parse_file(source).map_err(|e| format!("{}: {e}", line_of(e.span().start().line)))
+}
+
 fn line_of(line: usize) -> u32 {
     u32::try_from(line).unwrap_or(u32::MAX)
 }
@@ -409,7 +541,7 @@ fn line_of(line: usize) -> u32 {
 /// Attributes, matched by last path segment, that mark a test, bench or proof harness.
 const HARNESS_MARKERS: [&str; 4] = ["test", "bench", "should_panic", "proof"];
 
-fn gated_to_a_harness(attrs: &[Attribute]) -> bool {
+pub(super) fn gated_to_a_harness(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| match &attr.meta {
         Meta::List(list) => list.path.is_ident("cfg") && names_test(&list.tokens),
         Meta::Path(path) => path
@@ -676,6 +808,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::run::report::Grade;
     use crate::testdir::tree;
 
     fn found(source: &str) -> Vec<Function> {
@@ -798,6 +931,170 @@ mod tests {
 
     fn measured(root: &Path) -> Result<Series, String> {
         read(root).map(|read| read.series)
+    }
+
+    /// An `impl` block of `count` functions, each one statement and too small to compare alone.
+    fn block(head: &str, count: usize) -> String {
+        let one = |at: usize| {
+            format!("fn f{at}(&self, a: u8) -> u8 {{ a + a + a + a + a + a + a + a + a + {at} }}\n")
+        };
+        format!("{head} {{\n{}}}\n", (0..count).map(one).collect::<String>())
+    }
+
+    /// Each candidate as its item, its message and its places.
+    fn candidates(files: &[(&str, &str)]) -> Vec<String> {
+        let dir = tree("duplication-runs", files);
+        let read = read(&dir).unwrap();
+        assert_eq!(
+            read.series,
+            Series::new(),
+            "a small function is never a family"
+        );
+        let shown = |it: Finding| {
+            assert_eq!(it.grade, Grade::Candidate);
+            let places: Vec<String> = it.places.iter().map(Place::render).collect();
+            format!(
+                "{}:{} {}: {}; {}",
+                it.file,
+                it.line.unwrap_or_default(),
+                it.item.unwrap_or_default(),
+                it.message,
+                places.join(", ")
+            )
+        };
+        read.findings.into_iter().map(shown).collect()
+    }
+
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn an_impl_whose_small_functions_copy_another_impls_is_a_candidate() {
+        let (a, b) = (
+            block("impl Show for A", 4),
+            block("impl<'a> Show for B<'a>", 4),
+        );
+        let files = [("src/lib.rs", a.as_str()), ("src/b.rs", b.as_str())];
+        assert_eq!(
+            candidates(&files),
+            [
+                "src/b.rs:1 impl Show for B<'a>: the 4 small functions of this `impl` are copied \
+                 in another; copy: src/lib.rs:1-6 impl Show for A"
+            ]
+        );
+        let dir = tree("duplication-runs-fix", &files);
+        assert_eq!(
+            read(&dir).unwrap().findings.pop().unwrap().fix.as_deref(),
+            Some("write them once: in a generic `impl`, in the trait or in a macro")
+        );
+        let bare = format!("{}{}", block("impl A", 4), block("impl B", 4));
+        assert_eq!(
+            candidates(&[("src/lib.rs", &bare)]),
+            [
+                "src/lib.rs:1 impl A: the 4 small functions of this `impl` are copied in another; \
+                 copy: src/lib.rs:7-12 impl B"
+            ]
+        );
+    }
+
+    /// Two traits with one set of functions is a design, one function is no run, and a small run or
+    /// a test's is nothing to merge.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn an_impl_with_no_run_to_merge_is_no_candidate() {
+        let a = block("impl Show for A", 4);
+        let others = [
+            block("impl Tell for B", 4),
+            block("impl B", 4),
+            block("#[cfg(test)]\nimpl Show for B", 4),
+            format!(
+                "#[cfg(test)]\nmod tests {{\n{}}}\n",
+                block("impl Show for B", 4)
+            ),
+            block("impl Show for B", 4).replace("fn f", "#[cfg(test)]\nfn f"),
+            block("trait Show", 4),
+        ];
+        for b in &others {
+            let found = candidates(&[("src/lib.rs", &a), ("src/b.rs", b)]);
+            assert_eq!(found, Vec::<String>::new(), "{b}");
+        }
+        let twice = |block: &str| format!("{block}{}", block.replace("for A", "for B"));
+        for (count, none) in [(1, true), (2, false)] {
+            let long = block("impl Show for A", count)
+                .replace("{ a", &format!("{{ a{}", " + a".repeat(20)));
+            let found = candidates(&[("src/lib.rs", &twice(&long))]);
+            assert_eq!(found == [""; 0], none, "{count}: {found:?}");
+        }
+        let small = twice(&block("impl Show for A", 2).replace(" + a + a + a + a + a + a", ""));
+        assert_eq!(candidates(&[("src/lib.rs", &small)]), Vec::<String>::new());
+    }
+
+    /// A module is read like its file, unless only a test or a proof builds it.
+    #[test]
+    fn the_small_functions_of_a_module_are_read_unless_a_harness_builds_it() {
+        let inside = |head: &str, body: &str| format!("{head} mod inner {{\n{body}}}\n");
+        let body = block("impl Show for A", 4);
+        let count = |source: &str| small_runs(source, "src/a.rs").unwrap().len();
+        assert_eq!(count(&body), 1);
+        assert_eq!(count(&inside("pub", &body)), 1);
+        assert_eq!(count(&inside("", &inside("pub", &body))), 1);
+        assert_eq!(count(&inside("#[cfg(test)]", &body)), 0);
+        assert_eq!(
+            count(&inside("", &inside("#[cfg(any(test, kani))]", &body))),
+            0
+        );
+        assert_eq!(
+            count(&format!("{body}{}", inside("#[cfg(test)]", &body))),
+            1
+        );
+    }
+
+    #[test]
+    fn a_run_is_on_or_over_both_of_its_floors() {
+        for (nodes, statements, held) in [
+            (MINIMUM_NODES, MINIMUM_RUN, true),
+            (MINIMUM_NODES - 1, MINIMUM_RUN, false),
+            (MINIMUM_NODES, MINIMUM_RUN - 1, false),
+        ] {
+            let nodes = vec![SEED; nodes];
+            let run = Shape {
+                digest: SEED,
+                nodes,
+                statements,
+            };
+            assert_eq!(run.worth_merging(), held, "{run:?}");
+        }
+    }
+
+    /// A function the family rule compares is not told a second time in a run.
+    #[test]
+    fn a_run_holds_only_the_functions_that_are_too_small_alone() {
+        let big = wide("big", "kept", "limit", "");
+        let source = block("impl A", 3).replacen("fn f1", &format!("{big}\nfn f1"), 1);
+        let runs = small_runs(&source, "t.rs").unwrap();
+        let held: Vec<(&str, &str, usize)> = runs
+            .iter()
+            .map(|(of, run)| (of.as_str(), run.name.as_str(), run.shape.statements))
+            .collect();
+        assert_eq!(held, [("", "impl A", 3)]);
+    }
+
+    /// The order of the functions is part of a copy; what is near it is told by its share.
+    #[test]
+    fn a_run_is_its_functions_forms_in_order() {
+        let of = |source: &str| {
+            functions(source, "t.rs")
+                .unwrap()
+                .into_iter()
+                .map(|it| it.shape)
+        };
+        let shapes: Vec<Shape> = of("fn a() { b(1); }\nfn c(d: u8) -> u8 { d + 1 }\n").collect();
+        let turned: Vec<Shape> = shapes.iter().rev().cloned().collect();
+        let (one, two) = (Shape::of_run(&shapes), Shape::of_run(&turned));
+        assert_eq!(one.nodes, two.nodes);
+        assert!(one.nodes.is_sorted());
+        assert_eq!(one.size(), shapes.iter().map(Shape::size).sum::<usize>());
+        assert_ne!(one.digest, two.digest);
+        assert_eq!(one.statements, 2);
+        assert_eq!(Shape::of_run(&[]).digest, SEED);
     }
 
     fn read(root: &Path) -> Result<Measurement, String> {

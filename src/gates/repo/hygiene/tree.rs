@@ -4,10 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{Credential, credential_in, git, hidden, holds};
+use crate::project::BUILD_DIR;
 use crate::run::report::Finding;
-
-/// Cargo's default build directory; a `build.target-dir` override is not read.
-const BUILD_DIR: &str = "target";
 
 /// The tree as the rules see it: each file's text, whether a path is still on disk (a missing one
 /// is being removed), and where a tracked link points.

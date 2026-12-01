@@ -5,35 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+pub(crate) mod scratch;
+
+pub(crate) use scratch::Scratch;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
-
-/// A scratch directory that removes itself on drop, unless its test panicked.
-#[derive(Debug)]
-pub struct Scratch(PathBuf);
-
-impl std::ops::Deref for Scratch {
-    type Target = Path;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for Scratch {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // A failed test's directory is its evidence, so it stays.
-        if std::thread::panicking() {
-            return;
-        }
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A `Ctx` that owns the scratch directory it points at, so the directory lives as long as it does.
 #[derive(Debug)]
@@ -45,7 +21,7 @@ pub struct Held {
 impl Held {
     /// Ties `dir` to `ctx`, so the directory is removed only when the `Ctx` is dropped.
     #[must_use]
-    pub fn new(dir: Scratch, ctx: crate::run::Ctx) -> Self {
+    pub(crate) fn new(dir: Scratch, ctx: crate::run::Ctx) -> Self {
         Self { ctx, _dir: dir }
     }
 
@@ -85,7 +61,7 @@ fn scratch_root() -> PathBuf {
 
 /// A fresh empty scratch directory, named for the caller so a leftover says who left it.
 #[must_use]
-pub fn make(name: &str) -> Scratch {
+pub(crate) fn make(name: &str) -> Scratch {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let root = scratch_root();
     fence(&root);
@@ -106,6 +82,7 @@ fn fence(root: &Path) {
     if git.join("HEAD").is_file() && seen.as_deref() == Some(run.as_str()) {
         return;
     }
+    sweep(root, std::time::SystemTime::now());
     let _ = std::fs::create_dir_all(git.join("objects"));
     let _ = std::fs::create_dir_all(git.join("refs/heads"));
     // Renamed into place, so a test running beside this one never reads half a HEAD.
@@ -117,11 +94,29 @@ fn fence(root: &Path) {
     let _ = std::fs::rename(&mpart, &marker);
 }
 
+/// How long what a killed run left may stay: no test runs this long.
+const LEFT: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Removes each directory under `root` that nothing changed in `LEFT`: no guard drops in a test
+/// that was killed. The fence and the suite's own log stay.
+fn sweep(root: &Path, now: std::time::SystemTime) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let unchanged = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > LEFT));
+        if unchanged && name != ".git" && name != "chock" {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A scratch directory that holds `files`; a path that names directories gets them made.
 /// # Panics
 /// When a file or a directory cannot be written.
 #[must_use]
-pub fn tree(name: &str, files: &[(&str, &str)]) -> Scratch {
+pub(crate) fn tree(name: &str, files: &[(&str, &str)]) -> Scratch {
     let dir = make(name);
     for (path, text) in files {
         let at = dir.join(path);
@@ -135,7 +130,7 @@ pub fn tree(name: &str, files: &[(&str, &str)]) -> Scratch {
 /// # Panics
 /// When git cannot run, or a git command fails.
 #[must_use]
-pub fn repo(name: &str, files: &[(&str, &str)]) -> Scratch {
+pub(crate) fn repo(name: &str, files: &[(&str, &str)]) -> Scratch {
     let root = tree(name, files);
     let identity = ["-c", "user.email=t@example.com", "-c", "user.name=t"];
     let commit = [&identity[..], &["commit", "--quiet", "-m", "first"]].concat();
@@ -180,11 +175,12 @@ pub fn rows(series: &crate::run::baseline::Series) -> Vec<(&str, u64)> {
 }
 
 mod tests {
+    use super::scratch::{KEEP, kept};
     use super::*;
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_directory_whose_test_panicked_is_left_where_it_can_be_read() {
+    fn a_directory_whose_test_panicked_is_removed_unless_someone_asked_to_read_it() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let inside = std::sync::Arc::clone(&seen);
         let died = std::thread::spawn(move || {
@@ -195,10 +191,35 @@ mod tests {
         .join();
         assert!(died.is_err(), "the thread did not panic");
         let left = seen.lock().unwrap().clone().unwrap();
-        // Bound here: a message argument only a failure evaluates is a line never covered.
-        let shown = left.display().to_string();
-        assert!(left.is_dir(), "the evidence was deleted: {shown}");
-        std::fs::remove_dir_all(&left).unwrap();
+        let asked = std::env::var_os(KEEP);
+        assert_eq!(left.is_dir(), asked.is_some());
+        let _ = std::fs::remove_dir_all(&left);
+        let one = std::ffi::OsStr::new("1");
+        assert!(kept(Some(one), || true));
+        assert!(!kept(None, || true));
+        assert!(!kept(Some(one), || false));
+        assert!(!kept(None, || false));
+    }
+
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn what_a_killed_run_left_is_removed_after_a_day_and_the_fence_and_the_log_stay() {
+        let files = [
+            (".git/HEAD", ""),
+            ("chock/test.txt", ""),
+            ("left-1-0/f", ""),
+        ];
+        let root = tree("testdir-sweep", &files);
+        let at = std::fs::metadata(root.join("left-1-0"))
+            .and_then(|meta| meta.modified())
+            .unwrap();
+        let minute = std::time::Duration::from_mins(1);
+        sweep(&root, at + LEFT - minute);
+        assert!(root.join("left-1-0").is_dir(), "a test may still use it");
+        sweep(&root, at + LEFT + minute);
+        assert!(!root.join("left-1-0").exists());
+        assert!(files[..2].iter().all(|(path, _)| root.join(path).is_file()));
+        sweep(&root.join("absent"), at);
     }
 
     #[test]

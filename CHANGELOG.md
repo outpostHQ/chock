@@ -5,6 +5,29 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-01
+
+- **`duplicates`, `padding` and `boundaries` count code that Outpost cannot place.** They read only
+  the production rows of `outpost check`, so a copy in a file behind `#[cfg(windows)]`, or in a
+  whole tree that Outpost could not place, counted as none and the gate passed. Such a line now
+  counts as shipped. `duplicates` also counts a group with copies in production and in tests, unless
+  fewer than 2 of its copies can ship. **On upgrade:** a tree with such code can trip, and the new
+  rows are real copies: merge them, or record them.
+- **`unreferenced` and `wrappers` stop where Outpost could not read a Rust file.** A part of the
+  callers was absent, so their count of 0 proved nothing. The gate now exits 2 with Outpost's reason.
+  `unreferenced` no longer stops on a small tree because Outpost printed no `unknown_callers` row.
+- **`duplication` tells small functions that one `impl` copies from another.** Each function was
+  too small to compare, so the copy was not seen. It is a candidate, which never trips the gate. On
+  81 known copies in one open-source crate, the gate found 5 and now finds 30.
+- **`lean` tells constants that repeat.** One name with two values, one name declared twice with
+  the same value, and a text written out where a constant holds it are candidates.
+- **The time that cargo waits for another run's lock is not the tool's time.** A build that waited
+  for a lock had only the rest of `CHOCK_TIMEOUT`, so a long wait stopped a good run. The wait now
+  has the same limit as the run, and the run gets its whole limit after it.
+- **A failed test of chock leaves no directory in `target/test-scratch`,** and a run removes what
+  a killed run left there more than a day ago. Set `CHOCK_KEEP_SCRATCH=1` to keep a failed test's.
+- `saphyr-parser` is 0.4.1.
+
 ## [0.22.3] - 2026-11-29
 
 - **`mutest` runs a workspace with more than 128 test binaries.** mutest writes one progress

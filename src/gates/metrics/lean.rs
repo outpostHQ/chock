@@ -1,6 +1,7 @@
 //! The lines a file could lose: functions that only pass their parameters on, and code repeated in
 //! one shape, tests too. Shapes the source cannot settle are candidates; files a tool wrote are out.
 
+mod constants;
 mod repeats;
 pub mod report;
 mod shapes;
@@ -32,7 +33,7 @@ pub const GATE: Gate = Gate {
             for code repeated in one shape, in production code or in tests, would remove",
     group: Group::Quality,
     builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("lean-v1")),
+    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("lean-v2")),
     kind: Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
@@ -90,6 +91,7 @@ struct Tree {
     lines: BTreeMap<String, u64>,
     tests: Vec<String>,
     corpus: repeats::Corpus,
+    constants: constants::Constants,
 }
 
 fn read_tree(ctx: &Ctx) -> Result<Tree, String> {
@@ -108,6 +110,7 @@ fn read_tree(ctx: &Ctx) -> Result<Tree, String> {
         let found = scan(&src, &shown, &splits::used_below(&words, &path));
         tree.candidates.extend(found.candidates);
         tree.corpus.add(&shown, &src, Code::Production);
+        tree.constants.add(&shown, &src);
         let here = found.forwarders.into_iter().map(|it| (shown.clone(), it));
         tree.forwarders.extend(here);
         tree.lines
@@ -125,7 +128,8 @@ fn read_tree(ctx: &Ctx) -> Result<Tree, String> {
 /// Every file's removable lines: each production forwarder's lines, and its part of what merging
 /// each repeated group would remove. Each place shows a forwarder or a copy; candidates are notes.
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
-    let tree = read_tree(ctx)?;
+    let mut tree = read_tree(ctx)?;
+    tree.candidates.extend(tree.constants.candidates());
     let mut read = Measurement::of(Series::new(), tree.candidates);
     read.unmeasured = tree.unread;
     let mut files = BTreeMap::new();

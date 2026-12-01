@@ -1,6 +1,7 @@
 //! Production code longer than the tree's density explains, measured by Outpost with comments and
 //! strings discarded.
 
+use crate::gates::outpost::{Tested, UNKNOWN};
 use crate::run::baseline::{Keys, Series};
 use crate::run::{Ctx, Gate, Group, Kind};
 
@@ -20,19 +21,18 @@ pub const GATE: Gate = Gate {
 
 const MEASURE: &str = "excess_lines_production";
 
+const LINES: &str = "excess_lines";
+
 fn measure(ctx: &Ctx) -> Result<Series, String> {
-    over_the_bar(super::once(ctx)?)
+    super::judged(ctx, over_the_bar)
 }
 
-/// Every entity over the bar, provided two runs can be compared against that bar.
-fn over_the_bar(check: &super::Check) -> Result<Series, String> {
-    let scale = if check.measure(MEASURE)?.relative {
-        Scale::Relative
-    } else {
-        Scale::Absolute
-    };
-    comparable(scale, check.bar.as_ref())?;
-    check.series(MEASURE)
+/// Every entity over the bar that ships, as Outpost or chock places it, provided two runs can be
+/// compared against that bar.
+fn over_the_bar(check: &super::Check, tested: Tested<'_>) -> Result<Series, String> {
+    comparable(Scale::of(check.measure(MEASURE)?), check.bar.as_ref())?;
+    let counted = check.shipped(LINES, &[UNKNOWN], &|found| !found.in_tests(tested))?;
+    Ok(super::series(&counted))
 }
 
 /// The scale a measure reads its values on.
@@ -42,6 +42,16 @@ enum Scale {
     Relative,
     /// On a fixed scale.
     Absolute,
+}
+
+impl Scale {
+    fn of(measure: &super::Measure) -> Self {
+        if measure.relative {
+            Self::Relative
+        } else {
+            Self::Absolute
+        }
+    }
 }
 
 /// Whether two runs of this measure can be compared. An unpinned bar is this tree's median
@@ -71,6 +81,23 @@ mod tests {
 
     fn checked_from(json: &str) -> crate::gates::outpost::Check {
         crate::gates::outpost::checked(&crate::exec::Output::of(Some(0), json, "")).unwrap()
+    }
+
+    fn nothing_tested(_: &str, _: usize) -> bool {
+        false
+    }
+
+    /// These sides with nothing found, each with its verdict.
+    fn sides(verdicts: &[(&str, &str)]) -> crate::gates::outpost::Check {
+        let mut rows = Vec::new();
+        for (side, verdict) in verdicts {
+            rows.push(format!(
+                r#"{{"measure": "excess_lines_{side}", "verdict": "{verdict}", "findings": [],
+                    "cannot_run_reason": "the grammar could not open the tree"}}"#
+            ));
+        }
+        let rows = rows.join(", ");
+        checked_from(&format!(r#"{{"contract": 1, "measures": [{rows}]}}"#))
     }
 
     /// Whether a test bar stays put or moves with the tree.
@@ -123,68 +150,81 @@ mod tests {
             r#"{"contract": 1, "measures": [
               {"measure": "excess_lines_production", "verdict": "passed", "findings": [
                 {"file": "src/hooks.rs", "line": 28, "item": "hook_bodies", "measured": 7},
-                {"file": "src/gates/profile.rs", "line": 105, "item": "free_wins", "measured": 1}]}]}"#,
+                {"file": "src/gates/profile.rs", "line": 105, "item": "free_wins", "measured": 1}]},
+              {"measure": "excess_lines_unknown", "verdict": "passed", "findings": []}]}"#,
         );
-        let series = over_the_bar(&check).unwrap();
+        let series = over_the_bar(&check, &nothing_tested).unwrap();
         assert_eq!(series.get("src/hooks.rs#hook_bodies"), Some(7));
         assert_eq!(series.get("src/gates/profile.rs#free_wins"), Some(1));
     }
 
     #[test]
-    fn a_relative_measure_with_an_unpinned_bar_reaches_no_series() {
-        let check = checked_from(
-            r#"{"contract": 1,
-              "bar": {"density": 7.5, "tree_median": 7.5, "population": 725, "pinned": false},
-              "measures": [
-              {"measure": "excess_lines_production", "verdict": "passed", "relative": true,
-               "findings": [{"file": "src/a.rs", "item": "f", "measured": 4}]}]}"#,
-        );
-        let why = over_the_bar(&check).unwrap_err();
+    fn a_relative_measure_reaches_its_series_only_where_the_bar_is_pinned() {
+        let over = |pinned: bool| {
+            let check = format!(
+                r#"{{"contract": 1,
+                  "bar": {{"density": 7.5, "tree_median": 7.5, "population": 725, "pinned": {pinned}}},
+                  "measures": [
+                  {{"measure": "excess_lines_production", "verdict": "passed", "relative": true,
+                   "findings": [{{"file": "src/a.rs", "item": "f", "measured": 4}}]}},
+                  {{"measure": "excess_lines_unknown", "verdict": "passed", "findings": []}}]}}"#
+            );
+            over_the_bar(&checked_from(&check), &nothing_tested)
+        };
+        let why = over(false).unwrap_err();
         assert!(why.contains("outpost check --pin-bar"), "{why}");
+        assert_eq!(over(true).unwrap().get("src/a.rs#f"), Some(4));
     }
 
+    /// The contract: an entity Outpost cannot place counts, unless chock knows it as test code.
     #[test]
-    fn a_relative_measure_with_a_pinned_bar_reaches_its_series() {
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn an_entity_outpost_cannot_place_counts_unless_it_is_test_code() {
+        let source = "fn opened() {}\n#[cfg(test)]\nmod t {\n    fn checked() {}\n}\n";
+        let files = [("Cargo.toml", ""), ("src/lib.rs", source)];
+        let ctx = crate::testdir::Held::tree("padding-unplaced", &files);
         let check = checked_from(
-            r#"{"contract": 1,
-              "bar": {"density": 7.5, "tree_median": 7.5, "population": 725, "pinned": true},
-              "measures": [
-              {"measure": "excess_lines_production", "verdict": "passed", "relative": true,
-               "findings": [{"file": "src/a.rs", "item": "f", "measured": 4}]}]}"#,
+            r#"{"contract": 1, "measures": [
+              {"measure": "excess_lines_production", "verdict": "passed", "findings": [
+                {"file": "src/lib.rs", "line": 4, "item": "shipped", "measured": 2}]},
+              {"measure": "excess_lines_unknown", "verdict": "passed", "findings": [
+                {"file": "src/lib.rs", "line": 1, "item": "opened", "measured": 7},
+                {"file": "src/lib.rs", "line": 4, "item": "checked", "measured": 8},
+                {"file": "py/app.py", "item": "read", "measured": 3}]}]}"#,
         );
-        assert_eq!(over_the_bar(&check).unwrap().get("src/a.rs#f"), Some(4));
+        assert!(ctx.checked.set(Ok(check)).is_ok());
+        let expected = [
+            ("py/app.py#read", 3),
+            ("src/lib.rs#opened", 7),
+            ("src/lib.rs#shipped", 2),
+        ];
+        assert_eq!(crate::testdir::rows(&measure(&ctx).unwrap()), expected);
     }
 
     #[test]
     fn a_tree_at_its_own_density_records_nothing() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "excess_lines_production", "verdict": "passed", "findings": []}]}"#,
-        );
-        assert_eq!(check.series(MEASURE).unwrap(), Series::new());
+        let check = sides(&[("production", "passed"), ("unknown", "passed")]);
+        assert_eq!(over_the_bar(&check, &nothing_tested), Ok(Series::new()));
     }
 
     #[test]
-    fn a_padding_measure_outpost_stopped_reporting_is_a_gate_that_could_not_run() {
-        let check = checked_from(r#"{"contract": 1, "measures": []}"#);
-        assert_eq!(
-            check.series(MEASURE).unwrap_err(),
-            "outpost no longer reports `excess_lines_production`, so nothing measured it"
-        );
+    fn a_side_outpost_stopped_reporting_is_a_gate_that_could_not_run() {
+        let stops = |held: &[(&str, &str)]| over_the_bar(&sides(held), &nothing_tested);
+        let why = |side: &str| {
+            Err(format!(
+                "outpost no longer reports `excess_lines_{side}`, so nothing measured it"
+            ))
+        };
+        assert_eq!(stops(&[]), why("production"));
+        assert_eq!(stops(&[("production", "passed")]), why("unknown"));
     }
 
     #[test]
-    fn a_measure_that_could_not_run_refuses_rather_than_reading_as_clean() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "excess_lines_production", "verdict": "cannot_run",
-               "cannot_run_reason": "the grammar could not open the tree", "findings": []}]}"#,
-        );
-        assert!(
-            check
-                .series(MEASURE)
-                .unwrap_err()
-                .contains("could not open")
-        );
+    fn a_side_that_could_not_run_refuses_rather_than_reading_as_clean() {
+        for (shipped, unplaced) in [("cannot_run", "passed"), ("passed", "cannot_run")] {
+            let check = sides(&[("production", shipped), ("unknown", unplaced)]);
+            let why = over_the_bar(&check, &nothing_tested).unwrap_err();
+            assert!(why.contains("could not open"), "{why}");
+        }
     }
 }

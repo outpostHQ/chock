@@ -22,6 +22,9 @@ chock checks itself. CI runs the same checks on Linux, macOS and Windows, with
 see what it will see. `mutest` is the slow one here (about four minutes). `history` stays off because this is a git
 repository, not an Outpost one.
 
+Tests write under `target/test-scratch`, and a test removes its directory, failed or not. Set
+`CHOCK_KEEP_SCRATCH=1` to read what a failed test left.
+
 The rules for changing the code, and for adding a check, are in [`AGENTS.md`](AGENTS.md).
 
 ## Baselines

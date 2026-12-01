@@ -6,15 +6,19 @@
     reason = "a failed unwrap in a test is the test failing, which is the point"
 )]
 
+#[path = "../src/testdir/scratch.rs"]
+mod scratch_guard;
+
 use std::path::{Path, PathBuf};
 
 use chock::run::baseline::{Baseline, Series};
 use chock::run::report::{GateReport, Verdict};
 use chock::run::{Ctx, Gate, run_one};
+use scratch_guard::Scratch;
 
 /// A scratch crate under `target/test-scratch/`, with its own `[workspace]` so cargo does not
 /// treat it as part of chock.
-fn scratch_crate(name: &str, manifest_tail: &str, files: &[(&str, &str)]) -> PathBuf {
+fn scratch_crate(name: &str, manifest_tail: &str, files: &[(&str, &str)]) -> Scratch {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/test-scratch")
         .join(format!("{name}-{}", std::process::id()));
@@ -29,7 +33,7 @@ fn scratch_crate(name: &str, manifest_tail: &str, files: &[(&str, &str)]) -> Pat
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    dir
+    Scratch(dir)
 }
 
 /// Judged against an empty record, so every item the tool reports comes back as a finding.
@@ -55,11 +59,6 @@ fn found(report: &GateReport) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A passing test leaves nothing behind; a failing one keeps its crate as the evidence.
-fn done(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 #[test]
 #[ignore = "runs the installed cargo-sort"]
 fn cargo_sort_still_names_the_package_whose_dependencies_are_out_of_order() {
@@ -76,7 +75,6 @@ fn cargo_sort_still_names_the_package_whose_dependencies_are_out_of_order() {
         (Verdict::Tripped, vec![(String::new(), named)]),
         "{report:?}"
     );
-    done(&dir);
 }
 
 #[test]
@@ -92,7 +90,6 @@ fn typos_still_names_the_file_a_misspelling_is_in() {
         (Verdict::Tripped, vec![("src/lib.rs".to_string(), word)]),
         "{report:?}"
     );
-    done(&dir);
 }
 
 #[test]
@@ -112,7 +109,6 @@ fn cargo_machete_still_names_a_dependency_nothing_uses() {
         ),
         "{report:?}"
     );
-    done(&dir);
 }
 
 /// `x * 2` and `x + 2` agree at 2, so the one test cannot kill that mutation.
@@ -127,7 +123,6 @@ fn mutest_still_reports_a_survivor_where_the_survivor_gate_reads_it() {
         found(&report).contains(&("src/lib.rs".to_string(), "math_op_add_mul_swap".to_string())),
         "{report:?}"
     );
-    done(&dir);
 }
 
 /// A record every real score is above, so cargo-crap must report regressions for the gate to read.
@@ -142,7 +137,7 @@ fn cargo_crap_still_reports_a_regression_the_crap_gate_can_name() {
                  }\n}\n";
     let files = [("src/lib.rs", lib), ("build.rs", build)];
     let dir = scratch_crate("contract-crap", "", &files);
-    let ctx = Ctx::for_root(dir.clone(), Baseline::empty("0.1.0"));
+    let ctx = Ctx::for_root(dir.to_path_buf(), Baseline::empty("0.1.0"));
     chock::gates::coverage::ensure(&ctx).unwrap();
     let args = [
         "crap",
@@ -185,5 +180,4 @@ fn cargo_crap_still_reports_a_regression_the_crap_gate_can_name() {
             .any(|finding| finding.render().contains("build.rs")),
         "{report:?}"
     );
-    done(&dir);
 }

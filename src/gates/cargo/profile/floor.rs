@@ -2,10 +2,9 @@
 //! panics, stray output, unchecked casts and undocumented items from its first commit.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use super::{CLIPPY, MANIFEST, RUST};
-use super::{Doc, Review, Sources, Tool, Value, advisory, levels, parse, slurp};
+use super::{Doc, Review, Sources, Tool, Value, advisory, levels, parse};
 use crate::project::release::{LINT_REASONS, Release};
 use crate::run::report::Finding;
 
@@ -229,17 +228,6 @@ fn record(review: &mut Review, floor: Floor, finding: Finding) {
         Floor::Advised => review.floor.push(advisory(finding)),
         Floor::Off => {}
     }
-}
-
-/// clippy's configuration at the root, which clippy reads as `.clippy.toml` before `clippy.toml`.
-pub(super) fn clippy_file(root: &Path) -> Result<Option<(String, String)>, String> {
-    for name in [".clippy.toml", "clippy.toml"] {
-        let path = root.join(name);
-        if path.is_file() {
-            return Ok(Some((name.to_string(), slurp(&path)?)));
-        }
-    }
-    Ok(None)
 }
 
 /// Holds clippy's configuration to `max-fn-params-bools = 0`, so `fn_params_excessive_bools`
@@ -686,11 +674,13 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn the_dotted_clippy_config_is_read_before_the_plain_one_as_clippy_reads_them() {
         let dir = crate::testdir::make("floor-clippy-config");
-        assert_eq!(clippy_file(&dir), Ok(None));
+        std::fs::write(dir.join(MANIFEST), "").unwrap();
+        let clippy = || super::super::at_root(&dir, Floor::Off).map(|read| read.clippy);
+        assert_eq!(clippy(), Ok(None));
         std::fs::write(dir.join("clippy.toml"), "max-fn-params-bools = 3\n").unwrap();
         std::fs::write(dir.join(".clippy.toml"), "max-fn-params-bools = 0\n").unwrap();
         assert_eq!(
-            clippy_file(&dir),
+            clippy(),
             Ok(Some((
                 ".clippy.toml".to_string(),
                 "max-fn-params-bools = 0\n".to_string()

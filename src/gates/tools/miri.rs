@@ -215,7 +215,7 @@ fn limited(ctx: &Ctx, asked: &[String]) -> Result<(Limit, Vec<String>), String> 
     let path = parent.join(format!(
         "miri-limit-{}-{}.toml",
         std::process::id(),
-        stamp()
+        crate::project::document::stamp()
     ));
     // A new file only, so a path already there, or a link planted there, is never written through.
     let mut file = std::fs::File::create_new(&path).map_err(failed)?;
@@ -229,13 +229,6 @@ fn limited(ctx: &Ctx, asked: &[String]) -> Result<(Limit, Vec<String>), String> 
     );
     args.push(format!("--tool-config-file=chock:{}", limit.0.display()));
     Ok((limit, args))
-}
-
-/// Nanoseconds since the epoch, so a crashed run's file under a reused pid is never in the way.
-fn stamp() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or_default(|since| since.as_nanos())
 }
 
 /// The suite's verdict, naming each failed test: a failed assertion prints no span chock reads.

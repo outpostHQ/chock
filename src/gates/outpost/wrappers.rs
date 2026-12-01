@@ -36,8 +36,16 @@ const FIX: &str = "make each wrapper's call in its one caller, then remove the w
 /// The parts of `outpost graph export --format json` this gate reads.
 #[derive(Deserialize)]
 struct Graph {
+    #[serde(default)]
+    header: Header,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+}
+
+#[derive(Default, Deserialize)]
+struct Header {
+    #[serde(default)]
+    unknown: Vec<super::Unread>,
 }
 
 #[derive(Deserialize)]
@@ -117,8 +125,9 @@ fn exported(
             ));
         }
         let text = std::fs::read(&file).map_err(|e| format!("outpost wrote no call graph: {e}"))?;
-        serde_json::from_slice(&text)
-            .map_err(|e| format!("outpost wrote a call graph chock cannot read: {e}"))
+        let graph: Graph = serde_json::from_slice(&text)
+            .map_err(|e| format!("outpost wrote a call graph chock cannot read: {e}"))?;
+        super::answered(&graph.header.unknown).map(|()| graph)
     });
     drop(std::fs::remove_file(&file));
     read
@@ -659,6 +668,11 @@ mod tests {
                 std::fs::write(argv[5], "{").unwrap();
                 Ok(Output::of(Some(0), "", ""))
             }),
+            exported(root, |_, argv| {
+                let unread = r#"{"header":{"unknown":[{"language":"rust","why":"cargo metadata failed","files":9}]},"nodes":[],"edges":[]}"#;
+                std::fs::write(argv[5], unread).unwrap();
+                Ok(Output::of(Some(0), "", ""))
+            }),
         ]
         .map(|read| read.err().unwrap_or_default());
         let said = [
@@ -666,6 +680,7 @@ mod tests {
             "outpost could not export the call graph of this tree",
             "outpost wrote no call graph",
             "outpost wrote a call graph chock cannot read",
+            "outpost could not read 9 Rust file(s): cargo metadata failed",
         ];
         for (error, start) in errors.iter().zip(said) {
             assert!(error.starts_with(start), "{error}");

@@ -597,7 +597,7 @@ fn all_on(config: Option<&Config>) -> Result<Vec<&'static run::Gate>, String> {
 }
 
 fn unknown_gate(name: &str) -> String {
-    let known: Vec<&str> = gates::registry().iter().map(|g| g.name).collect();
+    let known = gates::names();
     let guess = crate::usage::guess(name, &known, "");
     format!("no gate named `{name}` (`chock gates` lists every gate){guess}")
 }
@@ -615,7 +615,7 @@ fn enabled_by(config: &Config) -> Result<Vec<&'static run::Gate>, String> {
 /// refused, so a misspelt check never stops quietly; any other a newer chock wrote, so it is skipped.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn skip_unknown(config: &Config) -> Result<(), String> {
-    let known: Vec<&str> = gates::registry().iter().map(|g| g.name).collect();
+    let known = gates::names();
     let (removed, stale) = by_age(config.unknown(&known));
     if let Some(typo) = stale
         .iter()

@@ -171,8 +171,26 @@ chock keeps the files in `CHOCK_TOOLS`, else in `chock-tools` in cargo's home, s
   makes no wrapper. The fix makes the call in the caller and removes the wrapper.
 - **What `unreferenced` needs.** Outpost sets apart the entities whose callers it cannot know, such
   as an impl of a trait from another crate, or a name that stands where the graph has no link.
-  `unreferenced` counts only the rest. An Outpost that does not print `unknown_callers` may mix
-  them in, so the gate refuses its answer.
+  `unreferenced` counts only the rest. An Outpost that does not print `lines_unknown_callers` may
+  mix them in, so the gate refuses its answer.
+- **Code that Outpost cannot place.** Outpost says of each line whether it is in production or in
+  tests. Where it cannot say, as in a file behind `#[cfg(windows)]`, `duplicates`, `padding` and
+  `boundaries` count the line as shipped. `duplicates` counts a group with copies in production
+  and in tests too, unless fewer than 2 of its copies can ship. `unreferenced` and `wrappers` need
+  every caller, so a Rust file that Outpost could not read stops them with exit 2 and the reason.
+- **What `duplication` adds as candidates.** A function too small to compare alone can be one of
+  several that an `impl` block copies from another block. Two blocks are a candidate where each
+  has 2 or more such functions with 70 syntax nodes or more together, they implement one trait or
+  are both inherent, and their functions are as alike as two copied functions must be.
+- **What `lean` adds as candidates.** Three rules about constants, read in shipped code. They
+  take a `const` or `static` of a file or module whose value is one literal:
+  - a name of two or more words that another file or module declares with another value;
+  - such a name that another file or module declares with the same value;
+  - a text of 8 characters or more, and more than one word, that code writes out where a constant
+    of the tree holds it.
+
+  A constant with a `cfg` is left out, as is one in a trait, an `impl` or a function. Two places
+  can mean two things, so a candidate never trips the gate: `chock explain lean` lists each one.
 - **`test` reads the failures of a runner's own stage.** A `runner` can check cases that are no
   Rust test, such as a ledger of scenarios. Where no test failed, each line `FAIL <case> <why>` in
   its output is a finding at that case. A nextest line `FAIL [ 0.005s] ...` is a test, not a case.

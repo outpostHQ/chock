@@ -137,6 +137,15 @@ impl Finding {
         }
     }
 
+    /// Whether only tests build the place this finding is at, as `tested` knows the tree.
+    #[must_use]
+    pub fn in_tests(&self, tested: Tested<'_>) -> bool {
+        let line = self
+            .line
+            .map_or(0, |line| usize::try_from(line).unwrap_or(usize::MAX));
+        tested(&self.file, line)
+    }
+
     /// This finding as chock reports one under `measure`, with Outpost's file, line and message.
     #[must_use]
     pub fn site(&self, measure: &str) -> crate::run::report::Finding {
@@ -147,6 +156,57 @@ impl Finding {
             .fold(at, crate::run::report::Finding::line)
     }
 }
+
+/// Findings as a ratchet series, keyed by file and item so a key survives edits above it. Each
+/// value is the largest `measured` at that key, or one.
+#[must_use]
+pub fn series(findings: &[&Finding]) -> crate::run::baseline::Series {
+    let mut series = crate::run::baseline::Series::new();
+    for found in findings {
+        let key = found.key();
+        let worst = series
+            .get(&key)
+            .unwrap_or(0)
+            .max(found.measured.unwrap_or(1));
+        series.set(&key, worst);
+    }
+    series
+}
+
+/// The side of a measure that holds what Outpost cannot place in shipped code or in test code, such
+/// as a module this machine does not build, or a language it has no analyzer for.
+pub const UNKNOWN: &str = "unknown";
+
+/// Files the reference graph has no answer for, and why.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Unread {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    why: String,
+    #[serde(default)]
+    files: u64,
+}
+
+/// What Outpost says of a file this machine does not build, such as a module for another system.
+const NOT_BUILT: &str = "the index holds no such file";
+
+/// Whether the graph answers for the Rust this machine builds.
+/// # Errors
+/// Outpost read none of some Rust files for a reason of its own, so a zero would say nothing.
+pub fn answered(unread: &[Unread]) -> Result<(), String> {
+    let stops =
+        |unread: &&Unread| unread.language.as_deref() == Some("rust") && unread.why != NOT_BUILT;
+    unread.iter().find(stops).map_or(Ok(()), |unread| {
+        let (files, why) = (unread.files, &unread.why);
+        Err(format!(
+            "outpost could not read {files} Rust file(s): {why}"
+        ))
+    })
+}
+
+/// Whether only tests build a line of a file: the file and its 1-based line, or 0 for the file.
+pub type Tested<'a> = &'a dyn Fn(&str, usize) -> bool;
 
 impl Check {
     /// Every measure whose name `wanted` accepts; the caller decides whether none is an error.
@@ -168,21 +228,23 @@ impl Check {
             .ran()
     }
 
-    /// One measure's findings as a ratchet series, keyed by file and item so a key survives edits
-    /// above it. Each value is the largest `measured` at that key, or one.
+    /// What measure `name` finds in code that ships: all of its production side, and each finding
+    /// of the other `sides` that `ships` does not show to be test code.
     /// # Errors
-    /// A measure that Outpost no longer reports or that could not run.
-    pub fn series(&self, name: &str) -> Result<crate::run::baseline::Series, String> {
-        let mut series = crate::run::baseline::Series::new();
-        for found in &self.measure(name)?.findings {
-            let key = found.key();
-            let worst = series
-                .get(&key)
-                .unwrap_or(0)
-                .max(found.measured.unwrap_or(1));
-            series.set(&key, worst);
+    /// A side that Outpost does not report or that could not run, so code it cannot place never
+    /// reads as clean.
+    pub fn shipped(
+        &self,
+        name: &str,
+        sides: &[&str],
+        ships: &dyn Fn(&Finding) -> bool,
+    ) -> Result<Vec<&Finding>, String> {
+        let side = |side: &str| self.measure(&format!("{name}_{side}"));
+        let mut found: Vec<&Finding> = side("production")?.findings.iter().collect();
+        for other in sides {
+            found.extend(side(other)?.findings.iter().filter(|found| ships(found)));
         }
-        Ok(series)
+        Ok(found)
     }
 
     /// The non-advisory sites of each measure whose count rose past its record, so a rise names
@@ -238,6 +300,17 @@ pub fn once(ctx: &crate::run::Ctx) -> Result<&Check, String> {
         .map_err(Clone::clone)
 }
 
+/// What `read` makes of the run's check, given which lines only tests build.
+/// # Errors
+/// A check that cannot run, a tree that cannot be walked, or what `read` refuses.
+pub fn judged<T>(
+    ctx: &crate::run::Ctx,
+    read: impl FnOnce(&Check, Tested<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let code = crate::gates::metrics::prodlines::TestCode::of(ctx)?;
+    read(once(ctx)?, &|file, line| code.holds(file, line))
+}
+
 /// Read one `outpost check --json`, refusing a contract this chock does not know.
 /// # Errors
 /// Output that does not parse, or a contract newer than `CONTRACT`.
@@ -280,9 +353,80 @@ mod tests {
             0,
         ))
         .unwrap();
-        let series = check.series("scattered_imports_production").unwrap();
+        let found = &check
+            .measure("scattered_imports_production")
+            .unwrap()
+            .findings;
+        let series = series(&found.iter().collect::<Vec<_>>());
         assert_eq!(series.get("src/gates/crap.rs"), Some(1));
         assert_eq!(series.get("src/init.rs"), Some(1));
+    }
+
+    /// The contract: a graph that could not read some Rust is no graph that found nothing in it. A
+    /// file this machine does not build and a language with no analyzer stop nothing.
+    #[test]
+    fn rust_the_graph_could_not_read_stops_the_gates_that_read_it() {
+        let unread = |language: &str, why: &str| {
+            let text = format!(r#"[{{"language": {language}, "why": "{why}", "files": 105}}]"#);
+            let unread: Vec<Unread> = serde_json::from_str(&text).unwrap();
+            answered(&unread)
+        };
+        let why = "`cargo metadata` failed: no such package";
+        assert_eq!(
+            unread("\"rust\"", why).unwrap_err(),
+            "outpost could not read 105 Rust file(s): `cargo metadata` failed: no such package"
+        );
+        assert_eq!(unread("\"rust\"", NOT_BUILT), Ok(()));
+        assert_eq!(unread("\"python\"", why), Ok(()));
+        assert_eq!(unread("null", "no analyzer reads this language"), Ok(()));
+        assert_eq!(answered(&[]), Ok(()));
+    }
+
+    /// A side Outpost has not answered for is an error; the production side is never placed again.
+    #[test]
+    fn what_ships_is_the_production_side_and_what_is_not_test_code_of_the_others() {
+        let row = |side: &str, file: &str| {
+            format!(
+                r#"{{"measure": "m_{side}", "verdict": "passed", "findings": [{{"file": "{file}", "line": 3}}]}}"#
+            )
+        };
+        let check = checked(&said(
+            &format!(
+                r#"{{"contract": 1, "measures": [{}, {}]}}"#,
+                row("production", "a.rs"),
+                row("unknown", "b.rs")
+            ),
+            0,
+        ))
+        .unwrap();
+        let files = |sides: &[&str], ships: &dyn Fn(&Finding) -> bool| {
+            let found = check.shipped("m", sides, ships)?;
+            Ok::<_, String>(found.iter().map(|one| one.file.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(files(&[UNKNOWN], &|_| true).unwrap(), ["a.rs", "b.rs"]);
+        assert_eq!(files(&[UNKNOWN], &|_| false).unwrap(), ["a.rs"]);
+        assert_eq!(files(&[], &|_| true).unwrap(), ["a.rs"]);
+        let why = files(&["mixed", UNKNOWN], &|_| true).unwrap_err();
+        assert!(why.contains("`m_mixed`"), "{why}");
+    }
+
+    #[test]
+    fn a_finding_is_placed_by_its_file_and_line() {
+        let finding = |line: &str| -> Finding {
+            serde_json::from_str(&format!(r#"{{"file": "a.rs"{line}}}"#)).unwrap()
+        };
+        let at = |found: &Finding| {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let said = found.in_tests(&|file, line| {
+                seen.borrow_mut().push((file.to_string(), line));
+                line == 7
+            });
+            (said, seen.into_inner())
+        };
+        let place = |line: usize| vec![("a.rs".to_string(), line)];
+        assert_eq!(at(&finding(", \"line\": 7")), (true, place(7)));
+        assert_eq!(at(&finding(", \"line\": 8")), (false, place(8)));
+        assert_eq!(at(&finding("")), (false, place(0)));
     }
 
     /// A `note` finding is advisory and names no site either.

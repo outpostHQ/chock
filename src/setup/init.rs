@@ -418,10 +418,7 @@ fn switched_on_unmeasured(gate: &run::Gate, root: &Path) -> Option<&'static str>
 
 /// Runs every candidate against the tree, which is why `init --local` is not instant.
 fn choose_gates(root: &Path, pace: Pace) -> (Config, String) {
-    let baseline = crate::project::document::read::<Baseline>(root)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| Baseline::empty(env!("CARGO_PKG_VERSION")));
+    let baseline = Baseline::of(root);
     // Read before anything is measured, so a project's own test command is the one init runs.
     let said = crate::project::document::read::<Config>(root)
         .ok()

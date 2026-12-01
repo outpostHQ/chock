@@ -42,10 +42,7 @@ pub(crate) fn passing_and_off(root: &std::path::Path, config: &Config) -> Vec<St
         &Ctx {
             vcs: crate::project::vcs::holding(root, Some(config)),
             root: root.to_path_buf(),
-            baseline: crate::project::document::read::<Baseline>(root)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Baseline::empty(env!("CARGO_PKG_VERSION"))),
+            baseline: Baseline::of(root),
             ..Ctx::from_config(Some(config))
         },
         &|gate, ctx| run::run_one(gate, ctx).verdict,

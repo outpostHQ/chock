@@ -415,18 +415,25 @@ pub fn run_paced(
     run_full(program, args, cwd, ALL, env, &mut (), Some(pace))
 }
 
-/// The `Moving` of a tool with a deadline in all: no line restarts it.
+/// The `Moving` of a tool with a deadline in all: only a wait for a lock restarts it.
 fn never(_line: &str) -> bool {
     false
 }
 
-/// What restarts the deadline, the limit on the whole run, and the limit since the last progress:
-/// a paced tool has no limit in all, only one since its last progress.
-fn pacing(pace: Option<Pace>) -> (Moving, std::time::Duration, std::time::Duration) {
+/// What restarts the deadline, the deadline, and how a run that passed it is told.
+fn pacing(pace: Option<Pace>) -> (Moving, std::time::Duration, &'static str) {
     match pace {
-        Some((moving, idle)) => (moving, std::time::Duration::MAX, idle),
-        None => (never, deadline(), std::time::Duration::MAX),
+        Some((moving, idle)) => (moving, idle, "no progress for"),
+        None => (never, deadline(), "still running after"),
     }
+}
+
+/// Whether cargo says that it waits for a lock another run holds. The deadline starts again when
+/// that wait begins and when it ends, so two runs that wait for each other still end.
+fn waits(line: &str) -> bool {
+    strip_colour(line)
+        .trim_start()
+        .starts_with("Blocking waiting for file lock")
 }
 
 /// The caller's watchdog, and a deadline that each line showing progress restarts.
@@ -436,13 +443,14 @@ struct Paced<'a> {
     seen: u64,
     since: std::time::Instant,
     limit: std::time::Duration,
+    told: &'static str,
 }
 
 impl<'a> Paced<'a> {
     fn new(
         inner: &'a mut dyn Watchdog,
         moved: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        limit: std::time::Duration,
+        (limit, told): (std::time::Duration, &'static str),
     ) -> Self {
         Self {
             inner,
@@ -450,6 +458,7 @@ impl<'a> Paced<'a> {
             seen: 0,
             since: std::time::Instant::now(),
             limit,
+            told,
         }
     }
 }
@@ -464,7 +473,8 @@ impl Watchdog for Paced<'_> {
         }
         if past(self.since.elapsed(), self.limit) {
             Err(format!(
-                "no progress for {}s{RAISED}; cleanup requested",
+                "{} {}s{RAISED}; cleanup requested",
+                self.told,
                 self.limit.as_secs()
             ))
         } else {
@@ -479,10 +489,12 @@ impl Watchdog for Paced<'_> {
 /// The first bytes of a line that `Moving` reads: room for colour codes, indent and a status word.
 const LINE_START: usize = 64;
 
-/// A pipe that counts, as its bytes pass, each line `moving` accepts.
+/// A pipe that counts, as its bytes pass, each line `moving` accepts, each wait for a lock, and the
+/// line after that wait.
 struct Counted<R> {
     inner: R,
     start: Vec<u8>,
+    waited: bool,
     moving: Moving,
     moved: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -495,6 +507,7 @@ fn counted<R>(
     pipe.map(|inner| Counted {
         inner,
         start: Vec::new(),
+        waited: false,
         moving,
         moved: std::sync::Arc::clone(moved),
     })
@@ -518,10 +531,17 @@ impl<R> Counted<R> {
             }
             return;
         }
-        if (self.moving)(&String::from_utf8_lossy(&self.start)) {
+        self.end_line();
+    }
+
+    fn end_line(&mut self) {
+        let line = String::from_utf8_lossy(&self.start);
+        let waits = waits(&line);
+        if (self.moving)(&line) || waits || self.waited {
             self.moved
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        self.waited = waits;
         self.start.clear();
     }
 }
@@ -787,7 +807,7 @@ fn run_full(
         Process::spawn(&mut command).map_err(|e| fail(Stage::Spawn, e.to_string()))?;
 
     let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (counts, whole, idle) = pacing(pace);
+    let (counts, limit, told) = pacing(pace);
     // Each pipe drains on its own thread: reading one to EOF first deadlocks once the other fills.
     let out = counted(process.child.stdout.take(), counts, &moved);
     let reading_out = captured_kept(out, held.cap, held.keep);
@@ -795,14 +815,14 @@ fn run_full(
         counted(process.child.stderr.take(), counts, &moved),
         held.cap,
     );
-    let mut paced = Paced::new(watchdog, moved, idle);
+    let mut paced = Paced::new(watchdog, moved, (limit, told));
     let mut sampled = peak::Sampled::new(&mut paced, process.child.id());
     finish_capture(
         &mut process,
         program,
         &reading_out,
         &reading_err,
-        whole,
+        std::time::Duration::MAX,
         DRAIN,
         &mut sampled,
     )
@@ -1512,6 +1532,48 @@ mod tests {
         assert!(!never("PASS a"));
     }
 
+    /// The wait for a lock and the line that ends it each restart the deadline; no other line does.
+    #[test]
+    fn the_time_cargo_waits_for_a_lock_is_not_the_tools_own() {
+        let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut pipe = counted(Some(std::io::empty()), never, &moved).unwrap();
+        let lines = [
+            ("   Compiling a v0.1.0", 0),
+            ("    Blocking waiting for file lock on build directory", 1),
+            ("   Compiling b v0.1.0", 2),
+            ("   Compiling c v0.1.0", 2),
+            (
+                "\u{1b}[1m\u{1b}[36m    Blocking\u{1b}[0m waiting for file lock on package cache",
+                3,
+            ),
+            ("    Blocking waiting for file lock on build directory", 4),
+            ("    Finished `dev` profile", 5),
+            ("test blocking::waits ... ok", 5),
+        ];
+        for (line, counted) in lines {
+            for byte in line.bytes().chain(*b"\n") {
+                pipe.feed(byte);
+            }
+            let seen = moved.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(seen, counted, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_no_pace_is_limited_by_the_deadline_and_a_paced_one_by_its_own_wait() {
+        let (moving, limit, told) = pacing(None);
+        assert_eq!(
+            (moving("PASS a"), limit, told),
+            (false, deadline(), "still running after")
+        );
+        let wait = std::time::Duration::from_secs(7);
+        let (moving, limit, told) = pacing(Some((stopping, wait)));
+        assert_eq!(
+            (moving("PASS a"), limit, told),
+            (true, wait, "no progress for")
+        );
+    }
+
     #[test]
     fn a_counted_pipe_keeps_only_the_start_of_a_long_line() {
         let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1538,14 +1600,15 @@ mod tests {
         let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut quiet = ();
         let hour = std::time::Duration::from_secs(3600);
-        let mut paced = Paced::new(&mut quiet, std::sync::Arc::clone(&moved), hour);
+        let told = "no progress for";
+        let mut paced = Paced::new(&mut quiet, std::sync::Arc::clone(&moved), (hour, told));
         assert_eq!(paced.poll(), Ok(()));
         moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(paced.poll(), Ok(()));
         assert_eq!(paced.seen, 1);
 
         let short = std::time::Duration::from_millis(200);
-        let mut paced = Paced::new(&mut quiet, std::sync::Arc::clone(&moved), short);
+        let mut paced = Paced::new(&mut quiet, std::sync::Arc::clone(&moved), (short, told));
         std::thread::sleep(short + short / 2);
         moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(paced.poll(), Ok(()), "progress restarts the deadline");
@@ -1553,7 +1616,7 @@ mod tests {
         let mut paced = Paced::new(
             &mut quiet,
             std::sync::Arc::clone(&moved),
-            std::time::Duration::ZERO,
+            (std::time::Duration::ZERO, told),
         );
         assert_eq!(
             paced.poll(),
@@ -1562,7 +1625,7 @@ mod tests {
         assert_eq!(paced.complete(), Ok(()));
 
         let mut refusing = Refusing;
-        let mut paced = Paced::new(&mut refusing, moved, hour);
+        let mut paced = Paced::new(&mut refusing, moved, (hour, told));
         assert_eq!(paced.poll(), Err("refused".to_string()));
         assert_eq!(paced.complete(), Err("incomplete".to_string()));
     }
