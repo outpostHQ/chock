@@ -316,7 +316,8 @@ pub const LCOV: &str = "{lcov}";
 #[must_use]
 pub fn default_coverage() -> Coverage {
     // Not `--all-targets`: a `harness = false` bench refuses nextest's listing.
-    let argv = "cargo llvm-cov nextest --workspace --no-tests=pass --lcov --output-path";
+    let argv =
+        "cargo llvm-cov nextest --workspace --no-tests=pass --no-fail-fast --lcov --output-path";
     let argv: Vec<String> = argv.split(' ').chain([LCOV]).map(str::to_string).collect();
     Coverage {
         // chock's own command, so chock knows what it calls. A project with its own must say.
@@ -335,6 +336,9 @@ pub struct Coverage {
     /// The commands `argv` calls, which chock cannot see in a project's own command.
     pub tools: Vec<String>,
     pub(crate) report: std::sync::Arc<std::sync::OnceLock<Result<gates::coverage::Report, String>>>,
+    /// Whether this run's one coverage run also gives the `test` verdict: where the runner and the
+    /// command are chock's own and both gates run, they run the same suite.
+    pub serves_tests: bool,
 }
 
 impl From<Vec<String>> for Coverage {
@@ -343,6 +347,7 @@ impl From<Vec<String>> for Coverage {
             argv,
             tools: Vec::new(),
             report: std::sync::Arc::default(),
+            serves_tests: false,
         }
     }
 }
@@ -426,38 +431,77 @@ pub fn coverage_for(config: Option<&crate::project::config::Config>) -> Coverage
     coverage
 }
 
-/// What `--package=NAME` and `--filter=TEXT` narrow `test` to, and `--mutate=FILE,...` or
-/// `--mutest-partition=K/N` narrow `mutest` to; the default is all of it.
+/// The gates that a narrowed suite narrows: the run of the suite, and the coverage run.
+pub(crate) const SUITE: [&str; 4] = ["test", "idempotent", "coverage", "crap"];
+
+/// What `--package=NAME,...` and `--filter=TEXT` narrow `test` to, and `--mutate=FILE,...` or
+/// `--mutest-partition=K/N` narrow `mutest` to; a push narrows the suite to the members it reaches.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scope {
-    /// The one package `test` runs, from `--package`.
-    pub package: Option<String>,
+    /// The packages the suite runs, from `--package`, or the members a push reaches.
+    pub packages: Vec<String>,
     /// The text that test names must hold, from `--filter`.
     pub filter: Option<String>,
     /// The files `mutest` mutates, from `--mutate`.
     pub mutate: Vec<String>,
     /// The part of the crate's files `mutest` mutates, from `--mutest-partition`.
     pub part: Option<crate::gates::tools::miri::Part>,
+    /// Where the members lie that a push reaches, so `coverage` and `crap` judge their files alone.
+    pub reach: Option<Reach>,
 }
 
 impl Scope {
-    /// The part, as a verdict key names it; `None` for the whole suite.
+    /// The part that narrows `gate`, as a verdict key names it; `None` where it runs all of it.
     #[must_use]
-    pub fn named(&self) -> Option<String> {
-        let mutate = (!self.mutate.is_empty()).then(|| self.mutate.join(","));
+    pub fn named_for(&self, gate: &str) -> Option<String> {
+        let listed = |names: &[String]| (!names.is_empty()).then(|| names.join(","));
         let part = self
             .part
             .map(|part| format!("{}-of-{}", part.index, part.of));
+        let suite: &[&str] = &["test", "idempotent"];
         let parts: Vec<String> = [
-            ("package", &self.package),
-            ("filter", &self.filter),
-            ("mutate", &mutate),
-            ("part", &part),
+            ("package", listed(&self.packages), &SUITE[..]),
+            ("filter", self.filter.clone(), suite),
+            ("mutate", listed(&self.mutate), &["mutest"]),
+            ("part", part, &["mutest"]),
         ]
         .into_iter()
-        .filter_map(|(name, value)| value.as_ref().map(|value| format!("{name}={value}")))
+        .filter(|(_, _, gates)| gates.contains(&gate))
+        .filter_map(|(name, value, _)| value.map(|value| format!("{name}={value}")))
         .collect();
         (!parts.is_empty()).then(|| parts.join(":"))
+    }
+}
+
+/// Where the members lie, and which of them a push reaches, so that `coverage` and `crap` judge
+/// only the files of the members that the run tested.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reach {
+    /// Each member's directory under the root, the deepest first, and whether the change reaches it.
+    dirs: Vec<(String, bool)>,
+}
+
+impl Reach {
+    /// The reach of these member directories, each marked reached or not.
+    #[must_use]
+    pub fn of(mut dirs: Vec<(String, bool)>) -> Self {
+        dirs.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
+        Self { dirs }
+    }
+
+    /// Whether the change reaches the member that holds `file`, a path under the root. A file that
+    /// no member holds is judged, as a run of every member judges it.
+    #[must_use]
+    pub fn holds(&self, file: &str) -> bool {
+        let owner = self.dirs.iter().find(|(dir, _)| Self::under(file, dir));
+        owner.is_none_or(|(_, reached)| *reached)
+    }
+
+    /// Whether `file` is under `dir`; every file is under the root, `""`.
+    #[must_use]
+    pub fn under(file: &str, dir: &str) -> bool {
+        let rest = file.strip_prefix(dir);
+        dir.is_empty() || rest.is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -487,14 +531,14 @@ mod tests {
     #[test]
     fn a_verdict_key_names_each_narrowing_of_the_suite() {
         let part = Some(crate::gates::tools::miri::Part { index: 2, of: 4 });
-        let package = Some("a".to_string());
         let scope = Scope {
-            package,
+            packages: vec!["a".to_string()],
             part,
             ..Scope::default()
         };
-        assert_eq!(scope.named().as_deref(), Some("package=a:part=2-of-4"));
-        assert_eq!(Scope::default().named(), None);
+        assert_eq!(scope.named_for("test").as_deref(), Some("package=a"));
+        assert_eq!(scope.named_for("mutest").as_deref(), Some("part=2-of-4"));
+        assert_eq!(Scope::default().named_for("test"), None);
     }
 
     #[test]

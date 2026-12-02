@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::exec::{self, Exit};
+use crate::run::Reach;
 use crate::run::debt::{Debt, Held};
 use crate::run::report::{Finding, Gating};
 use crate::run::verdicts::Reads;
@@ -53,7 +54,8 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
     let record = or_first(held, &ctx.root, &baseline, &|| whole_scores(ctx))?;
     let out = crap(&ctx.root, &["--baseline", &baseline, "--fail-regression"])?;
     let left = crate::gates::coverage::unmerged(ctx);
-    judged(&out.stdout, out.exit(), &ctx.root, &record).map(|it| it.read_in_part(&left))
+    let reach = ctx.scope.reach.as_ref();
+    judged(&out.stdout, out.exit(), &ctx.root, &record, reach).map(|it| it.read_in_part(&left))
 }
 
 /// What cargo-crap leaves out: a build script, which no coverage run reaches, and a file of test
@@ -580,8 +582,14 @@ fn unread(report: &Delta) -> bool {
 
 /// The verdict from cargo-crap's report, with how many functions are over the threshold now and
 /// on record. cargo-crap exits zero over a new function at any score, so the report decides.
-fn judged(json: &str, exit: Exit, root: &Path, record: &[Scored]) -> Result<Outcome, String> {
-    let report = read(json)?;
+fn judged(
+    json: &str,
+    exit: Exit,
+    root: &Path,
+    record: &[Scored],
+    reach: Option<&Reach>,
+) -> Result<Outcome, String> {
+    let mut report = read(json)?;
     if unread(&report) {
         return Err(
             "the coverage report names no file cargo-crap scored, so nothing was measured"
@@ -594,8 +602,13 @@ fn judged(json: &str, exit: Exit, root: &Path, record: &[Scored]) -> Result<Outc
             .entries
             .iter()
             .any(|entry| entry.status == "regressed");
-    let held =
-        u64::try_from(record.iter().filter(|entry| entry.over()).count()).unwrap_or(u64::MAX);
+    // A run cut to the members a push reached judges their files alone.
+    let shown = |file: &str| crate::project::relative(root, Path::new(file));
+    let judges = |file: &str| reach.is_none_or(|reach| reach.holds(&shown(file)));
+    report.entries.retain(|entry| judges(&entry.file));
+    report.removed.retain(|gone| judges(&gone.file));
+    let over = record.iter().filter(|entry| entry.over());
+    let held = u64::try_from(over.filter(|entry| judges(&entry.file)).count()).unwrap_or(u64::MAX);
     let delta = paired(report, record, root);
     // A function that only got shorter scores higher with no new branch and no new untested line.
     let no_worse = |now: Inputs, was: Inputs| {
@@ -633,6 +646,19 @@ fn judged(json: &str, exit: Exit, root: &Path, record: &[Scored]) -> Result<Outc
 mod tests {
     use super::*;
     use crate::run::baseline::Baseline;
+
+    /// The judgment of a run of every member, which a reach that names no member leaves the same.
+    fn judged(json: &str, exit: Exit, root: &Path, record: &[Scored]) -> Result<Outcome, String> {
+        let whole = super::judged(json, exit, root, record, None);
+        let cut = super::judged(json, exit, root, record, Some(&Reach::default()));
+        if cut == whole {
+            whole
+        } else {
+            Err(format!(
+                "a reach that names no member changed {whole:?} to {cut:?}"
+            ))
+        }
+    }
 
     fn ctx_in(dir: std::path::PathBuf) -> Ctx {
         Ctx::for_root(dir, Baseline::empty("0.1.0"))
@@ -828,6 +854,25 @@ mod tests {
     const HELD: &str = r#"{"entries":[
       {"file":"src/a.rs","function":"parse","line":10,"crap":42.0},
       {"file":"src/e.rs","function":"old","line":9,"crap":56.0}]}"#;
+
+    /// A run of the members a push reached judges their functions alone, and a regression in
+    /// another member still explains why cargo-crap failed.
+    #[test]
+    fn a_narrowed_run_judges_only_the_functions_of_the_members_it_reached() {
+        let report = r#"{"entries":[
+          {"file":"/w/crates/a/src/lib.rs","function":"parse","line":12,"cyclomatic":9.0,
+           "coverage":0.0,"crap":90.0,"status":"regressed","baseline_crap":42.0},
+          {"file":"/w/crates/b/src/lib.rs","function":"steady","line":7,"cyclomatic":2.0,
+           "coverage":100.0,"crap":2.0,"status":"unchanged","baseline_crap":2.0}]}"#;
+        let record = held(
+            r#"{"entries":[{"file":"crates/a/src/lib.rs","function":"parse","line":10,"crap":42.0}]}"#,
+        );
+        let reach = Reach::of(vec![("crates/a".into(), false), ("crates/b".into(), true)]);
+        let root = Path::new("/w");
+        let narrowed = super::judged(report, Exit::Failure, root, &record, Some(&reach));
+        assert_eq!(narrowed, Ok(Outcome::passed().counting(0, 0, UNIT)));
+        assert!(!judged(report, Exit::Failure, root, &record).unwrap().passed);
+    }
 
     #[test]
     fn a_function_that_got_worse_and_a_new_one_over_the_threshold_both_trip() {

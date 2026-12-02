@@ -61,7 +61,10 @@
     "features": {
       "description": "Named Cargo features for chock-owned compiler commands. Custom runner and coverage commands remain unchanged. Tools that cannot represent the requested scope refuse rather than silently ignore it; unused-deep deliberately audits all features.",
       "type": "array",
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "uniqueItems": true
     },
     "no_default_features": {
@@ -145,14 +148,30 @@
       ]
     },
     "stage": {
-      "description": "Where a gate runs, for each gate whose default does not suit this project. `commit`: the pre-commit hook, the pre-push hook and CI. `push`: the pre-push hook and CI. `ci`: CI only. `manual`: only a `chock run` that somebody starts, so nothing enforces it, and `chock doctor` lists it. A gate that needs no compiler defaults to `commit`, and one that compiles defaults to `push`. A plain `chock run` runs every stage. `chock stage` writes this, and naming a gate's default stage removes its entry.",
+      "description": "Where a gate runs, for each gate whose default does not suit this project. A word names the first step, and each later step runs the gate too: `commit` is the pre-commit hook, the pre-push hook and CI; `push` is the pre-push hook and CI; `ci` is CI only; `manual` is only a `chock run` that somebody starts, so nothing enforces it, and `chock doctor` lists it. A list names the steps themselves: `[\"commit\"]` is the pre-commit hook alone, and `[\"commit\", \"ci\"]` leaves the push out. A gate that needs no compiler defaults to `commit`, one that compiles to `push`, and `commands-build`, `idempotent`, `msrv` and `unused-deep` to `ci`. A plain `chock run` runs every stage. `chock stage` writes this, and naming a gate's default steps removes its entry.",
       "type": "object",
       "additionalProperties": {
-        "enum": [
-          "commit",
-          "push",
-          "ci",
-          "manual"
+        "oneOf": [
+          {
+            "enum": [
+              "commit",
+              "push",
+              "ci",
+              "manual"
+            ]
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "commit",
+                "push",
+                "ci"
+              ]
+            }
+          }
         ]
       }
     },

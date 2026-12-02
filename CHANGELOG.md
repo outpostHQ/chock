@@ -7,6 +7,24 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.23.0] - 2026-12-02
 
+- **Each gate runs at the steps you name.** `chock stage fmt commit,ci` runs `fmt` at each commit
+  and in CI, but not again at the push. `chock stage typos commit --only` runs it at the commit
+  alone. One word still names the first step, so `chock stage lint ci` keeps its meaning. The config
+  holds a word or a list, and `chock gates` shows the steps of each gate.
+- **A push runs the suite once.** Where `test` and `coverage` both run with chock's own commands,
+  the coverage run gives the `test` verdict too. `commands-build`, `idempotent`, `msrv` and
+  `unused-deep` build or run a second time, so they start at `ci` now. **On upgrade:** a project
+  that wants one of them at the push runs `chock stage <gate> push`.
+- **A push runs the suite only for the packages that the change reaches:** each member with a
+  changed file, and each member that depends on one. `coverage` and `crap` judge only their files.
+  A change to the lock, the toolchain, cargo's config, chock's config or a file that no member holds
+  runs every package, and CI always runs every package.
+- **Kept verdicts reach every worktree and every clone.** The store is in the git directory now, so
+  the worktrees of one clone share it. The pre-commit hook commits the passes it holds to
+  `.chock/cache.jsonl`, and another clone with the same files recalls them. On chock itself, 34 of
+  43 commit gates answered at once, and the run took 2 s, not 9 s. CI never reads the file. **On
+  upgrade:** the old `.chock/verdicts.json` is not read; `chock cache clear` removes it.
+
 - **`chock copies` finds the code that a tree says twice, in ten languages.** It reads C and C++,
   C#, Dart, F#, Go, JavaScript, TypeScript, PHP, Python and Rust with no parser. Each group of
   places that say the same comes with a plan: what stays, which values become parameters, and

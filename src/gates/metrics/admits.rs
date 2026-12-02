@@ -158,8 +158,9 @@ mod tests {
                     AXIOM Choice == TRUE\n  (* N *)\nTHEOREM T ==\nASSUME NEW y PROVE y = y\n\
                     \\* ASSUME TRUE\n  ASSUME TRUE\n====\n";
         assert_eq!(assumed(text), [("ASSUMPTION", 8), ("AXIOM", 9)]);
-        assert_eq!(assumed("CONSTANT C\nASSUME C = 1\n"), []);
-        assert_eq!(assumed("ASSUME CONSTANT\n"), [("ASSUME", 1)]);
+        // A constant the module names makes no assumption; a bare keyword is one.
+        let short = ["CONSTANT C\nASSUME C = 1\n", "ASSUME CONSTANT\n"].map(assumed);
+        assert_eq!(short, [vec![], vec![("ASSUME", 1)]]);
     }
 
     #[test]

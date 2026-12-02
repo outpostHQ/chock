@@ -719,6 +719,14 @@ fn read_untracked(out: &exec::Output) -> Result<Vec<String>, String> {
     })
 }
 
+/// Whether git holds `root` on a branch that tracks an upstream, where the change set starts at the
+/// fork; without one it holds only what is not yet committed.
+#[must_use]
+pub fn has_upstream(root: &Path) -> bool {
+    let args = ["rev-parse", "--verify", "--quiet", "@{upstream}"];
+    exec::run("git", &args, root).is_ok_and(|out| out.success())
+}
+
 /// Where the local change starts: the fork from the upstream, or HEAD on a branch without one.
 /// `None` in a repository that has no commit yet.
 fn git_fork(root: &Path) -> Result<Option<String>, String> {
@@ -1069,14 +1077,12 @@ mod tests {
     /// A scratch directory sits inside chock's repository, whose config `git config` would write.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_git_does_not_hold_is_never_written_to() {
+    fn a_directory_that_is_no_repository_is_refused_by_every_question_and_never_written_to() {
         let dir = crate::testdir::make("vcs-not-a-repo");
-        assert!(!declare_hook(
-            &dir,
-            "chock-pre-commit",
-            "pre-commit",
-            ".chock/hooks/pre-commit"
-        ));
+        assert!(tracked(&dir, None).is_err());
+        assert!(unpushed(&dir, None).is_err());
+        let hook = ["chock-pre-commit", "pre-commit", ".chock/hooks/pre-commit"];
+        assert!(!declare_hook(&dir, hook[0], hook[1], hook[2]));
         assert!(!point_hooks_at(&dir, ".chock/hooks"));
     }
 
@@ -1811,14 +1817,6 @@ mod tests {
         assert_eq!(holders(&root), vec![Kind::Git, Kind::Outpost]);
         assert_eq!(live_holder(&root), Some(Kind::Git));
         assert!(tracked(&root, Some(Kind::Git)).is_ok());
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_directory_that_is_no_repository_is_refused_by_every_question() {
-        let root = crate::testdir::make("vcs-bare");
-        assert!(tracked(&root, None).is_err());
-        assert!(unpushed(&root, None).is_err());
     }
 
     #[test]

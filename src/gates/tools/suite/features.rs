@@ -3,36 +3,54 @@
 
 use crate::project::workspace::{Dependency, Metadata, Package};
 
-/// The options a run of `package` passes: `--package` for `--workspace` or `--all`, and each feature
-/// list cut to what it can take. The members are read only where there is a list to cut.
+/// The options a run of `packages` passes: `--package` for `--workspace` or `--all`, and each
+/// feature list cut to what they can take. The members are read only where there is a list to cut.
 pub(super) fn options(
     options: &[String],
-    package: Option<&str>,
+    packages: &[String],
     members: impl FnOnce() -> Result<Metadata, String>,
 ) -> Result<Vec<String>, String> {
-    let Some(package) = package else {
+    if packages.is_empty() {
         return Ok(options.to_vec());
-    };
+    }
     let whole = |arg: &&String| matches!(arg.as_str(), "--workspace" | "--all");
-    let kept: Vec<String> = options.iter().filter(|arg| !whole(arg)).cloned().collect();
+    let kept: Vec<String> = options
+        .iter()
+        .filter(|arg| !whole(arg))
+        .map(|arg| some_tests(arg))
+        .collect();
     let listed = kept
         .iter()
         .any(|arg| arg.starts_with("--features") || arg == "-F");
     let kept = if listed {
-        for_package(kept, package, &members()?)
+        for_packages(kept, packages, &members()?)
     } else {
         kept
     };
-    Ok([vec!["--package".to_string(), package.to_string()], kept].concat())
+    let named = packages
+        .iter()
+        .flat_map(|package| ["--package".to_string(), package.clone()]);
+    Ok(named.chain(kept).collect())
 }
 
-/// `options` with each feature list cut to the features that the member `package` names can take,
-/// by cargo's rule. Unchanged where no member has that name, so that cargo's own error names it.
-fn for_package(options: Vec<String>, package: &str, metadata: &Metadata) -> Vec<String> {
-    let name = package.split('@').next().unwrap_or(package);
+/// A run of some packages may hold no test, though the whole suite must hold one.
+fn some_tests(arg: &str) -> String {
+    match arg {
+        "--no-tests=fail" => "--no-tests=pass".to_string(),
+        arg => arg.to_string(),
+    }
+}
+
+/// `options` with each feature list cut to the features that the members `packages` names can
+/// take, by cargo's rule. Unchanged where no member has a name, so that cargo's own error names it.
+fn for_packages(options: Vec<String>, packages: &[String], metadata: &Metadata) -> Vec<String> {
+    let wanted: Vec<&str> = (packages.iter())
+        .map(|package| package.split('@').next().unwrap_or(package))
+        .collect();
     let members = &metadata.workspace_members;
     let selected: Vec<&Package> = (metadata.packages.iter())
-        .filter(|it| it.name == name && (members.is_empty() || members.contains(&it.id)))
+        .filter(|it| wanted.contains(&it.name.as_str()))
+        .filter(|it| members.is_empty() || members.contains(&it.id))
         .collect();
     if selected.is_empty() {
         return options;
@@ -136,8 +154,29 @@ mod tests {
             ),
         ];
         for (asked, package, kept) in cases {
-            let narrowed = for_package(words(asked), package, &read);
+            let narrowed = for_packages(words(asked), &[package.to_string()], &read);
             assert_eq!(narrowed, words(kept), "{asked} under --package {package}");
         }
+        let two = ["corbin-ts".to_string(), "corbin-ui".to_string()];
+        let kept = "--no-fail-fast --features corbin-ui/test,docs";
+        assert_eq!(
+            for_packages(words(ASKED), &two, &read),
+            words(kept),
+            "what either takes"
+        );
+    }
+
+    #[test]
+    fn each_package_is_named_and_a_run_of_some_may_find_no_test() {
+        let unread = || Err("read the members".to_string());
+        let asked = words("--workspace --no-tests=fail --locked");
+        let two = ["a".to_string(), "b".to_string()];
+        let named = words("--package a --package b --no-tests=pass --locked");
+        assert_eq!(options(&asked, &two, unread), Ok(named));
+        assert_eq!(
+            options(&asked, &[], unread),
+            Ok(asked.clone()),
+            "the whole suite"
+        );
     }
 }

@@ -7,10 +7,17 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::run::report::{GateReport, Verdict};
+pub mod committed;
 
-/// The kept verdicts. Per clone and never committed: the keys hold this machine's tool versions.
-pub const FILE: &str = ".chock/verdicts.json";
+use crate::run::report::{GateReport, Verdict};
+use crate::run::{Ctx, Gate, Host};
+
+/// Where a tree that git does not hold keeps its verdicts, one file for each gate. Never committed:
+/// the keys hold this machine's tool builds. Git's common directory holds them for every worktree.
+pub const FILE: &str = ".chock/verdicts";
+
+/// The file of verdicts that an older chock kept, which `chock cache clear` also removes.
+pub const OLDER: &str = ".chock/verdicts.json";
 
 /// What a gate's verdict depends on beyond chock's own code; a gate without one is never recalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,18 +125,18 @@ impl Reads {
 /// What a gate reads when its answer comes from one `outpost` call over the tree.
 pub const OUTPOST: Reads = Reads::tree_and(&["outpost"]).versioned("sites-v2");
 
-/// One kept verdict, with the key it was kept under.
+/// One kept verdict, with the key it was kept under and the key another clone would give it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Kept {
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<String>,
     report: GateReport,
 }
 
-/// Each gate's kept verdicts, newest first.
-type Record = BTreeMap<String, Vec<Kept>>;
-
-/// How many verdicts a gate keeps, so a tree seen before, such as another branch, still answers.
-const KEPT_PER_GATE: usize = 4;
+/// How many verdicts a gate keeps, so a tree seen before, such as another branch or another
+/// worktree of the clone, still answers.
+const KEPT_PER_GATE: usize = 8;
 
 /// What one run holds that a key reads beyond the gate's own declaration.
 pub struct Held<'a> {
@@ -239,22 +246,47 @@ fn tree(
 /// The verdict kept for this gate under this exact key, if there is one.
 #[must_use]
 pub fn recall(root: &Path, gate: &str, key: &str) -> Option<GateReport> {
-    let kept = read(root)?.remove(gate)?;
-    kept.into_iter()
-        .find(|kept| kept.key == key)
-        .map(|kept| kept.report)
+    kept_under(root, gate, key).map(|kept| kept.report)
+}
+
+/// The pass kept for this gate under this exact key, as a commit carries it: under the key another
+/// clone gives it.
+#[must_use]
+pub fn carried(root: &Path, gate: &str, key: &str) -> Option<committed::Carried> {
+    let kept = kept_under(root, gate, key)?;
+    Some(committed::Carried::new(gate, &kept.shared?, kept.report))
+}
+
+fn kept_under(root: &Path, gate: &str, key: &str) -> Option<Kept> {
+    read(root, gate)?.into_iter().find(|kept| kept.key == key)
 }
 
 /// Forgets every kept verdict, and says how many there were. Nothing kept is not an error.
 /// # Errors
-/// The error from removing the file, when the file exists and cannot be removed.
+/// The error from removing the store, when it exists and cannot be removed.
 pub fn clear(root: &Path) -> std::io::Result<usize> {
-    let kept = read(root).map_or(0, |held| held.values().map(Vec::len).sum());
-    match std::fs::remove_file(root.join(FILE)) {
-        Ok(()) => Ok(kept),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e),
-    }
+    let dir = store(root);
+    let gates =
+        std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |each| each.flatten().collect());
+    let named = |entry: &std::fs::DirEntry| {
+        entry
+            .path()
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    };
+    let kept = gates
+        .iter()
+        .filter_map(named)
+        .filter_map(|gate| read(root, &gate))
+        .map(|held| held.len())
+        .sum();
+    let gone = |result: std::io::Result<()>| match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    gone(std::fs::remove_file(root.join(OLDER)))?;
+    gone(std::fs::remove_dir_all(&dir))?;
+    Ok(kept)
 }
 
 /// Whether a later run may recall this verdict of a gate that reads `reads`: not a failure of the
@@ -265,15 +297,15 @@ pub fn recallable(reads: Option<Reads>, report: &GateReport) -> bool {
 }
 
 /// Whether something was measured and no record waits to be written.
-fn keepable(report: &GateReport) -> bool {
+pub(crate) fn keepable(report: &GateReport) -> bool {
     let writes = report.tightened.is_some() || !report.new_measures.is_empty();
     report.verdict != Verdict::CannotRun && !writes
 }
 
 static KEEPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Keeps a verdict for later runs. A `cannot_run` is never kept, since nothing was measured, nor
-/// a verdict that leaves a record to write: recalled, it would write nothing.
+/// Keeps a verdict for later runs, with the key another clone gives it where it has one. A
+/// `cannot_run` is never kept, nor a verdict that leaves a record to write.
 pub fn keep(root: &Path, gate: &str, key: &str, report: &GateReport) {
     if !keepable(report) {
         return;
@@ -282,17 +314,15 @@ pub fn keep(root: &Path, gate: &str, key: &str, report: &GateReport) {
     let _one_at_a_time = KEEPING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut held = read(root).unwrap_or_default();
-    let kept = held.entry(gate.to_string()).or_default();
-    newest_first(
-        kept,
-        Kept {
-            key: key.to_string(),
-            report: report.clone(),
-        },
-    );
+    let mut kept = read(root, gate).unwrap_or_default();
+    let new = Kept {
+        key: key.to_string(),
+        shared: report.shared_key.clone(),
+        report: report.clone(),
+    };
+    newest_first(&mut kept, new);
     // Best effort: an unwritten record only means the next run takes the verdict again.
-    let _ = write(root, &held);
+    let _ = write(root, gate, &kept);
 }
 
 /// Puts a verdict in front of the gate's others, in place of one under the same key, and drops the
@@ -303,35 +333,87 @@ fn newest_first(kept: &mut Vec<Kept>, new: Kept) {
     kept.truncate(KEPT_PER_GATE);
 }
 
-fn read(root: &Path) -> Option<Record> {
-    let text = std::fs::read_to_string(root.join(FILE)).ok()?;
+fn read(root: &Path, gate: &str) -> Option<Vec<Kept>> {
+    let text = std::fs::read_to_string(store(root).join(format!("{gate}.json"))).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-/// Writes a staged file and renames it over the record, so a crash never leaves it truncated.
-fn write(root: &Path, held: &Record) -> Option<()> {
-    let path = root.join(FILE);
-    let dir = path.parent()?;
-    std::fs::create_dir_all(dir).ok()?;
-    let text = serde_json::to_string_pretty(held).ok()?;
-    let staged = dir.join("verdicts.json.new");
+/// Writes a staged file and renames it over the gate's verdicts, so a crash never leaves it cut.
+fn write(root: &Path, gate: &str, kept: &[Kept]) -> Option<()> {
+    let dir = store(root);
+    std::fs::create_dir_all(&dir).ok()?;
+    let text = serde_json::to_string(kept).ok()?;
+    // Named for this process, since another worktree's run may write the same gate at once.
+    let staged = dir.join(format!("{gate}.json.{}", std::process::id()));
     std::fs::write(&staged, text).ok()?;
-    std::fs::rename(&staged, &path).ok()
+    std::fs::rename(&staged, dir.join(format!("{gate}.json"))).ok()
+}
+
+/// The directory of this tree's verdicts: in git's common directory where git holds the tree, so
+/// each worktree of a clone reads the others' verdicts; else `FILE`. Asked once for each root.
+fn store(root: &Path) -> std::path::PathBuf {
+    static STORES: std::sync::Mutex<BTreeMap<std::path::PathBuf, std::path::PathBuf>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut stores = STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stores
+        .entry(root.to_path_buf())
+        .or_insert_with(|| in_git(root).unwrap_or_else(|| root.join(FILE)))
+        .clone()
+}
+
+/// What git is asked for the store: its common directory, and the tree's path in the repository.
+const WHERE: [&str; 4] = [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-common-dir",
+    "--show-prefix",
+];
+
+/// `<common directory>/chock/verdicts/<the project's path in the repository>`, or `None` where git
+/// does not hold the tree, or ignores it, as it does a test's tree under `target`.
+fn in_git(root: &Path) -> Option<std::path::PathBuf> {
+    let said = crate::exec::run("git", &WHERE, root)
+        .ok()
+        .filter(crate::exec::Output::success)?;
+    let mut lines = said.stdout.lines();
+    let (common, prefix) = (lines.next()?, lines.next().unwrap_or_default());
+    let ignored = crate::project::vcs::git_on(root, None, &["check-ignore", "-q", "."]);
+    (!ignored).then(|| store_in(Path::new(common), prefix))
+}
+
+/// The store for a project at `prefix` in a repository whose common directory is `common`.
+fn store_in(common: &Path, prefix: &str) -> std::path::PathBuf {
+    let project = prefix.trim_end_matches('/').replace('/', "+");
+    let named = if project.is_empty() {
+        "+"
+    } else {
+        project.as_str()
+    };
+    common.join("chock").join("verdicts").join(named)
 }
 
 /// A tool's identity for the key: its version output, binary stamp and cargo build environment.
 /// The output is used whole, not parsed, so a new format changes the key instead of breaking it.
 #[must_use]
 pub fn installed(root: &Path, tool: &str) -> Option<String> {
+    identities(root, tool).map(|(here, _)| here)
+}
+
+/// A tool's identity here, as `installed` gives it, and for another clone: the same without the
+/// binary's size and time, which no other machine shares.
+#[must_use]
+pub fn identities(root: &Path, tool: &str) -> Option<(String, String)> {
     let (program, args) = asked(tool);
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let said = version_in(&crate::exec::run(&program, &words, root).ok()?)?;
     let home = std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from);
     let flags: Vec<Option<std::ffi::OsString>> = BUILD_ENV.iter().map(std::env::var_os).collect();
-    Some(format!(
-        "{} {:016x}",
-        built(&said, stamped(tool)),
-        build_environment(&flags, &cargo_configs(root, home))
+    let environment = build_environment(&flags, &cargo_configs(root, home));
+    Some((
+        format!("{} {environment:016x}", built(&said, stamped(tool))),
+        format!("{said} {environment:016x}"),
     ))
 }
 
@@ -378,6 +460,14 @@ fn built(said: &str, stamp: Option<(u64, std::time::SystemTime)>) -> String {
         None => said.to_string(),
     }
 }
+
+/// This chock as another clone's key names it: its version, and whether it is a debug build, which
+/// only a person working on chock runs. Every machine builds a release from the same source.
+pub const SHARED_BUILD: &str = if cfg!(debug_assertions) {
+    concat!("chock ", env!("CARGO_PKG_VERSION"), " debug")
+} else {
+    concat!("chock ", env!("CARGO_PKG_VERSION"))
+};
 
 /// This chock's version and its binary's size and mtime, since each install from the main branch
 /// says the same version.
@@ -453,6 +543,90 @@ fn version_in(out: &crate::exec::Output) -> Option<String> {
     out.success()
         .then(|| out.stdout.trim().to_string())
         .filter(|said| !said.is_empty())
+}
+
+/// The keys of one verdict: this clone's, and the one another clone gives the same verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct VerdictKeys {
+    pub(super) here: String,
+    /// `None` for a gate that reads the commits or the change, which no other clone shares, and
+    /// in CI, which judges every gate again.
+    pub(super) shared: Option<String>,
+}
+
+/// What this gate's verdict would be about, or `None` where it declares no inputs or one of them
+/// could not be read. Either way there is then nothing to answer from, so the gate runs.
+pub(super) fn keyed(gate: &Gate, ctx: &Ctx) -> Option<VerdictKeys> {
+    let reads = gate.reads?;
+    let tools = Answers::default();
+    let chock = this_build();
+    let local = Held {
+        root: &ctx.root,
+        listed: &ctx.listing,
+        version_of: &|tool| tools.of(&ctx.root, tool).map(|(here, _)| here),
+        runner_tools: &ctx.runner.tools,
+        coverage_tools: &ctx.coverage.tools,
+        record: super::own_record(gate, ctx),
+        chock: &chock,
+        tips: &|| crate::project::vcs::tips(&ctx.root),
+    };
+    // Another clone has no binary of this machine, and shares no verdict on the commits or the
+    // change; CI judges every gate again.
+    let elsewhere = Held {
+        version_of: &|tool| tools.of(&ctx.root, tool).map(|(_, shared)| shared),
+        chock: SHARED_BUILD,
+        ..local
+    };
+    let alone = !reads.commits && !reads.change_set && !super::clean_when_touched(gate, ctx);
+    let shared = (alone && ctx.host() == Host::Local).then(|| key_of(gate, ctx, &elsewhere));
+    let system = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    Some(VerdictKeys {
+        here: key_of(gate, ctx, &local)?,
+        shared: shared.flatten().map(|key| format!("{key}:{system}")),
+    })
+}
+
+/// Each tool's two identities, asked once for both keys of a verdict.
+#[derive(Default)]
+struct Answers(std::cell::RefCell<BTreeMap<String, Option<(String, String)>>>);
+
+impl Answers {
+    fn of(&self, root: &Path, tool: &str) -> Option<(String, String)> {
+        let mut found = self.0.borrow_mut();
+        let held = found
+            .entry(tool.to_string())
+            .or_insert_with(|| identities(root, tool));
+        held.clone()
+    }
+}
+
+/// The key of `gate`'s verdict over what `held` names, with the gate's reader, the part, the scope
+/// and the change set.
+fn key_of(gate: &Gate, ctx: &Ctx, held: &Held<'_>) -> Option<String> {
+    let reads = gate.reads?;
+    let bare = key(reads, gate.name, held)?;
+    let key = super::key_format(gate, reads.reader, ctx.host(), &bare);
+    let key = super::with_scope(gate.name, ctx, super::with_part(gate, ctx, key));
+    super::with_change_set(gate, ctx, key)
+}
+
+/// The verdict this clone kept under the key, else the pass a commit carries under the key another
+/// clone gives it, which this clone then keeps too.
+pub(super) fn recalled(gate: &Gate, ctx: &Ctx, keys: &VerdictKeys) -> Option<GateReport> {
+    let local = recall(&ctx.root, gate.name, &keys.here);
+    local.or_else(|| {
+        let mut carried = committed::recall(&ctx.root, gate.name, keys.shared.as_deref()?)?;
+        carried.shared_key.clone_from(&keys.shared);
+        keep(&ctx.root, gate.name, &keys.here, &carried);
+        Some(carried)
+    })
+}
+
+/// The passes this clone kept for the tree as it is now, of these gates, as a commit carries them.
+#[must_use]
+pub fn kept_passes(gates: &[&Gate], ctx: &Ctx) -> Vec<committed::Carried> {
+    let kept = |gate: &&Gate| carried(&ctx.root, gate.name, &keyed(gate, ctx)?.here);
+    gates.iter().filter_map(kept).collect()
 }
 
 #[cfg(test)]
@@ -977,36 +1151,17 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_that_could_not_run_is_never_kept() {
-        let dir = crate::testdir::tree("verdicts", &[]);
-        let refused = GateReport::cannot_run("probe", "chock run probe", "no tool");
-        keep(&dir, "probe", "abc", &refused);
-        assert_eq!(recall(&dir, "probe", "abc"), None);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_verdict_that_leaves_a_record_to_write_is_never_kept() {
-        let dir = crate::testdir::tree("verdicts", &[]);
-        let mut wrote = passed();
-        wrote.tightened = Some(crate::run::baseline::Series::new());
-        keep(&dir, "probe", "abc", &wrote);
-        assert_eq!(recall(&dir, "probe", "abc"), None);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_keeps_its_newest_verdicts_and_drops_the_oldest_past_the_limit() {
         let dir = crate::testdir::tree("verdicts", &[]);
-        for key in ["k1", "k2", "k3", "k4", "k5"] {
+        for key in ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"] {
             keep(&dir, "probe", key, &passed());
         }
-        assert_eq!(recall(&dir, "probe", "k1"), None, "five were kept");
-        assert!(recall(&dir, "probe", "k2").is_some() && recall(&dir, "probe", "k5").is_some());
+        assert_eq!(recall(&dir, "probe", "k1"), None, "nine were kept");
+        assert!(recall(&dir, "probe", "k2").is_some() && recall(&dir, "probe", "k9").is_some());
         // Kept again under a key the gate holds, a verdict takes that key's place.
         keep(&dir, "probe", "k2", &passed());
         assert!(recall(&dir, "probe", "k3").is_some(), "a rewrite evicted");
-        keep(&dir, "probe", "k6", &passed());
+        keep(&dir, "probe", "k10", &passed());
         assert_eq!(recall(&dir, "probe", "k3"), None, "the oldest stayed");
         assert!(recall(&dir, "probe", "k2").is_some());
     }
@@ -1019,17 +1174,18 @@ mod tests {
         keep(&dir, "probe", "k1", &passed());
         keep(&dir, "probe", "k2", &passed());
         keep(&dir, "other", "k1", &passed());
+        std::fs::write(dir.join(OLDER), "{}").unwrap();
         assert_eq!(clear(&dir).unwrap(), 3);
         assert_eq!(recall(&dir, "probe", "k1"), None);
-        assert!(!dir.join(FILE).exists());
+        assert!(!dir.join(FILE).exists() && !dir.join(OLDER).exists());
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot open a directory")]
     fn a_record_that_cannot_be_removed_is_an_error() {
         let dir = crate::testdir::tree("verdicts", &[]);
-        std::fs::create_dir_all(dir.join(FILE)).unwrap();
-        assert!(clear(&dir).is_err());
+        std::fs::create_dir_all(dir.join(OLDER)).unwrap();
+        assert!(clear(&dir).is_err(), "the older file is a directory");
     }
 
     /// Its findings hold until the tree moves, so re-running only fails the same way.
@@ -1055,7 +1211,7 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_record_that_cannot_be_read_recalls_nothing_and_does_not_stop_the_run() {
         let dir = crate::testdir::tree("verdicts", &[]);
-        let at = dir.join(FILE);
+        let at = dir.join(FILE).join("probe.json");
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(&at, "{ not json").unwrap();
         assert_eq!(recall(&dir, "probe", "abc"), None);

@@ -1,6 +1,7 @@
 //! What `cargo metadata` says about a workspace: one set of types every gate reads it through.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::Deserialize;
 
@@ -32,6 +33,17 @@ impl Metadata {
     pub fn of(root: &std::path::Path) -> Result<Self, String> {
         Self::parse(&super::metadata(root)?)
     }
+
+    /// Workspace members and their directories, deepest first so a nested member claims its files.
+    #[must_use]
+    pub fn owners(&self, root: &Path) -> Vec<(String, &Package)> {
+        let mut members: Vec<(String, &Package)> = (self.packages.iter())
+            .filter(|package| self.workspace_members.contains(&package.id))
+            .filter_map(|package| Some((package.dir(root)?, package)))
+            .collect();
+        members.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
+        members
+    }
 }
 
 /// One package: a workspace member or a dependency.
@@ -60,6 +72,18 @@ pub struct Package {
     /// The registries it may go to; `Some(vec![])` is `publish = false`.
     #[serde(default)]
     pub publish: Option<Vec<String>>,
+}
+
+impl Package {
+    /// The package directory relative to the root, or `None` when the package lies outside it.
+    #[must_use]
+    pub fn dir(&self, root: &Path) -> Option<String> {
+        let manifest = super::relative(root, Path::new(&self.manifest_path));
+        if manifest.starts_with('/') {
+            return None;
+        }
+        super::crate_dir(&manifest)
+    }
 }
 
 /// One dependency as a `Cargo.toml` declares it.

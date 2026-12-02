@@ -9,7 +9,7 @@ pub mod dupdeps;
 pub mod machete;
 pub mod miri;
 pub mod shellcheck;
-pub(in crate::gates) mod suite;
+pub(crate) mod suite;
 
 use std::collections::BTreeSet;
 use std::path::Path;

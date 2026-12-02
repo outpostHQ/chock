@@ -52,15 +52,6 @@ impl Package {
             .chain(self.optional())
             .collect()
     }
-
-    /// The package directory relative to the root, or `None` when the package lies outside it.
-    fn dir(&self, root: &Path) -> Option<String> {
-        let manifest = project::relative(root, Path::new(&self.manifest_path));
-        if manifest.starts_with('/') {
-            return None;
-        }
-        crate_dir(&manifest)
-    }
 }
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
@@ -103,7 +94,7 @@ struct Read {
 /// the TOML, so `dep:` and the features cargo adds for optional dependencies arrive resolved.
 fn faults(root: &Path, metadata_json: &str, tree: &Tree) -> Result<Vec<Finding>, String> {
     let metadata = Metadata::parse(metadata_json)?;
-    let members = owners(root, &metadata);
+    let members = metadata.owners(root);
     let reads = sources(tree, &members)?;
     let silent = Read::default();
     let mut findings = Vec::new();
@@ -114,18 +105,6 @@ fn faults(root: &Path, metadata_json: &str, tree: &Tree) -> Result<Vec<Finding>,
     }
     Finding::sort_by_place(&mut findings);
     Ok(findings)
-}
-
-/// Workspace members and their directories, deepest first so a nested member claims its files.
-fn owners<'a>(root: &Path, metadata: &'a Metadata) -> Vec<(String, &'a Package)> {
-    let mut members: Vec<(String, &Package)> = metadata
-        .packages
-        .iter()
-        .filter(|package| metadata.workspace_members.contains(&package.id))
-        .filter_map(|package| Some((package.dir(root)?, package)))
-        .collect();
-    members.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
-    members
 }
 
 /// Whether another file in the tree `include!`s this one, matched by file name.

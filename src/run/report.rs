@@ -394,6 +394,10 @@ pub struct GateReport {
     /// (`miri`), so a later run starts the slowest first.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tests_ms: std::collections::BTreeMap<String, u64>,
+    /// The key another clone gives this verdict, where it has one, so that the pre-commit hook can
+    /// write a pass into the commit. Not serialised.
+    #[serde(skip)]
+    pub shared_key: Option<String>,
 }
 
 /// The last result for each gate: this run's, then each earlier result this run did not replace.
@@ -435,6 +439,14 @@ pub fn remember(
     crate::project::document::write(&path, &record.render_json())
 }
 
+#[cfg(test)]
+impl GateReport {
+    /// A pass of `gate`, as a test needs one.
+    pub(crate) fn passing(gate: &str) -> Self {
+        Self::new(gate, Verdict::Pass, &format!("chock run {gate}"))
+    }
+}
+
 impl GateReport {
     /// A report of `verdict` for `gate`, with nothing measured and nothing found.
     #[must_use]
@@ -457,6 +469,7 @@ impl GateReport {
             fix: None,
             peak_mb: None,
             tests_ms: std::collections::BTreeMap::new(),
+            shared_key: None,
         }
     }
 
@@ -1136,8 +1149,7 @@ mod tests {
     /// only to a gate that did not pass. An advisory keeps its block.
     #[test]
     fn a_run_of_a_stage_gives_a_row_only_to_a_gate_that_did_not_pass() {
-        let passed =
-            |gate: &str| GateReport::new(gate, Verdict::Pass, &format!("chock run {gate}"));
+        let passed = GateReport::passing;
         let mut tripped = GateReport::new("slop", Verdict::Tripped, "chock run slop");
         tripped.findings = vec![Finding::at("src/a.rs", "block of 5 lines").line(4)];
         let mut advised = passed("profile");

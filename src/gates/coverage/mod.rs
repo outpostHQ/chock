@@ -34,10 +34,12 @@ pub const GATE: Gate = Gate {
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let path = ensure(ctx)?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {FILE}: {e}"))?;
-    let read = uncovered(&text, &ctx.root)?;
+    let mut read = uncovered(&text, &ctx.root)?;
     let said = listed(&ctx.root, &read.lines)
         .map_or_default(|listed| format!(" (every file's lines: {listed})"));
-    let mut measured = read.held_to(&ctx.named_against(GATE.name));
+    let was = ctx.named_against(GATE.name);
+    read.keep_unreached(ctx.scope.reach.as_ref(), &was);
+    let mut measured = read.held_to(&was);
     for finding in &mut measured.findings {
         finding.message.push_str(&said);
     }
@@ -109,25 +111,12 @@ fn report_digest(path: &Path) -> Result<u64, String> {
 
 fn write_report(ctx: &Ctx) -> Result<Report, String> {
     let path = ctx.root.join(FILE);
-    let command = substituted(&ctx.coverage.argv, FILE);
-    let (program, args) = command
-        .split_first()
-        .ok_or("the configured `coverage` names no command")?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // Removed before the run rather than compared by time: file times are coarser than the clock.
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot remove the old {FILE}: {e}")),
-    }
-    let flags = profdata_flags(&std::env::var("LLVM_PROFDATA_FLAGS").unwrap_or_default());
-    let run = crate::exec::run_env(
-        program,
-        &args,
-        &ctx.root,
-        &[("LLVM_PROFDATA_FLAGS", &flags)],
-    )
-    .map_err(|e| format!("{e} — this gate needs a command that writes {FILE}"))?;
+    // The `test` gate's run is this one where it serves both, so the suite runs once.
+    let run = if ctx.coverage.serves_tests {
+        crate::gates::tools::suite::first_run(ctx)?.0
+    } else {
+        run_command(ctx)?
+    };
     if !run.success() {
         return Err(format!(
             "the coverage run failed, so there is nothing to measure: {}{}",
@@ -142,6 +131,45 @@ fn write_report(ctx: &Ctx) -> Result<Report, String> {
         digest: report_digest(&path)?,
         unmerged: left_out_profiles(&run.stderr),
     })
+}
+
+/// Runs the coverage command, which writes `FILE` at the root.
+/// # Errors
+/// When the old report cannot be removed, or the command cannot start.
+pub(crate) fn run_command(ctx: &Ctx) -> Result<crate::exec::Output, String> {
+    let path = ctx.root.join(FILE);
+    let command = crate::gates::tools::suite::for_members(&suite_command(ctx), ctx)?;
+    let (program, args) = command
+        .split_first()
+        .ok_or("the configured `coverage` names no command")?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Removed before the run rather than compared by time: file times are coarser than the clock.
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove the old {FILE}: {e}")),
+    }
+    let flags = profdata_flags(&std::env::var("LLVM_PROFDATA_FLAGS").unwrap_or_default());
+    crate::exec::run_env(
+        program,
+        &args,
+        &ctx.root,
+        &[("LLVM_PROFDATA_FLAGS", &flags)],
+    )
+    .map_err(|e| format!("{e} — this gate needs a command that writes {FILE}"))
+}
+
+/// The coverage command; one that gives the `test` verdict too fails, like the runner, where no
+/// test exists, since the `test` gate asks for one.
+fn suite_command(ctx: &Ctx) -> Vec<String> {
+    let swapped = |arg: String| match arg.as_str() {
+        "--no-tests=pass" if ctx.coverage.serves_tests => "--no-tests=fail".to_string(),
+        _ => arg,
+    };
+    substituted(&ctx.coverage.argv, FILE)
+        .into_iter()
+        .map(swapped)
+        .collect()
 }
 
 /// The flags for llvm-profdata, which then leaves out a profile it cannot read (one cut short) and
@@ -178,6 +206,11 @@ pub fn unmerged(ctx: &Ctx) -> Vec<String> {
 /// # Errors
 /// Returns `Err` that names each profile the merge left out.
 pub fn merged_whole(ctx: &Ctx) -> Result<(), String> {
+    if ctx.scope.reach.is_some() {
+        return Err(
+            "this run tested only the members the change reaches, so it makes no record".into(),
+        );
+    }
     let left = unmerged(ctx);
     if left.is_empty() {
         Ok(())
@@ -225,6 +258,20 @@ impl Uncovered {
             })
             .collect();
         Measurement::of(self.series, findings)
+    }
+
+    /// A run of the members a change reaches tested no other member, so each file of another keeps
+    /// its record.
+    fn keep_unreached(&mut self, reach: Option<&crate::run::Reach>, was: &Series) {
+        let Some(reach) = reach else {
+            return;
+        };
+        self.series.0.retain(|file, _| reach.holds(file));
+        self.lines.retain(|file, _| reach.holds(file));
+        let kept = was.0.iter().filter(|(file, _)| !reach.holds(file));
+        self.series
+            .0
+            .extend(kept.map(|(file, count)| (file.clone(), *count)));
     }
 
     /// Keeps one file's record, without the code only tests compile, as the walk leaves it out: a
@@ -334,6 +381,33 @@ fn unreadable(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A narrowed run keeps the record of each file of a member it did not test, and judges the
+    /// files of the members it did.
+    #[test]
+    fn a_narrowed_run_keeps_the_record_of_each_member_it_did_not_test() {
+        let mut read = Uncovered::default();
+        read.series.set("crates/a/src/lib.rs", 7);
+        read.series.set("crates/b/src/lib.rs", 2);
+        read.lines
+            .insert("crates/a/src/lib.rs".to_string(), vec![1]);
+        let mut was = Series::new();
+        was.set("crates/a/src/lib.rs", 1);
+        was.set("crates/c/src/lib.rs", 4);
+        let dirs = [("crates/a", false), ("crates/b", true), ("crates/c", false)];
+        let reach = crate::run::Reach::of(dirs.map(|(dir, by)| (dir.to_string(), by)).to_vec());
+        read.keep_unreached(Some(&reach), &was);
+        let rows = [
+            ("crates/a/src/lib.rs", 1),
+            ("crates/b/src/lib.rs", 2),
+            ("crates/c/src/lib.rs", 4),
+        ];
+        assert_eq!(crate::testdir::rows(&read.series), rows);
+        assert!(
+            read.lines.is_empty(),
+            "no finding on a member the run did not test"
+        );
+    }
 
     #[test]
     fn the_report_path_is_substituted_into_the_command_that_writes_it() {
@@ -615,6 +689,11 @@ mod tests {
         writer(&mut clean, WRITE);
         measure(&clean).unwrap();
         assert_eq!(merged_whole(&clean), Ok(()));
+        clean.scope.reach = Some(crate::run::Reach::default());
+        assert!(
+            merged_whole(&clean).is_err(),
+            "a narrowed run makes no record"
+        );
     }
 
     #[test]

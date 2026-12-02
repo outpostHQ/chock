@@ -58,8 +58,9 @@ Then commit the files that chock wrote.
 | `.outposthooks.toml` | the `pre-commit` hook, in an Outpost repository |
 
 A run also writes files that git ignores: `.chock/last-run.json` holds the last findings for
-`chock explain`, `.chock/verdicts.json` holds the kept verdicts, and `.chock/mutest-kills.json`
-holds what the last `mutest` run killed. Do not commit them.
+`chock explain`, and `.chock/mutest-kills.json` holds what the last `mutest` run killed. Do not
+commit them. The kept verdicts are in the git directory; `.chock/cache.jsonl` holds the passes
+that a commit carries, and the pre-commit hook commits it.
 
 Three facts about `chock init --local`:
 
@@ -107,8 +108,8 @@ Two facts about the first `chock run`:
 The hooks run the same gates at each commit and each push, so the commands above only give you the
 answer earlier. [Hooks, stages and CI](ci-and-hooks.md) says which gate runs at which step.
 
-A slow gate is not judged twice on what did not change. chock keeps its verdict in the git-ignored
-file `verdicts.json` in `.chock`, under a key of everything the gate reads:
+A slow gate is not judged twice on what did not change. chock keeps its verdict in the clone's git
+directory, under a key of everything the gate reads:
 
 ```
    the files ──┐
@@ -118,7 +119,10 @@ file `verdicts.json` in `.chock`, under a key of everything the gate reads:
    the record ─┘
 ```
 
-- A commit hook, a push hook and a run by hand share the kept verdicts.
+- A commit hook, a push hook, a run by hand and every worktree of the clone share the kept
+  verdicts. Each commit carries its passes in `.chock/cache.jsonl`, so another clone of the same
+  files recalls them. CI judges every gate again. [Kept verdicts](ci-and-hooks.md#kept-verdicts)
+  has the rules.
 - A tool or chock is known by its version and the size and mtime of its binary, so a new build
   judges each gate again, even at the same version.
 - `CANNOT RUN` is never kept, and a run that wrote a record judges that gate once more.
@@ -219,7 +223,8 @@ says the tree holds less debt than the record, and 12 places are new or above th
 chock gates                          # every gate: what it measures, its stage, and whether it is on
 chock enable mutest                  # switch a gate on
 chock disable crap --reason "WHY"    # switch a gate off; the reason goes into the config
-chock stage binsize ci               # run a gate at another step: commit, push, ci or manual
+chock stage binsize ci               # run a gate from another step on: commit, push, ci or manual
+chock stage typos commit --only      # run a gate at the commit alone; commit,ci names two steps
 chock survey                         # what every gate measures here; no config or record changes
 ```
 
@@ -307,7 +312,7 @@ closest name: `` unknown command `doctr`; did you mean `chock doctor`? ``.
 | `chock run --verbose` | gives every gate a line in the report, also each gate that passed |
 | `chock run --miri-partition=K/N` | runs only part K of N of the Miri suite |
 | `chock run --skip GATE` | runs every gate but the one named; `--skip=A,B` names several, such as the gates that CI runs in other jobs |
-| `chock run test --package=NAME` | runs the suite of one package only |
+| `chock run test --package=A,B` | runs the suite of these packages only |
 | `chock run test --filter=TEXT` | runs only the tests whose name holds `TEXT` |
 | `chock run mutest --mutate=FILE,...` | mutates only the named files, and keeps the record of every other file |
 | `chock run mutest --mutest-partition=K/N` | mutates only part K of N of the crate's files, and keeps the record of every other file |
@@ -317,7 +322,7 @@ closest name: `` unknown command `doctr`; did you mean `chock doctor`? ``.
 | `chock gates` | lists every gate: what it measures, its stage, and whether it is on |
 | `chock enable GATE...` | switches gates on |
 | `chock disable GATE... --reason WHY` | switches gates off and records the reason |
-| `chock stage GATE... STAGE` | sets when they run: `commit`, `push`, `ci` or `manual` |
+| `chock stage GATE... STAGE` | sets when they run: from `commit`, `push` or `ci` on, or `manual`; steps joined by commas, or `--only`, run them at those steps alone |
 | `chock survey` | measures what every gate finds here; it changes no config and no record |
 
 The hooks call three more commands. You can run them by hand.

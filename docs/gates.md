@@ -512,9 +512,10 @@ every gate. `crap` keeps its own record file, so `--moved` does not write it.
 
 ## Part of the suite
 
-`chock run test --package=NAME` runs the suite of one package, and `--filter=TEXT` only the tests
-whose name holds TEXT. The verdict of such a run answers for that part alone. Both work when the
-`runner` is `cargo test` or `cargo nextest run`.
+`chock run test --package=A,B` runs the suite of those packages, and `--filter=TEXT` only the
+tests whose name holds TEXT. The verdict of such a run answers for that part alone. Both work when
+the `runner` is `cargo test` or `cargo nextest run`. The pre-push hook narrows the suite to the
+packages a change reaches by itself; [A fast push](ci-and-hooks.md#a-fast-push) has the rules.
 
 `chock run mutest --mutate=FILE,...` mutates only the named Rust files, and keeps the record for
 every other file. Its verdict answers for those files alone.

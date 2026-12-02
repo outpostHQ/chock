@@ -31,7 +31,9 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn check(ctx: &Ctx) -> Result<Outcome, String> {
     let declared = declared(&ctx.secrets)?;
-    let paths = crate::project::vcs::tracked(&ctx.root, ctx.vcs)?;
+    let mut paths = crate::project::vcs::tracked(&ctx.root, ctx.vcs)?;
+    // chock's copy of what the gates said names a credential only where a scanned file has it.
+    paths.retain(|path| path != crate::run::verdicts::committed::FILE);
     let tree = Tree {
         read: &|path| read_text(&ctx.root, path),
         present: &|path| ctx.root.join(path).exists(),

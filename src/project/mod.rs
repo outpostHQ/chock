@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod document;
+pub mod places;
 pub mod release;
 pub mod vcs;
 pub mod workspace;
@@ -21,13 +22,18 @@ pub fn find(start: &Path) -> Option<PathBuf> {
     find_with(start, &|p| p.is_file())
 }
 
+/// The directory chock was started in.
+/// # Errors
+/// When the system cannot say it, as when the directory was removed.
+pub fn current_dir() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))
+}
+
 /// The project around the current directory: the nearest `Cargo.toml` at or above it.
 /// # Errors
 /// When the current directory does not read, or no `Cargo.toml` is at or above it.
 pub fn here() -> Result<PathBuf, String> {
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-    find(&cwd).ok_or_else(|| {
+    find(&current_dir()?).ok_or_else(|| {
         "no Cargo.toml here or in any parent — chock runs inside a Rust project".into()
     })
 }
@@ -330,7 +336,10 @@ fn taken<'a>(
     root: &Path,
 ) -> &'a Result<Listing, String> {
     held.get_or_init(|| {
-        walk(root, &|name| !SKIPPED.contains(&name), &|_, _| true).map(|files| Listing {
+        // A worktree's `.git` is a file that names the clone's directory, so two worktrees of one
+        // tree would list different files; no gate reads it.
+        let kept = |name: &str, _: &Path| name != ".git";
+        walk(root, &|name| !SKIPPED.contains(&name), &kept).map(|files| Listing {
             root: root.to_path_buf(),
             files,
             digest: std::sync::OnceLock::new(),
@@ -973,6 +982,29 @@ mod tests {
         for name in [".git", ".jj", ".hg", ".svn", ".outpost", ".chock"] {
             assert!(SKIPPED.contains(&name), "{name} is walked into");
         }
+    }
+
+    /// A worktree's `.git` file names its own path, so two worktrees of one tree list alike.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn two_worktrees_of_one_tree_list_the_same_files() {
+        let listed = |name: &str, pointer: &str| {
+            let dir = crate::testdir::tree(name, &[("a.rs", "fn a() {}\n"), (".git", pointer)]);
+            let held = std::sync::OnceLock::new();
+            let listing = listed_once(&held, &dir).unwrap();
+            let files: Vec<String> = listing
+                .files
+                .iter()
+                .map(|path| relative(&dir, path))
+                .collect();
+            (files, listing.digest())
+        };
+        let one = listed("worktree-one", "gitdir: /a/.git/worktrees/one\n");
+        assert_eq!(one.0, ["a.rs"]);
+        assert_eq!(
+            listed("worktree-two", "gitdir: /a/.git/worktrees/two\n"),
+            one
+        );
     }
 
     #[test]

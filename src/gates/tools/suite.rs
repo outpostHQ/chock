@@ -330,19 +330,29 @@ const TAIL: usize = 3;
 
 /// The suite's first run in this invocation, shared by every gate that needs one, with the files
 /// the repository holds that it changed.
-fn first_run(ctx: &Ctx) -> Result<(exec::Output, Vec<String>), String> {
+pub(in crate::gates) fn first_run(ctx: &Ctx) -> Result<(exec::Output, Vec<String>), String> {
     ctx.suite.get_or_init(|| watched(ctx)).clone()
 }
 
-/// Runs the suite, and names each file the repository holds whose bytes differ after it.
+/// Runs the suite, and names each file the repository holds whose bytes differ after it. Where one
+/// coverage run serves both gates, that run is the suite's.
 fn watched(ctx: &Ctx) -> Result<(exec::Output, Vec<String>), String> {
     let before = changes(ctx);
-    let out = suite(ctx, "test")?;
+    let out = suite_or_coverage(ctx)?;
     let changed = match (before, changes(ctx)) {
         (Some(before), Some(after)) => crate::project::differing(&before, &after),
         _ => Vec::new(),
     };
     Ok((out, changed))
+}
+
+/// The coverage run where it serves the `test` gate too, else the runner's.
+fn suite_or_coverage(ctx: &Ctx) -> Result<exec::Output, String> {
+    if ctx.coverage.serves_tests {
+        crate::gates::coverage::run_command(ctx)
+    } else {
+        suite(ctx, "test")
+    }
 }
 
 /// Each file the repository holds that differs from its last commit, with a hash of its bytes, or
@@ -403,6 +413,42 @@ pub(super) fn suite(ctx: &Ctx, gate: &str) -> Result<exec::Output, String> {
     exec::run(program, &args, &ctx.root).map_err(|e| stopped_run(&ctx.root, gate, &e))
 }
 
+/// The commands chock can narrow, each by the words that end where its options start: a coverage
+/// run of either is one too.
+const NARROWED: [&[&str]; 5] = [
+    &["cargo", "llvm-cov", "nextest"],
+    &["cargo", "llvm-cov", "test"],
+    &["cargo", "nextest", "run"],
+    &["cargo", "llvm-cov"],
+    &["cargo", "test"],
+];
+
+/// Where the options of a command chock can narrow start in `words`.
+fn options_at(words: &[&str]) -> Option<usize> {
+    NARROWED.iter().find_map(|command| {
+        let at = words.windows(command.len()).position(|run| run == *command);
+        at.map(|at| at + command.len())
+    })
+}
+
+/// Whether chock can narrow this command to some packages: `cargo test`, `cargo nextest run`, or
+/// a coverage run of either.
+#[must_use]
+pub(crate) fn narrowable(argv: &[String]) -> bool {
+    options_at(&argv.iter().map(String::as_str).collect::<Vec<_>>()).is_some()
+}
+
+/// A coverage command narrowed to the members a push reaches; unchanged where it reaches all.
+/// # Errors
+/// When chock cannot narrow the command, or cargo cannot name the members.
+pub(in crate::gates) fn for_members(argv: &[String], ctx: &Ctx) -> Result<Vec<String>, String> {
+    let members = Scope {
+        packages: ctx.scope.packages.clone(),
+        ..Scope::default()
+    };
+    narrowed(argv, &members, || Metadata::of(&ctx.root))
+}
+
 /// The runner's argv narrowed to `scope`: `--package NAME` for `--workspace`, the features it can
 /// take, and the filter after the options, before any `--`; only `cargo test` and nextest take them.
 fn narrowed(
@@ -410,15 +456,11 @@ fn narrowed(
     scope: &Scope,
     members: impl FnOnce() -> Result<Metadata, String>,
 ) -> Result<Vec<String>, String> {
-    if scope.named().is_none() {
+    if scope.named_for("test").is_none() {
         return Ok(argv.to_vec());
     }
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let test = words.windows(2).position(|pair| pair == ["cargo", "test"]);
-    let nextest = words
-        .windows(3)
-        .position(|run| run == ["cargo", "nextest", "run"]);
-    let Some(at) = test.map(|at| at + 2).or(nextest.map(|at| at + 3)) else {
+    let Some(at) = options_at(&words) else {
         return Err(format!(
             "`--package` and `--filter` narrow `cargo test` or `cargo nextest run`, and the \
              suite runs `{}`",
@@ -432,11 +474,7 @@ fn narrowed(
         .unwrap_or(tail.len());
     let (options, passed) = tail.split_at(end);
     let mut narrowed = head.to_vec();
-    narrowed.extend(features::options(
-        options,
-        scope.package.as_deref(),
-        members,
-    )?);
+    narrowed.extend(features::options(options, &scope.packages, members)?);
     narrowed.extend(scope.filter.iter().cloned());
     narrowed.extend(passed.iter().cloned());
     Ok(narrowed)
@@ -459,7 +497,7 @@ mod tests {
         let argv = |words: &str| words.split(' ').map(str::to_string).collect::<Vec<_>>();
         let asked = argv("cargo test --workspace --features lone/fast,gone/slow -- --exact");
         let scope = Scope {
-            package: Some("lone".to_string()),
+            packages: vec!["lone".to_string()],
             ..Scope::default()
         };
         let kept = argv("cargo test --package lone --features lone/fast -- --exact");
@@ -625,7 +663,7 @@ mod tests {
     fn a_scope_narrows_cargo_test_or_nextest_to_a_package_and_a_filter() {
         let argv = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
         let scope = |package: Option<&str>, filter: Option<&str>| Scope {
-            package: package.map(str::to_string),
+            packages: package.map(str::to_string).into_iter().collect(),
             filter: filter.map(str::to_string),
             ..Scope::default()
         };
@@ -661,7 +699,7 @@ mod tests {
         let argv = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
         let asked = argv("cargo nextest run --workspace --features a/x,b/y -- --exact");
         let one = Scope {
-            package: Some("a".to_string()),
+            packages: vec!["a".to_string()],
             ..Scope::default()
         };
         let read = || {

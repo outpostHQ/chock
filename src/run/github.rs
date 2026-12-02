@@ -145,10 +145,6 @@ mod tests {
         report
     }
 
-    fn passed(gate: &str) -> GateReport {
-        GateReport::new(gate, Verdict::Pass, &format!("chock run {gate}"))
-    }
-
     #[test]
     fn a_finding_is_an_error_at_its_file_and_line_under_the_checkout() {
         let found = Finding::at("src/a.rs", "50% done,\nthen: more")
@@ -157,7 +153,7 @@ mod tests {
         let mut stopped = GateReport::new("miri", Verdict::CannotRun, "chock run miri");
         stopped.cannot_run_reason = Some("miri is not installed".into());
         let gates = vec![
-            passed("fmt"),
+            GateReport::passing("fmt"),
             tripped(vec![found, Finding::at("", "the build failed")]),
             stopped,
         ];
@@ -193,7 +189,7 @@ mod tests {
     #[test]
     fn the_summary_lists_each_gate_and_the_totals() {
         let gates = vec![
-            passed("fmt"),
+            GateReport::passing("fmt"),
             tripped(vec![Finding::at("src/a.rs", "unused")]),
         ];
         let expected = "### chock\n\n| gate | result | findings | run again |\n| --- | --- | ---: | \

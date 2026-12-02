@@ -16,8 +16,8 @@ mod lanes;
 mod measurement;
 pub(crate) mod workers;
 pub use context::{
-    Coverage, Ctx, Host, LCOV, Runner, Scope, coverage_for, default_coverage, default_runner,
-    runner_for,
+    Coverage, Ctx, Host, LCOV, Reach, Runner, Scope, coverage_for, default_coverage,
+    default_runner, runner_for,
 };
 
 use std::hash::{Hash, Hasher};
@@ -26,8 +26,10 @@ use std::time::Instant;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Finding, GateReport, Run, Verdict};
 use compare::{compared, placed};
+pub(crate) use context::SUITE;
 pub(crate) use lanes::recorded_tests;
 pub use measurement::{Details, Measurement, unread_of};
+use verdicts::{VerdictKeys, keyed, recalled};
 use workers::on_workers;
 
 mod measured_ratchet;
@@ -299,6 +301,18 @@ impl Gate {
         }
     }
 
+    /// The stage a gate starts at where the config names none. A gate that builds the project in
+    /// a second way, or runs the suite a second time, starts in CI, so a push waits for one build.
+    #[must_use]
+    pub fn default_stage(&self) -> crate::project::config::Stage {
+        use crate::project::config::Stage;
+        if AGAIN.contains(&self.name) {
+            Stage::Ci
+        } else {
+            Stage::default_for(self.needs())
+        }
+    }
+
     /// Whether this gate needs a compiler, from `builds`.
     #[must_use]
     pub fn needs(&self) -> crate::project::config::Needs {
@@ -310,6 +324,9 @@ impl Gate {
         }
     }
 }
+
+/// The gates that build the project a second way or run the suite a second time.
+const AGAIN: [&str; 4] = ["commands-build", "idempotent", "msrv", "unused-deep"];
 
 /// How much a run measures: every gate it would take, or with `--fast` only the quick ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,28 +392,6 @@ fn fetched(ctx: &Ctx, tool: &str) -> bool {
     crate::setup::downloads::located(&ctx.root, home, &stem, &program).is_ok()
 }
 
-/// What this gate's verdict would be about, or `None` where it declares no inputs or one of them
-/// could not be read. Either way there is then nothing to answer from, so the gate runs.
-fn keyed(gate: &Gate, ctx: &Ctx) -> Option<String> {
-    let reads = gate.reads?;
-    let chock = crate::run::verdicts::this_build();
-    let held = crate::run::verdicts::Held {
-        root: &ctx.root,
-        listed: &ctx.listing,
-        version_of: &|tool| crate::run::verdicts::installed(&ctx.root, tool),
-        runner_tools: &ctx.runner.tools,
-        coverage_tools: &ctx.coverage.tools,
-        record: own_record(gate, ctx),
-        chock: &chock,
-        tips: &|| crate::project::vcs::tips(&ctx.root),
-    };
-    let key = crate::run::verdicts::key(reads, gate.name, &held);
-    key.map(|key| key_format(gate, reads.reader, ctx.host(), &key))
-        .map(|key| with_part(gate, ctx, key))
-        .map(|key| with_scope(ctx, key))
-        .and_then(|key| with_change_set(gate, ctx, key))
-}
-
 /// A verdict over one part of the Miri suite answers for that part alone.
 fn with_part(gate: &Gate, ctx: &Ctx, key: String) -> String {
     match ctx
@@ -408,9 +403,10 @@ fn with_part(gate: &Gate, ctx: &Ctx, key: String) -> String {
     }
 }
 
-/// A verdict over part of the suite answers for that part alone.
-fn with_scope(ctx: &Ctx, key: String) -> String {
-    match ctx.scope.named() {
+/// A verdict over part of the suite answers for that part alone; a gate the scope does not narrow
+/// keeps its key.
+fn with_scope(gate: &str, ctx: &Ctx, key: String) -> String {
+    match ctx.scope.named_for(gate) {
         Some(part) => format!("{key}:{part}"),
         None => key,
     }
@@ -469,12 +465,12 @@ pub fn run_one(gate: &Gate, ctx: &Ctx) -> GateReport {
         );
     }
     let started = Instant::now();
-    let key = keyed(gate, ctx);
+    let keys = keyed(gate, ctx);
     // `--no-cache` recalls nothing; the verdict this run takes is still kept under the key.
-    let kept = key
-        .as_deref()
+    let kept = keys
+        .as_ref()
         .filter(|_| !ctx.no_cache)
-        .and_then(|key| crate::run::verdicts::recall(&ctx.root, gate.name, key))
+        .and_then(|keys| recalled(gate, ctx, keys))
         .filter(|report| crate::run::verdicts::recallable(gate.reads, report));
     if let Some(mut report) = kept {
         // Marked, so a recalled verdict never reads as one taken now.
@@ -490,15 +486,16 @@ pub fn run_one(gate: &Gate, ctx: &Ctx) -> GateReport {
     report.fix = advice(&report);
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let recallable = crate::run::verdicts::recallable(gate.reads, &report);
-    if let Some(key) = kept_under(gate, ctx, key).filter(|_| recallable) {
-        crate::run::verdicts::keep(&ctx.root, gate.name, &key, &report);
+    if let Some(keys) = kept_under(gate, ctx, keys).filter(|_| recallable) {
+        report.shared_key = keys.shared;
+        crate::run::verdicts::keep(&ctx.root, gate.name, &keys.here, &report);
     }
     report
 }
 
 /// The key a judged verdict is kept under. A gate that keeps its own record may have written its
 /// first one while judging, so its key is read again and names the record it was held to.
-fn kept_under(gate: &Gate, ctx: &Ctx, asked: Option<String>) -> Option<String> {
+fn kept_under(gate: &Gate, ctx: &Ctx, asked: Option<VerdictKeys>) -> Option<VerdictKeys> {
     match crate::gates::own_baseline(gate.name) {
         Some(_) => keyed(gate, ctx),
         None => asked,
@@ -1610,18 +1607,20 @@ mod tests {
     #[test]
     fn a_part_of_the_suite_keeps_its_verdict_under_a_key_of_its_own() {
         let mut ctx = Ctx::for_root(PathBuf::from("/w"), Baseline::empty("0.1.0"));
-        assert_eq!(with_scope(&ctx, "k".to_string()), "k");
+        let key = |gate: &str, ctx: &Ctx| with_scope(gate, ctx, "k".to_string());
+        assert_eq!(key("test", &ctx), "k");
         ctx.scope.filter = Some("rules::".to_string());
-        assert_eq!(with_scope(&ctx, "k".to_string()), "k:filter=rules::");
-        ctx.scope.package = Some("chock".to_string());
-        let both = "k:package=chock:filter=rules::";
-        assert_eq!(with_scope(&ctx, "k".to_string()), both);
+        assert_eq!(key("test", &ctx), "k:filter=rules::");
+        ctx.scope.packages = vec!["chock".to_string(), "tool".to_string()];
+        assert_eq!(key("test", &ctx), "k:package=chock,tool:filter=rules::");
+        assert_eq!(key("coverage", &ctx), "k:package=chock,tool");
+        assert_eq!(key("fmt", &ctx), "k", "a gate the scope does not narrow");
         ctx.scope = Scope {
             mutate: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
             ..Scope::default()
         };
-        let files = "k:mutate=src/a.rs,src/b.rs";
-        assert_eq!(with_scope(&ctx, "k".to_string()), files);
+        assert_eq!(key("mutest", &ctx), "k:mutate=src/a.rs,src/b.rs");
+        assert_eq!(key("test", &ctx), "k");
     }
 
     #[test]
@@ -1652,7 +1651,10 @@ mod tests {
         let dir = crate::testdir::tree("run-kept-under", &[("a.rs", "fn a() {}\n")]);
         let ctx = Ctx::at(&dir);
         let plain = declaring(agreeable);
-        let asked = Some("asked".to_string());
+        let asked = Some(VerdictKeys {
+            here: "asked".to_string(),
+            shared: None,
+        });
         assert_eq!(kept_under(&plain, &ctx, asked.clone()), asked);
         assert_eq!(kept_under(&plain, &ctx, None), None);
         let own = Gate {
@@ -1726,7 +1728,7 @@ mod tests {
         };
         let dir = crate::testdir::tree("run-tests-again", &[("a.rs", "fn a() {}\n")]);
         let ctx = Ctx::at(&dir);
-        let key = keyed(&testing(broken), &ctx).unwrap();
+        let key = keyed(&testing(broken), &ctx).unwrap().here;
         let tripped = run_one(&testing(broken), &ctx);
         assert_eq!(tripped.verdict, Verdict::Tripped);
         assert_eq!(crate::run::verdicts::recall(&dir, "probe", &key), None);
@@ -1764,9 +1766,47 @@ mod tests {
         let dir = crate::testdir::tree("run-ci-key", &[("a.rs", "fn a() {}\n")]);
         let local = Ctx::at(&dir);
         let here = keyed(&declaring(agreeable), &local).unwrap();
+        let shared = here.shared.clone().unwrap();
+        assert_ne!(
+            shared, here.here,
+            "another clone's key names no binary of this one"
+        );
+        let system = format!(":{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        assert!(shared.ends_with(&system), "{shared}");
         let ci = Ctx { ci: true, ..local };
         let there = keyed(&declaring(agreeable), &ci).unwrap();
-        assert_eq!(there, format!("ci:{here}"));
+        assert_eq!(there.here, format!("ci:{}", here.here));
+        assert_eq!(
+            there.shared, None,
+            "CI recalls no pass that a commit carries"
+        );
+    }
+
+    /// A pass that a commit carries answers in a clone that never judged the gate, and that clone
+    /// keeps it; a gate that reads the commits shares none.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_pass_a_commit_carries_answers_in_another_clone_of_the_same_files() {
+        let files = [("a.rs", "fn a() {}\n")];
+        let first = crate::testdir::tree("run-carried-a", &files);
+        let other = crate::testdir::tree("run-carried-b", &files);
+        let probe = declaring(agreeable);
+        assert!(run_one(&probe, &Ctx::at(&first)).shared_key.is_some());
+        let carried = crate::run::verdicts::kept_passes(&[&probe], &Ctx::at(&first));
+        assert!(crate::run::verdicts::committed::carry(&other, &carried, None).is_some());
+        let there = Ctx::at(&other);
+        let recalled = run_one(&declaring(never_checked), &there);
+        assert_eq!((recalled.verdict, recalled.recalled), (Verdict::Pass, true));
+        let kept = crate::run::verdicts::kept_passes(&[&probe], &there);
+        let gates: Vec<&str> = kept.iter().map(|carried| carried.gate.as_str()).collect();
+        assert_eq!(
+            gates,
+            ["probe"],
+            "kept here, with the key another clone gives it"
+        );
+        let mut commits = declaring(agreeable);
+        commits.reads = commits.reads.map(crate::run::verdicts::Reads::and_commits);
+        assert_eq!(keyed(&commits, &there).and_then(|keys| keys.shared), None);
     }
 
     /// The case the verdict record exists for; the report says it was recalled.
@@ -2308,7 +2348,10 @@ mod tests {
         assert_eq!(key, "scope-v2:lowers-v1:same-inputs");
         assert_eq!(crate::run::verdicts::recall(&dir, "probe", &key), None);
         let ctx = ctx_with("probe", &[("src/a.rs#eq_op_invert", 1)]);
-        let annotated = run_one(&gate, &ctx);
+        let annotated = GateReport {
+            shared_key: None,
+            ..run_one(&gate, &ctx)
+        };
         crate::run::verdicts::keep(&dir, "probe", &key, &annotated);
         assert_eq!(
             crate::run::verdicts::recall(&dir, "probe", &key),

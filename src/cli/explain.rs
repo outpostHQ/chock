@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use super::{VERSION, cannot_run, configured, emit, root, stage_of, unknown_gate};
+use super::{VERSION, cannot_run, configured, emit, placed_of, root, unknown_gate};
 use crate::gates;
 use crate::project::config::Config;
 use crate::run;
@@ -28,7 +28,8 @@ fn listed(format: Format, config: Option<&Config>) -> ExitCode {
                     "group": format!("{:?}", gate.group).to_lowercase(),
                     "ratchet": gate.counts_in().is_some(),
                     "enabled": switched_on(gate, config),
-                    "stage": stage_of(gate, config).name(),
+                    "stage": placed_of(gate, config).first().name(),
+                    "places": placed_of(gate, config).steps().iter().map(|step| step.name()).collect::<Vec<_>>(),
                     "rerun": run::rerun(gate.name),
                 })
             })
@@ -47,7 +48,7 @@ fn listed(format: Format, config: Option<&Config>) -> ExitCode {
             "pass/fail"
         };
         emit(&format!(
-            "  {:<4} {:<12} {:<10} {:<9} {:<6} {}\n",
+            "  {:<4} {:<12} {:<10} {:<9} {:<14} {}\n",
             if switched_on(gate, config) {
                 "on"
             } else {
@@ -56,7 +57,7 @@ fn listed(format: Format, config: Option<&Config>) -> ExitCode {
             gate.name,
             format!("{:?}", gate.group).to_lowercase(),
             kind,
-            stage_of(gate, config).name(),
+            placed_of(gate, config).name(),
             gate.about
         ));
     }

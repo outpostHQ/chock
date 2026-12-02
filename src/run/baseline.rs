@@ -563,6 +563,10 @@ pub fn left_out(root: &Path) -> Vec<String> {
     let own: Vec<&str> = crate::setup::init::IGNORES
         .into_iter()
         .chain([FILE, crap.as_str()])
+        .chain([
+            crate::run::verdicts::committed::FILE,
+            crate::run::verdicts::committed::ATTRIBUTES,
+        ])
         .collect();
     crate::project::vcs::leaves_out(root, &own)
 }

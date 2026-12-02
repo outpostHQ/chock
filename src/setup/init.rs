@@ -36,9 +36,9 @@ pub(crate) const IGNORES: [&str; 10] = [
     ".chock/run.lock",
     // What the last `mutest` run killed, in the tree as it was then.
     crate::gates::mutation::kills::FILE,
-    // Verdicts this machine may answer from. It names this machine's tool versions, so another
-    // checkout reading it would match a key it has no right to.
-    crate::run::verdicts::FILE,
+    // Verdicts this machine may answer from, where git does not keep them, and the file an older
+    // chock kept them in. They name this machine's tool builds.
+    ".chock/verdicts*",
     crate::edited::HEARTBEAT,
     // A compiler crash dump lands in the working directory, so a `git add -A` after one commits it.
     "rustc-ice-*.txt",
@@ -2093,10 +2093,10 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gitignore_gains_only_the_entries_it_lacks_and_is_rewritten_only_when_it_gains_one() {
         let all = "/target\nlcov.info\n.chock/last-run.json\n\
-                   .chock/run.lock\n.chock/mutest-kills.json\n.chock/verdicts.json\n.chock/last-edit\nrustc-ice-*.txt\n\
+                   .chock/run.lock\n.chock/mutest-kills.json\n.chock/verdicts*\n.chock/last-edit\nrustc-ice-*.txt\n\
                    ?*.chock\n?*.chock.[0-9]*\n";
         let already = "target/\n/lcov.info\n.chock/last-run.json\n\
-                       .chock/run.lock\n.chock/mutest-kills.json\n.chock/verdicts.json\n.chock/last-edit\n\
+                       .chock/run.lock\n.chock/mutest-kills.json\n.chock/verdicts*\n.chock/last-edit\n\
                        rustc-ice-*.txt\n?*.chock\n?*.chock.[0-9]*";
         for (name, before, added, want) in [
             ("init-ignores-new", None, 10, all),

@@ -22,7 +22,7 @@ Every day
   chock run --verbose             a line for every gate, also for each one that passed
   chock run --miri-partition=K/N  run only part K of N of the Miri suite
   chock run --skip=GATE,...       run every gate but the ones named; CI runs those in other jobs
-  chock run test --package=NAME   run the suite of one package only
+  chock run test --package=A,B    run the suite of these packages only
   chock run test --filter=TEXT    run only the tests whose name holds TEXT
   chock run mutest --mutate=FILE,...  mutate only the named files
   chock run mutest --mutest-partition=K/N  mutate only part K of N of the crate's files
@@ -34,7 +34,8 @@ Choose the gates
   chock gates                     every gate: what it measures, and whether it is on
   chock enable GATE...            switch gates on
   chock disable GATE...           switch gates off; `--reason WHY` goes into the config
-  chock stage GATE... STAGE       when they run: commit, push, ci or manual (only `chock run`)
+  chock stage GATE... STAGE       when they run: from commit, push or ci on, or manual (`chock run`)
+  chock stage GATE... A,B         only at the steps named, such as commit,ci; `--only` for one
   chock survey                    what every gate measures here; it changes no config and no record
   chock baseline --lower GATE...  record a gain on a gate that measures differently by machine
   chock baseline GATE --keys KEY  write only these keys, such as a moved file's; none goes up

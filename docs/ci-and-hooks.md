@@ -21,7 +21,9 @@ chock runs at four steps. Each later step runs the gates of the earlier steps ag
 ## Stages
 
 Each gate has a stage. A gate that needs no compiler starts at `commit`, and a gate that compiles
-starts at `push`. `chock gates` shows the stage of each gate.
+starts at `push`. A gate that builds the project a second way or runs the suite a second time
+starts at `ci`: `commands-build`, `idempotent`, `msrv` and `unused-deep`. Then a push waits for one
+build and one run of the suite. `chock gates` shows the steps that run each gate.
 
 | stage | runs at |
 |---|---|
@@ -30,12 +32,64 @@ starts at `push`. `chock gates` shows the stage of each gate.
 | `ci` | CI only |
 | `manual` | only a `chock run` that somebody starts; `chock doctor` names the gate, because nothing enforces it |
 
-`chock stage` moves gates when the default does not suit the project:
+`chock stage` moves gates when the default does not suit the project. One word names the first
+step, as in the table. Steps joined by commas name the steps themselves, and no other step runs the
+gate; `--only` does the same for one step:
 
 ```sh
-chock stage binsize ci     # a full release build, too slow for the push on this workspace
-chock stage binsize push   # back to the default: chock removes the entry
+chock stage binsize ci            # a full release build, too slow for the push on this workspace
+chock stage binsize push          # back to the default: chock removes the entry
+chock stage typos commit --only   # the pre-commit hook alone: not again at the push, not in CI
+chock stage coverage push         # coverage before each push and in CI
+chock stage fmt commit,ci         # each commit and CI, but not again at the push
 ```
+
+The config holds a word or a list: `"stage": {"typos": ["commit"], "binsize": "ci"}`. A plain
+`chock run` runs every gate that is on, whatever its steps. A gate under `local_only` keeps its
+steps less CI.
+
+## A fast push
+
+A push runs the suite once, and only for the packages that the change reaches.
+
+```
+   test + coverage ──► one coverage run ──► both verdicts, and crap reads its report
+   changed files ────► their packages ───► + each member that depends on one ──► --package ...
+```
+
+- **One run.** When `test` and `coverage` both run, and the `runner` and the `coverage` command are
+  chock's own, the coverage run gives the `test` verdict too. It fails where no test exists, as the
+  runner does. A `runner` or `coverage` command of your own keeps two runs.
+- **The packages the change reaches.** The pre-push hook runs the suite for each member that holds
+  a changed file, and for each member that depends on one of those. `coverage` and `crap` judge
+  only the files of those members, and every other file keeps its record. The hook says which
+  members it runs.
+- **Everything runs** when the branch has no upstream, nothing changed, or a change reaches every
+  member. A change to `Cargo.toml` or `Cargo.lock` at the root, a toolchain file, `.cargo/config`,
+  `.config/nextest.toml`, `.chock/config.json`, or a file that no member holds also runs everything.
+  So does a `runner` or `coverage` command of your own, because chock cannot narrow it.
+- **CI runs every package.** A narrowed run writes no first record, and `chock run` never narrows.
+
+## Kept verdicts
+
+A gate that passed on the same files is not judged again. The verdict store is in the clone's git
+directory, so every worktree of the clone shares it:
+
+```
+   <git dir>/chock/verdicts/<gate>.json      every worktree of this clone
+   .chock/cache.jsonl                        committed: every clone of the repository
+```
+
+- **Committed passes.** When the pre-commit hook passes, it writes each pass that it holds for the
+  committed files to `.chock/cache.jsonl`, one line for each gate, and adds the file to the
+  commit. Another clone with the same files then recalls those passes. The hook skips this for a
+  commit of some files only, such as `git commit -- PATH`.
+- **The key of a committed pass** holds the files, the config, the record, the chock version and
+  the tool versions, with the system, such as `linux-x86_64`. It holds no binary of one machine.
+  A gate that reads the commits or the change set keeps its passes local.
+- **Merges.** `.chock/.gitattributes` gives the file git's `union` merge, so two branches keep the
+  lines of both. A line whose key no longer matches the files answers nothing.
+- **CI judges every gate again.** It never reads `.chock/cache.jsonl`.
 
 ## The editor hook
 

@@ -1,6 +1,7 @@
 //! What each command does, kept out of `main` so every branch is reachable from a test.
 
 mod args;
+mod around;
 mod keys;
 mod tree;
 use args::split_json;
@@ -13,10 +14,12 @@ use crate::gates::{self, repo::commits};
 use crate::project::{
     self,
     config::{Config, Stage},
-    document, vcs,
+    document,
+    places::Placed,
+    vcs,
 };
 use crate::run::baseline::{Baseline, Keep};
-use crate::run::report::{Format, Gating, Leaves, Rows, Run, Verdict};
+use crate::run::report::{Format, Leaves, Rows, Run, Verdict};
 use crate::run::{self, Ctx, Host, Pace};
 use crate::setup::{doctor, init, pins};
 
@@ -32,25 +35,25 @@ use told::{leaves, reach_line, told_after};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// What `enable`, `disable` and `stage` change for each gate they name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change<'a> {
     /// On, so the gate runs at the stage the config gives it.
     On,
     /// Off, with the reason the config records in place of the default reason.
     Off(Option<&'a str>),
-    /// Moved to the stage that runs the gate.
-    Stage(Stage),
+    /// Moved to the steps that run the gate.
+    Stage(Placed),
 }
 
 impl Change<'_> {
     /// Makes the change to one gate, and says what it set or that the gate had it already.
-    fn apply(self, config: &mut Config, gate: &run::Gate) -> String {
+    fn apply(&self, config: &mut Config, gate: &run::Gate) -> String {
         let (changed, done) = match self {
             Change::On => (config.enable(gate.name), "on".to_string()),
-            Change::Off(why) => (config.disable(gate.name, why), "off".to_string()),
-            Change::Stage(stage) => (
-                config.place(gate.name, gate.needs(), stage),
-                format!("runs at {}", stage.name()),
+            Change::Off(why) => (config.disable(gate.name, *why), "off".to_string()),
+            Change::Stage(placed) => (
+                config.place(gate.name, gate.default_stage(), placed.clone()),
+                format!("runs at {}", placed.name()),
             ),
         };
         if changed {
@@ -61,10 +64,10 @@ impl Change<'_> {
     }
 
     /// The line after the change: where to look next, or that nothing enforces the gate.
-    fn advice(self, names: &[&str]) -> String {
+    fn advice(&self, names: &[&str]) -> String {
         match self {
             Change::On => format!("`chock run {}` shows the findings now.\n", names.join(" ")),
-            Change::Stage(Stage::Manual) => {
+            Change::Stage(placed) if placed.steps().is_empty() => {
                 "No hook and no CI job runs a manual gate; only `chock run` does.\n".to_string()
             }
             Change::Off(_) | Change::Stage(_) => String::new(),
@@ -101,7 +104,7 @@ pub fn dispatch(args: &[&str]) -> ExitCode {
         }
         Command::CacheClear => clear_cache(),
         Command::Gates { json } => list_gates(json),
-        Command::Configure { names, change } => configure(&names, change),
+        Command::Configure { names, change } => configure(&names, &change),
         Command::Explain { name, json } => explain_or_owe(name, json),
         Command::Baseline(names) => record_baseline(&names),
         Command::Doctor { json } => run_doctor(json),
@@ -241,13 +244,15 @@ impl Tier {
         }
     }
 
-    /// The last stage this tier runs. CI's fast job mirrors the commit.
-    fn reach(self) -> Stage {
+    /// Whether this tier runs a gate placed at these steps. CI's fast job mirrors the commit, and
+    /// `chock run` runs every gate.
+    fn runs(self, placed: &Placed) -> bool {
         match self {
-            Tier::Committing | Tier::Ci { fast: true } => Stage::Commit,
-            Tier::Pushing => Stage::Push,
-            Tier::Ci { fast: false } => Stage::Ci,
-            Tier::Everything => Stage::Manual,
+            Tier::Committing => placed.runs_at(Stage::Commit),
+            Tier::Pushing => placed.runs_at(Stage::Push),
+            Tier::Ci { fast: true } => placed.runs_at(Stage::Commit) && placed.runs_at(Stage::Ci),
+            Tier::Ci { fast: false } => placed.runs_at(Stage::Ci),
+            Tier::Everything => true,
         }
     }
 }
@@ -419,6 +424,8 @@ fn run_gates_code(names: &[&str], tier: Tier, how: How<'_>) -> u8 {
     if chosen.is_empty() {
         return no_work(how.asker);
     }
+    let ctx = around::one_suite(ctx, &chosen, config.as_ref());
+    let ctx = around::reached_at_push(ctx, tier, &chosen);
     // Read before this run's record replaces it.
     let before = run::since::before(&ctx.root);
     let result = run::run_all(&chosen, &ctx, VERSION, &|done| {
@@ -432,17 +439,7 @@ fn run_gates_code(names: &[&str], tier: Tier, how: How<'_>) -> u8 {
         eprintln!("{line}");
     }
     run::github::tell(&result, &ctx.root);
-    run::report::settle(
-        &ctx.root,
-        &ctx.baseline,
-        &result.gates,
-        VERSION,
-        if how.asker == Asker::Commit {
-            Gating::Commit
-        } else {
-            Gating::Other
-        },
-    );
+    around::settled(&ctx, &result, how.asker, config.as_ref());
     let code = result.verdict().code();
     crate::run::evidence::record(&ctx.root, &invocation(names), code);
     code
@@ -465,8 +462,7 @@ fn clear_cache() -> ExitCode {
 fn cleared() -> Result<usize, String> {
     let root = root()?;
     let _held = crate::run::lock::take(&root)?;
-    crate::run::verdicts::clear(&root)
-        .map_err(|e| format!("cannot remove {}: {e}", crate::run::verdicts::FILE))
+    crate::run::verdicts::clear(&root).map_err(|e| format!("cannot remove the kept verdicts: {e}"))
 }
 
 fn emit_run(result: &Run, format: Format, rows: Rows, leaves: Leaves) {
@@ -554,26 +550,28 @@ fn run_survey(format: Format) -> ExitCode {
     ExitCode::from(result.verdict().code())
 }
 
-/// The gates this tier runs: those staged at it or before it, less the tools CI cannot install.
+/// The gates this tier runs: those placed at its step. CI cannot install a `local_only` tool.
 #[must_use]
 fn for_tier(
     kept: Vec<&'static run::Gate>,
     tier: Tier,
     config: Option<&Config>,
 ) -> Vec<&'static run::Gate> {
-    let absent = config
-        .and_then(|set| set.local_only.as_ref())
-        .filter(|_| tier.meets_an_absent_tool());
     kept.into_iter()
-        .filter(|gate| stage_of(gate, config) <= tier.reach())
-        .filter(|gate| !absent.is_some_and(|names| names.iter().any(|name| name == gate.name)))
+        .filter(|gate| tier.runs(&placed_of(gate, config)))
         .collect()
 }
 
-fn stage_of(gate: &run::Gate, config: Option<&Config>) -> Stage {
-    config.map_or(Stage::default_for(gate.needs()), |set| {
-        set.stage_of(gate.name, gate.needs())
-    })
+/// The steps that run a gate: the config's, else its default; less CI for a `local_only` tool.
+fn placed_of(gate: &run::Gate, config: Option<&Config>) -> Placed {
+    let default = gate.default_stage();
+    let placed = config.map_or(Placed::From(default), |set| set.placed(gate.name, default));
+    let local = config.and_then(|set| set.local_only.as_ref());
+    if local.is_some_and(|names| names.iter().any(|name| name == gate.name)) {
+        placed.without_ci()
+    } else {
+        placed
+    }
 }
 
 /// A name that is not a gate is a typo, refused rather than run as an empty set.
@@ -682,7 +680,7 @@ fn held_where_touched(config: &Config) -> Result<(), String> {
 
 /// Changes each named gate in the config, says what changed, and writes the config back. It
 /// refuses an unknown name before it writes.
-fn reconfigure(names: &[&str], change: Change<'_>) -> Result<(), ExitCode> {
+fn reconfigure(names: &[&str], change: &Change<'_>) -> Result<(), ExitCode> {
     let root = root().map_err(|e| cannot_run(&e))?;
     let mut config = document::read::<Config>(&root)
         .map_err(|e| cannot_run(&e.to_string()))?
@@ -707,7 +705,7 @@ fn reconfigure(names: &[&str], change: Change<'_>) -> Result<(), ExitCode> {
 }
 
 /// Switches gates on or off, or moves them to a stage, then says what to do next.
-fn configure(names: &[&str], change: Change<'_>) -> ExitCode {
+fn configure(names: &[&str], change: &Change<'_>) -> ExitCode {
     if let Err(code) = reconfigure(names, change) {
         return code;
     }
@@ -1353,20 +1351,22 @@ mod tests {
     fn a_change_says_what_it_set_and_what_comes_next() {
         let binsize = gates::find("binsize").unwrap();
         let mut config = Config::of(["binsize"]);
-        let ci = Change::Stage(Stage::Ci);
+        let ci = Change::Stage(Placed::From(Stage::Ci));
         assert_eq!(ci.apply(&mut config, binsize), "runs at ci");
         assert_eq!(ci.apply(&mut config, binsize), "already runs at ci");
         assert_eq!(Change::On.apply(&mut config, binsize), "already on");
         assert_eq!(Change::Off(None).apply(&mut config, binsize), "off");
-        let push = Change::Stage(Stage::Push);
+        let push = Change::Stage(Placed::From(Stage::Push));
         let mut fresh = Config::of(["binsize"]);
-        assert_eq!(push.apply(&mut fresh, binsize), "already runs at push");
+        assert_eq!(push.apply(&mut fresh, binsize), "already runs at push,ci");
+        let alone = Change::Stage(Placed::At(vec![Stage::Push]));
+        assert_eq!(alone.apply(&mut fresh, binsize), "runs at push");
         assert_eq!(
             Change::On.advice(&["binsize", "crap"]),
             "`chock run binsize crap` shows the findings now.\n"
         );
         assert!(
-            Change::Stage(Stage::Manual)
+            Change::Stage(Placed::From(Stage::Manual))
                 .advice(&[])
                 .contains("only `chock run`")
         );
@@ -1379,8 +1379,15 @@ mod tests {
     }
 
     fn staged(names: &[&str], stage: Stage) -> Config {
+        placed(names, &Placed::From(stage))
+    }
+
+    fn placed(names: &[&str], placed: &Placed) -> Config {
         Config {
-            stage: names.iter().map(|name| (name.to_string(), stage)).collect(),
+            stage: names
+                .iter()
+                .map(|name| (name.to_string(), placed.clone()))
+                .collect(),
             ..Config::of(names.iter().copied())
         }
     }
@@ -1510,6 +1517,59 @@ mod tests {
         }
         let all = names_of(&for_tier(every, Tier::Everything, Some(&config)));
         assert!(all.contains(&"binsize"), "{all:?}");
+    }
+
+    /// A list runs a gate at its steps alone: a commit-only check is in no later step, and a
+    /// check kept from CI by a list still runs at the push.
+    #[test]
+    fn a_list_runs_a_gate_at_its_steps_and_at_no_other() {
+        let every = gates::enforced();
+        let at = |config: &Config, tier| names_of(&for_tier(every.clone(), tier, Some(config)));
+        let commit = placed(&["slop"], &Placed::At(vec![Stage::Commit]));
+        let tiers = [
+            Tier::Committing,
+            Tier::Pushing,
+            Tier::Ci { fast: true },
+            Tier::Ci { fast: false },
+            Tier::Everything,
+        ];
+        let runs = |config: &Config| tiers.map(|tier| at(config, tier).contains(&"slop"));
+        assert_eq!(runs(&commit), [true, false, false, false, true]);
+        let push = placed(&["slop"], &Placed::At(vec![Stage::Push]));
+        assert_eq!(runs(&push), [false, true, false, false, true]);
+        let both = placed(&["slop"], &Placed::At(vec![Stage::Commit, Stage::Ci]));
+        assert_eq!(runs(&both), [true, false, true, true, true]);
+        let ci = placed(&["slop"], &Placed::At(vec![Stage::Ci]));
+        assert_eq!(runs(&ci), [false, false, false, true, true]);
+    }
+
+    /// A gate that builds the project a second way, or runs the suite again, starts in CI.
+    #[test]
+    fn a_second_build_or_a_second_suite_run_starts_in_ci() {
+        let every = gates::registry().iter().collect::<Vec<_>>();
+        let config = Config::of([
+            "idempotent",
+            "msrv",
+            "unused-deep",
+            "commands-build",
+            "test",
+            "lint",
+        ]);
+        let pushing = names_of(&for_tier(every.clone(), Tier::Pushing, Some(&config)));
+        let ci = names_of(&for_tier(every, Tier::Ci { fast: false }, Some(&config)));
+        for gate in ["idempotent", "msrv", "unused-deep", "commands-build"] {
+            assert!(
+                !pushing.contains(&gate) && ci.contains(&gate),
+                "{gate}: {pushing:?}"
+            );
+        }
+        assert!(
+            pushing.contains(&"test") && pushing.contains(&"lint"),
+            "{pushing:?}"
+        );
+        let back = placed(&["idempotent"], &Placed::From(Stage::Push));
+        let every = gates::registry().iter().collect::<Vec<_>>();
+        assert!(names_of(&for_tier(every, Tier::Pushing, Some(&back))).contains(&"idempotent"));
     }
 
     /// The default puts a compile at the push; a project may still want one before each commit.

@@ -8,6 +8,6 @@ lcov.info
 ?*.chock
 ?*.chock.[0-9]*
 .*.tmp
-.chock/verdicts.json
+.chock/verdicts*
 .chock/last-edit
 rustc-ice-*.txt

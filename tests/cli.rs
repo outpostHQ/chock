@@ -94,7 +94,7 @@ fn ran(command: &mut Command) -> Ran {
 const HOOK: [&str; 2] = ["edited", "--hook"];
 
 /// The same as `chock`, with `input` on stdin.
-fn fed(cwd: &Path, args: &[&str], input: &str) -> Ran {
+fn fed(cwd: &Path, args: &[&str], input: impl AsRef<[u8]>) -> Ran {
     use std::io::Write as _;
     let mut child = Command::new(env!("CARGO_BIN_EXE_chock"))
         .args(args)
@@ -109,7 +109,7 @@ fn fed(cwd: &Path, args: &[&str], input: &str) -> Ran {
         .stdin
         .take()
         .unwrap()
-        .write_all(input.as_bytes())
+        .write_all(input.as_ref())
         .unwrap();
     let done = child.wait_with_output().unwrap();
     Ran {
@@ -861,12 +861,12 @@ fn cache_clear_says_why_it_cannot_take_the_lock_or_remove_the_file() {
     assert_eq!(refused.code, 2, "{}", refused.out);
     says(&refused.err, "chock: cannot make ");
 
-    // A directory where the kept verdicts go: nothing removes it as a file.
+    // A directory where an older chock kept its verdicts: nothing removes it as a file.
     let dir = project("cache-no-remove", &[]);
-    std::fs::create_dir_all(dir.join(chock::run::verdicts::FILE)).unwrap();
+    std::fs::create_dir_all(dir.join(chock::run::verdicts::OLDER)).unwrap();
     let kept = chock(&dir, &["cache", "clear"]);
     assert_eq!(kept.code, 2, "{}", kept.out);
-    says(&kept.err, "chock: cannot remove .chock/verdicts.json: ");
+    says(&kept.err, "chock: cannot remove the kept verdicts: ");
 }
 
 #[test]
@@ -2021,6 +2021,19 @@ fn with_tools(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Ran {
         .envs(env.iter().copied()))
 }
 
+/// Writes the fake `cargo` that a test's tools call, ready to run.
+#[cfg(unix)]
+fn cargo_fixture(dir: &Path, script: &str) {
+    put(dir, "bin/cargo", script);
+    make_runnable(&dir.join("bin/cargo"));
+}
+
+/// The calls that the fake tools of `dir` logged, one on each line.
+#[cfg(unix)]
+fn calls(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("calls")).unwrap()
+}
+
 #[cfg(unix)]
 fn coverage_project(name: &str) -> Scratch {
     let dir = project(name, &[("src/lib.rs", "pub fn f() {}\n")]);
@@ -2037,9 +2050,8 @@ fi
 printf 'SF:src/lib.rs\nDA:1,%s\nend_of_record\n' "$FIXTURE_HITS" > "$1"
 "#,
     );
-    put(
+    cargo_fixture(
         &dir,
-        "bin/cargo",
         r#"#!/bin/sh
 nothing='{"entries":[]}'
 report='crap --lcov lcov.info --workspace --format json --exclude build.rs'
@@ -2054,7 +2066,6 @@ esac
 "#,
     );
     make_runnable(&dir.join("bin/coverage"));
-    make_runnable(&dir.join("bin/cargo"));
     let config = chock::project::config::Config::of(["coverage", "crap"])
         .with_coverage(["bin/coverage", "{lcov}"]);
     put_document(&dir, chock::project::config::FILE, &config);
@@ -2106,10 +2117,7 @@ fn coverage_and_crap_share_only_the_report_from_their_own_invocation() {
         assert_eq!(gate_of(&report, "coverage").measured, Some(1));
         assert_eq!(gate_of(&report, "crap").verdict, Verdict::Pass);
         expected.push_str("coverage\ncrap\n");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("calls")).unwrap(),
-            expected
-        );
+        assert_eq!(calls(&dir), expected);
     }
     let recorded = with_tools(
         &dir,
@@ -2118,10 +2126,7 @@ fn coverage_and_crap_share_only_the_report_from_their_own_invocation() {
     );
     assert_eq!(recorded.code, 0, "{}{}", recorded.out, recorded.err);
     expected.push_str("coverage\ncrap\n");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("calls")).unwrap(),
-        expected
-    );
+    assert_eq!(calls(&dir), expected);
 }
 
 #[cfg(unix)]
@@ -2301,9 +2306,8 @@ fn ci_cannot_silently_exclude_an_explicit_local_only_gate() {
 #[test]
 fn external_tool_wrappers_preserve_scope_and_execution_failures() {
     let dir = project("tool-wrappers", &[]);
-    put(
+    cargo_fixture(
         &dir,
-        "bin/cargo",
         r#"#!/bin/sh
 case "$*" in
   --version | 'acl --version') printf 'cargo fixture\n';;
@@ -2316,7 +2320,6 @@ case "$*" in
 esac
 "#,
     );
-    make_runnable(&dir.join("bin/cargo"));
     turn_on(&dir, &["bsize"]);
     for (failed, verdict, code) in [("no", Verdict::Pass, 0), ("yes", Verdict::CannotRun, 2)] {
         let result = with_tools(
@@ -2637,8 +2640,11 @@ case "$*" in
   --version | 'nextest --version') printf 'cargo fixture\n';;
   'nextest run --workspace --no-tests=fail --no-fail-fast --no-default-features --features testkit')
     printf 'test-features\n' >> calls;;
-  'llvm-cov nextest --workspace --no-tests=pass --lcov --output-path lcov.info --no-default-features --features testkit')
+  'llvm-cov nextest --workspace --no-tests=pass --no-fail-fast --lcov --output-path lcov.info --no-default-features --features testkit')
     printf 'coverage-features\n' >> calls
+    printf 'SF:src/lib.rs\nDA:1,0\nend_of_record\n' > lcov.info;;
+  'llvm-cov nextest --workspace --no-tests=fail --no-fail-fast --lcov --output-path lcov.info --no-default-features --features testkit')
+    printf 'one-run\n' >> calls
     printf 'SF:src/lib.rs\nDA:1,0\nend_of_record\n' > lcov.info;;
   *) printf 'unexpected invocation: %s\n' "$*" >&2; exit 1;;
 esac
@@ -2649,10 +2655,93 @@ esac
     let report = parsed(&result.out);
     assert_eq!(gate_of(&report, "test").verdict, Verdict::Pass);
     assert_eq!(gate_of(&report, "coverage").measured, Some(1));
+    let alone =
+        ["test", "coverage"].map(|gate| with_tools(&dir, &["run", gate, "--no-cache"], &[]));
+    assert_eq!(alone.map(|ran| ran.code), [0, 0], "each gate alone");
     assert_eq!(
-        std::fs::read_to_string(dir.join("calls")).unwrap(),
-        "test-features\ncoverage-features\n"
+        calls(&dir),
+        "one-run\ntest-features\ncoverage-features\n",
+        "both gates take one coverage run; each alone runs its own command"
     );
+}
+
+/// A push runs the suite for the members its change reaches: `b`, and `c`, which depends on `b`.
+/// A change to the lock runs every member.
+#[cfg(unix)]
+#[test]
+fn a_push_runs_the_suite_for_the_members_its_change_reaches() {
+    let dir = project(
+        "push-reach",
+        &[
+            ("crates/a/src/lib.rs", ""),
+            ("crates/b/src/lib.rs", ""),
+            ("crates/c/src/lib.rs", ""),
+            ("Cargo.lock", ""),
+        ],
+    );
+    turn_on(&dir, &["test"]);
+    cargo_fixture(
+        &dir,
+        r#"#!/bin/sh
+case "$*" in
+  --version | 'nextest --version') printf 'cargo fixture\n';;
+  'metadata --no-deps --format-version 1') cat target/metadata.json;;
+  'nextest run '*) printf '%s\n' "$*" >> target/calls;;
+  *) printf 'unexpected invocation: %s\n' "$*" >&2; exit 1;;
+esac
+"#,
+    );
+    let root = dir.display().to_string();
+    let member = |name: &str, uses: &str| {
+        format!(
+            r#"{{"id":"{name}","name":"{name}","manifest_path":"{root}/crates/{name}/Cargo.toml","dependencies":[{uses}]}}"#
+        )
+    };
+    let packages = [
+        member("a", ""),
+        member("b", ""),
+        member("c", r#"{"name":"b","source":null}"#),
+    ];
+    let metadata = format!(
+        r#"{{"workspace_root":"{root}","workspace_members":["a","b","c"],"packages":[{}]}}"#,
+        packages.join(",")
+    );
+    put(&dir, "target/metadata.json", &metadata);
+    first_commit(&dir);
+    git(&dir, &["branch", "base"]);
+    assert!(
+        git(&dir, &["branch", "--set-upstream-to", "base"])
+            .status
+            .success()
+    );
+    let push = |change: &str| {
+        put(&dir, change, "// changed\n");
+        git(&dir, &["commit", "-qam", "A change to push"]);
+        let path = std::env::var("PATH").unwrap_or_default();
+        ran(Command::new(env!("CARGO_BIN_EXE_chock"))
+            .args(["hook", "pre-push", "origin", "url"])
+            .current_dir(&dir)
+            .env("PATH", format!("{}:{path}", dir.join("bin").display())))
+    };
+    let pushes = ["crates/b/src/lib.rs", "Cargo.lock"].map(push);
+    let [narrowed, whole] = &pushes;
+    assert_eq!(
+        [narrowed.code, whole.code],
+        [0, 0],
+        "{}{}",
+        narrowed.err,
+        whole.err
+    );
+    says(
+        &narrowed.err,
+        "chock: the push tests b, c, which the change reaches",
+    );
+    let logged = std::fs::read_to_string(dir.join("target/calls")).unwrap();
+    let suites = [
+        "nextest run --package b --package c --no-tests=pass --no-fail-fast",
+        "nextest run --workspace --no-tests=fail --no-fail-fast",
+    ];
+    assert_eq!(logged.lines().collect::<Vec<_>>(), suites);
 }
 
 #[cfg(unix)]
@@ -2671,10 +2760,7 @@ fn changed_external_coverage_inputs_cannot_reuse_a_previous_report() {
             Some(missed)
         );
     }
-    assert_eq!(
-        std::fs::read_to_string(dir.join("calls")).unwrap(),
-        "coverage\ncoverage\n"
-    );
+    assert_eq!(calls(&dir), "coverage\ncoverage\n");
 }
 
 #[cfg(unix)]
@@ -2730,16 +2816,10 @@ fn failed_coverage_is_not_retried_by_crap_or_recorded_as_a_new_baseline() {
     }
     let explained = with_tools(&dir, &["explain", "coverage"], &env);
     says(&explained.out, "fails_to_measure");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("calls")).unwrap(),
-        "coverage\n"
-    );
+    assert_eq!(calls(&dir), "coverage\n");
     let recorded = with_tools(&dir, &["baseline", "coverage", "crap"], &env);
     assert_eq!(recorded.code, 2, "{}{}", recorded.out, recorded.err);
-    assert_eq!(
-        std::fs::read_to_string(dir.join("calls")).unwrap(),
-        "coverage\ncoverage\n"
-    );
+    assert_eq!(calls(&dir), "coverage\ncoverage\n");
     assert_eq!(
         std::fs::read_to_string(dir.join(chock::run::baseline::FILE)).unwrap(),
         prior
@@ -2904,7 +2984,7 @@ fn copies_names_the_places_that_say_the_same_and_trips_over_its_percent() {
 fn mcp_answers_a_tool_call_on_stdin_with_one_line_of_json() {
     let dir = copied("mcp");
     let call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"copies"}}"#;
-    let ran = fed(&dir, &["mcp"], &format!("{call}\n"));
+    let ran = fed(&dir, &["mcp"], format!("{call}\n"));
     assert_eq!((ran.code, ran.err.as_str()), (0, ""));
     let reply: serde_json::Value = serde_json::from_str(ran.out.trim()).unwrap();
     assert_eq!(
@@ -2953,10 +3033,51 @@ fn a_draft_on_stdin_is_compared_with_the_tree() {
 }
 
 #[test]
+fn a_draft_that_is_no_text_is_refused() {
+    let dir = copied("draft-bytes");
+    let ran = fed(
+        &dir,
+        &["copies", "--like", "-", "--lang", "rs"],
+        [0xff_u8, 0xfe],
+    );
+    assert_ne!(ran.code, 0, "{}", ran.out);
+    says(&ran.err, "cannot read the code from stdin: ");
+}
+
+#[test]
 fn a_server_takes_at_most_one_directory() {
     let dir = scratch("servers");
     for server in ["mcp", "lsp"] {
         let ran = exits(&dir, &[server, "a", "b"], 2);
         says(&ran.err, &format!("{server} takes at most one directory"));
     }
+}
+
+/// A commit that passes carries its passes in `.chock/cache.jsonl`, and a clone of that commit
+/// recalls them; a commit that leaves a change out carries none, since they judged another tree.
+#[test]
+fn a_commit_carries_its_passes_to_a_clone_unless_it_leaves_a_change_out() {
+    let carries = |dir: &Path| {
+        let hook = exits(dir, &["hook", "pre-commit"], 0);
+        hook.err
+            .contains(".chock/cache.jsonl carries 1 pass(es) into this commit")
+    };
+    let dir = project("carry", &[("src/lib.rs", "pub fn f() {}\n")]);
+    turn_on(&dir, &["modcheck"]);
+    exits(&dir, &["baseline", "modcheck"], 0);
+    first_commit(&dir);
+    put(&dir, "src/lib.rs", "pub fn g() {}\n");
+    assert!(
+        !carries(&dir),
+        "a change left out keeps the passes in this clone"
+    );
+    assert!(git(&dir, &["add", "src/lib.rs"]).status.success());
+    assert!(carries(&dir));
+    assert!(git(&dir, &["commit", "-q", "-m", "g"]).status.success());
+    let other = scratch("carry-clone");
+    let source = dir.to_str().unwrap();
+    assert!(git(&other, &["clone", "-q", source, "."]).status.success());
+    let ran = exits(&other, &["run", "modcheck", "--json"], 0);
+    let recalled = gate_of(&parsed(&ran.out), "modcheck").recalled;
+    assert!(recalled, "{}", ran.err);
 }

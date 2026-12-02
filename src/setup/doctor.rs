@@ -436,9 +436,7 @@ pub fn manual_in(config: &Result<Option<crate::project::config::Config>, String>
     config
         .stage
         .iter()
-        .filter(|(gate, stage)| {
-            **stage == crate::project::config::Stage::Manual && config.is_on(gate)
-        })
+        .filter(|(gate, placed)| placed.steps().is_empty() && config.is_on(gate))
         .map(|(gate, _)| Row {
             command: gate.clone(),
             status: Status::available(
@@ -993,10 +991,12 @@ mod tests {
     /// A manual gate is the project's choice, so its row passes; naming it keeps it in sight.
     #[test]
     fn a_manual_gate_that_is_on_is_named_and_one_that_is_off_is_not() {
-        use crate::project::config::{Config, Needs, Stage};
-        let mut config = Config::of(["binsize"]);
-        config.place("binsize", Needs::Compiler, Stage::Manual);
-        config.place("bsize", Needs::Compiler, Stage::Manual);
+        use crate::project::config::{Config, Stage};
+        use crate::project::places::Placed;
+        let mut config = Config::of(["binsize", "typos"]);
+        config.place("binsize", Stage::Push, Placed::From(Stage::Manual));
+        config.place("bsize", Stage::Push, Placed::From(Stage::Manual));
+        config.place("typos", Stage::Commit, Placed::At(vec![Stage::Commit]));
         let rows = manual_in(&Ok(Some(config)));
         let named: Vec<&str> = rows.iter().map(|row| row.command.as_str()).collect();
         assert_eq!(named, ["binsize"]);

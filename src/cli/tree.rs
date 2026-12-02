@@ -57,8 +57,7 @@ fn texts(name: &str, rest: &[&str], format: Format) -> Result<u8, Stop> {
 fn dir_or_here(named: Option<&str>) -> Result<PathBuf, String> {
     let dir = match named {
         Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir()
-            .map_err(|e| format!("cannot read the current directory: {e}"))?,
+        None => crate::project::current_dir()?,
     };
     // outpost: ignore[path-is-dir-follows-symlinks] a link the user names is its directory.
     if dir.is_dir() {

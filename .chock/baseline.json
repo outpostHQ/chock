@@ -97,7 +97,7 @@
     "complexity": {},
     "copies": {
       "src/cli.rs": 127,
-      "src/cli/args.rs": 212,
+      "src/cli/args.rs": 177,
       "src/cli/explain.rs": 4,
       "src/cli/keys.rs": 32,
       "src/cli/tree.rs": 10,
@@ -118,7 +118,7 @@
       "src/exec/mod.rs": 481,
       "src/exec/peak.rs": 22,
       "src/exec/tree.rs": 10,
-      "src/gates/cargo/features.rs": 250,
+      "src/gates/cargo/features.rs": 245,
       "src/gates/cargo/manifest.rs": 64,
       "src/gates/cargo/modcheck.rs": 193,
       "src/gates/cargo/modcheck/expand.rs": 15,
@@ -215,11 +215,11 @@
       "src/gates/wiring.rs": 59,
       "src/oracle.rs": 147,
       "src/oracle/side.rs": 8,
-      "src/project/config.rs": 263,
+      "src/project/config.rs": 253,
       "src/project/document.rs": 104,
       "src/project/mod.rs": 216,
       "src/project/release.rs": 7,
-      "src/project/vcs.rs": 604,
+      "src/project/vcs.rs": 584,
       "src/project/vcs/hooks.rs": 12,
       "src/project/workspace.rs": 11,
       "src/run/baseline.rs": 147,
@@ -228,14 +228,14 @@
       "src/run/evidence.rs": 7,
       "src/run/github.rs": 31,
       "src/run/lanes.rs": 5,
-      "src/run/lock.rs": 65,
+      "src/run/lock.rs": 63,
       "src/run/measured_ratchet.rs": 17,
       "src/run/measurement.rs": 7,
-      "src/run/mod.rs": 992,
-      "src/run/report.rs": 495,
+      "src/run/mod.rs": 985,
+      "src/run/report.rs": 486,
       "src/run/report/settle.rs": 35,
       "src/run/since.rs": 23,
-      "src/run/verdicts.rs": 238,
+      "src/run/verdicts.rs": 210,
       "src/serve/lsp.rs": 7,
       "src/serve/mcp.rs": 10,
       "src/setup/adoption.rs": 48,
@@ -257,7 +257,7 @@
       "src/sweep.rs": 54,
       "src/testdir.rs": 24,
       "src/tokens.rs": 5,
-      "tests/cli.rs": 919,
+      "tests/cli.rs": 908,
       "tests/contracts.rs": 56
     },
     "coverage": {
@@ -846,7 +846,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 106610
+      "total": 108179
     },
     "manifest": {},
     "measures": {

@@ -497,7 +497,11 @@ mod tests {
                 width: Some(72),
             }),
             runner: Some(vec!["make".to_string(), "test".to_string()]),
-            stage: [("binsize".to_string(), crate::project::config::Stage::Ci)].into(),
+            stage: [(
+                "binsize".to_string(),
+                crate::project::places::Placed::From(crate::project::config::Stage::Ci),
+            )]
+            .into(),
             commands: Some(vec![crate::project::config::Command {
                 name: "doc-check".to_string(),
                 run: vec!["make".to_string(), "doc-check".to_string()],

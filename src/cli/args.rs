@@ -2,7 +2,7 @@
 
 use super::Change;
 use crate::gates::tools::miri::Part;
-use crate::project::config::Stage;
+use crate::project::places::Placed;
 use crate::run::report::{Format, Rows};
 use crate::run::{Host, Pace, Scope};
 use crate::usage::{USAGE, VERSION_LINE};
@@ -205,14 +205,14 @@ fn listed(names: &[&str], flag: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// `--package` and `--filter` narrow `test` alone, and `--mutate` or `--mutest-partition`
-/// narrow `mutest` alone, so a run that gives one names that gate and no other.
+/// The narrowing flags a run gives; `alone` refuses one beside a gate it does not narrow.
 fn scope(names: &[&str]) -> Result<Scope, String> {
     let scope = Scope {
-        package: valued(names, PACKAGE)?,
+        packages: listed(names, PACKAGE)?,
         filter: valued(names, FILTER)?,
         mutate: listed(names, MUTATE)?,
         part: part(names, MUTEST_PARTITION)?,
+        reach: None,
     };
     alone(names, &scope).map(|()| scope)
 }
@@ -231,7 +231,7 @@ fn alone(names: &[&str], scope: &Scope) -> Result<(), String> {
         .collect();
     let narrowed = [
         (
-            scope.package.is_some() || scope.filter.is_some(),
+            !scope.packages.is_empty() || scope.filter.is_some(),
             "`--package` and `--filter` narrow",
             "test",
         ),
@@ -389,17 +389,30 @@ fn switched_off<'a>(rest: &'a [&'a str]) -> Command<'a> {
     configures("disable", names, Change::Off(why))
 }
 
-/// `stage`'s gates, then the stage they move to.
+/// The steps `word` names: from that step on, or that step alone where `rest` holds `--only`.
+fn placed(word: &str, rest: &[&str]) -> Result<Placed, String> {
+    if rest.contains(&"--only") {
+        Placed::only(word)
+    } else {
+        Placed::named(word)
+    }
+}
+
+/// `stage`'s gates, then the steps they move to: a word, or steps joined by commas. `--only`
+/// makes one word name that step alone.
 fn restaged<'a>(rest: &'a [&'a str]) -> Command<'a> {
-    match rest.split_last() {
-        Some((last, names)) if !names.is_empty() => match Stage::named(last) {
-            Some(stage) => Command::Configure {
+    let words: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|word| *word != "--only")
+        .collect();
+    match words.split_last() {
+        Some((last, names)) if !names.is_empty() => match placed(last, rest) {
+            Ok(placed) => Command::Configure {
                 names: names.to_vec(),
-                change: Change::Stage(stage),
+                change: Change::Stage(placed),
             },
-            None => Command::Usage(format!(
-                "`{last}` is not a stage; the stages are commit, push, ci and manual"
-            )),
+            Err(why) => Command::Usage(why),
         },
         _ => Command::Usage("stage needs gate names, then commit, push, ci or manual".to_string()),
     }
@@ -418,6 +431,7 @@ fn explained<'a>(rest: &'a [&'a str]) -> Command<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::config::Stage;
 
     /// `run` of `names` as `json` on `ci`, narrowed to `scope`; every other flag at its default.
     fn run_of(names: Vec<&str>, json: Format, ci: Host, scope: Scope) -> Command<'_> {
@@ -662,24 +676,31 @@ mod tests {
 
     #[test]
     fn a_package_and_a_filter_narrow_the_test_gate_alone() {
-        let narrowed = parse(&[
+        let test_of = |packages: &[&str], filter: Option<&str>, format: Format| {
+            let packages = packages.iter().map(ToString::to_string).collect();
+            let filter = filter.map(str::to_string);
+            let scope = Scope {
+                packages,
+                filter,
+                ..Scope::default()
+            };
+            run_of(vec!["test"], format, Host::Local, scope)
+        };
+        let asked = [
             "run",
             "--filter=rules::",
             "test",
             "--package=chock",
             "--json",
-        ]);
-        let expected = run_of(
-            vec!["test"],
-            Format::Json,
-            Host::Local,
-            Scope {
-                package: Some("chock".to_string()),
-                filter: Some("rules::".to_string()),
-                ..Scope::default()
-            },
+        ];
+        let narrowed = test_of(&["chock"], Some("rules::"), Format::Json);
+        assert_eq!(parse(&asked), narrowed);
+        let two = test_of(&["a", "b"], None, Format::Text);
+        assert_eq!(
+            parse(&["run", "test", "--package=a,b"]),
+            two,
+            "several packages"
         );
-        assert_eq!(narrowed, expected);
         let usage = |said: &str| Command::Usage(said.to_string());
         let alone = usage(
             "`--package` and `--filter` narrow the `test` gate alone, so name `test` and no \
@@ -879,8 +900,21 @@ mod tests {
             parse(&["stage", "binsize", "bsize", "ci"]),
             Command::Configure {
                 names: vec!["binsize", "bsize"],
-                change: Change::Stage(Stage::Ci)
+                change: Change::Stage(Placed::From(Stage::Ci))
             }
+        );
+        let alone = |names: Vec<&'static str>, steps: Vec<Stage>| Command::Configure {
+            names,
+            change: Change::Stage(Placed::At(steps)),
+        };
+        let commit = alone(vec!["slop"], vec![Stage::Commit]);
+        assert_eq!(parse(&["stage", "slop", "commit", "--only"]), commit);
+        assert_eq!(parse(&["stage", "--only", "slop", "commit"]), commit);
+        let both = alone(vec!["slop", "typos"], vec![Stage::Commit, Stage::Ci]);
+        assert_eq!(parse(&["stage", "slop", "typos", "ci,commit"]), both);
+        assert_eq!(
+            parse(&["stage", "slop", "manual,ci"]),
+            Command::Usage("`manual` is no step, so it cannot go with another".into())
         );
         assert_eq!(
             parse(&["stage", "binsize", "later"]),

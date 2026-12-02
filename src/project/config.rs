@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::project::document::{self, Versioned};
+use crate::project::places::Placed;
 
 /// The layout version this chock writes and reads; it refuses a higher one.
 pub const SCHEMA: u32 = 1;
@@ -65,9 +66,9 @@ pub struct Config {
     /// Which system holds the tree's history, where both do: `git` or `outpost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcs: Option<crate::project::vcs::Kind>,
-    /// Gates the project runs at a stage other than their default; `chock stage` writes it.
+    /// Gates the project runs at other steps than their default; `chock stage` writes it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stage: BTreeMap<String, Stage>,
+    pub stage: BTreeMap<String, Placed>,
     /// The tools `runner` calls, which chock cannot see; naming them lets `test` recall a verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_tools: Option<Vec<String>>,
@@ -417,24 +418,31 @@ impl Config {
         self.enabled.contains(gate)
     }
 
-    /// The stage the project chose for a gate, else the gate's default.
+    /// The steps the project chose for a gate, else the gate's default stage and each later step.
     #[must_use]
-    pub fn stage_of(&self, gate: &str, needs: Needs) -> Stage {
+    pub fn placed(&self, gate: &str, default: Stage) -> Placed {
         self.stage
             .get(gate)
-            .copied()
-            .unwrap_or(Stage::default_for(needs))
+            .cloned()
+            .unwrap_or(Placed::From(default))
     }
 
-    /// Records a gate's stage; its default stage removes the entry. `true` when this changed it.
-    pub fn place(&mut self, gate: &str, needs: Needs, stage: Stage) -> bool {
-        let was = self.stage_of(gate, needs);
-        if stage == Stage::default_for(needs) {
+    /// Records a gate's steps; its default steps remove the entry. `true` when this changed them.
+    pub fn place(&mut self, gate: &str, default: Stage, placed: Placed) -> bool {
+        let changed = self.placed(gate, default).steps() != placed.steps();
+        if changed {
+            self.write_steps(gate, default, placed);
+        }
+        changed
+    }
+
+    /// Writes a gate's steps, or takes the entry out where they are its default steps.
+    fn write_steps(&mut self, gate: &str, default: Stage, placed: Placed) {
+        if placed.steps() == Placed::From(default).steps() {
             self.stage.remove(gate);
         } else {
-            self.stage.insert(gate.to_string(), stage);
+            self.stage.insert(gate.to_string(), placed);
         }
-        was != stage
     }
 
     /// The configured features as cargo flags. `--all-features` wins over named features.
@@ -579,20 +587,29 @@ mod tests {
     #[test]
     fn a_stage_is_recorded_only_where_it_is_not_the_default() {
         let mut config = Config::of(["binsize"]);
-        assert_eq!(config.stage_of("binsize", Needs::Compiler), Stage::Push);
-        assert_eq!(config.stage_of("slop", Needs::NoCompiler), Stage::Commit);
-        assert!(config.place("binsize", Needs::Compiler, Stage::Ci));
-        assert!(
-            !config.place("binsize", Needs::Compiler, Stage::Ci),
-            "already there"
-        );
-        assert_eq!(config.stage_of("binsize", Needs::Compiler), Stage::Ci);
-        assert!(config.place("binsize", Needs::Compiler, Stage::Push));
-        assert!(config.stage.is_empty(), "the default needs no entry");
-        assert!(
-            !config.place("lint", Needs::Compiler, Stage::Push),
-            "a gate that builds starts at push"
-        );
+        let push = Stage::default_for(Needs::Compiler);
+        assert_eq!(config.placed("binsize", push), Placed::From(Stage::Push));
+        let commit = Stage::default_for(Needs::NoCompiler);
+        assert_eq!(config.placed("slop", commit), Placed::From(Stage::Commit));
+        // Each move: the gate, where it goes, and whether the config changed. A list of the same
+        // steps changes nothing, and a gate that builds starts at push.
+        let moves = [
+            ("binsize", Placed::From(Stage::Ci), true),
+            ("binsize", Placed::At(vec![Stage::Ci]), false),
+            ("binsize", Placed::At(vec![Stage::Push, Stage::Ci]), true),
+            ("lint", Placed::From(Stage::Push), false),
+            ("lint", Placed::At(vec![Stage::Push]), true),
+        ];
+        for (gate, placed, changed) in moves {
+            assert_eq!(
+                config.place(gate, push, placed.clone()),
+                changed,
+                "{gate} {placed:?}"
+            );
+            assert_eq!(config.placed(gate, push).steps(), placed.steps(), "{gate}");
+        }
+        let entries: Vec<&String> = config.stage.keys().collect();
+        assert_eq!(entries, ["lint"], "the default needs no entry");
         assert!(
             Stage::ALL
                 .iter()
@@ -608,17 +625,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.contains("unknown field `at_ci`"), "{refused}");
-        let staged =
-            r#"{"$schema": "x", "version": 1, "enabled": [], "stage": {"binsize": "manual"}}"#;
+        let staged = r#"{"$schema": "x", "version": 1, "enabled": [], "stage": {"binsize": "manual", "lint": ["commit"]}}"#;
         let read = document::parse::<Config>(staged, FILE).unwrap();
-        assert_eq!(read.stage_of("binsize", Needs::Compiler), Stage::Manual);
+        let push = Stage::default_for(Needs::Compiler);
+        assert_eq!(read.placed("binsize", push), Placed::From(Stage::Manual));
+        assert_eq!(read.placed("lint", push), Placed::At(vec![Stage::Commit]));
         assert_eq!(
             read.schema_url,
             schema_url(),
             "a file's `$schema` is recomputed"
         );
         assert_eq!(
-            read.unknown(&[]),
+            read.unknown(&["lint"]),
             ["binsize"],
             "a staged name must be a gate"
         );
