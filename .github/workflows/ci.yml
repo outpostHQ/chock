@@ -57,7 +57,7 @@ jobs:
   # The extension in a real VS Code, with the chock of this checkout: a diagnostic while you type,
   # and an action and a lens that open the other place.
   editor:
-    name: VS Code shows what chock lsp finds
+    name: The editors show what chock lsp finds
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -85,6 +85,12 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           xvfb-run -a npm test
+
+      - name: Run the plugin in IntelliJ IDEA
+        working-directory: editors/jetbrains
+        env:
+          CHOCK: ${{ github.workspace }}/target/debug/chock
+        run: ./gradlew test --no-daemon
 
   # The same run on each system chock ships for. `system` is the name tool-versions.env uses.
   everything:

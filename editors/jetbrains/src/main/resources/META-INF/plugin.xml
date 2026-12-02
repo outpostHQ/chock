@@ -1,0 +1,16 @@
+<idea-plugin>
+    <id>com.outposthq.chock</id>
+    <name>chock</name>
+    <vendor url="https://github.com/outpostHQ/chock">chock</vendor>
+    <description><![CDATA[
+    Shows copied code while you type. The plugin starts <code>chock lsp</code> in the project.
+    For each place of a file that another place of the tree also says, you get a diagnostic that
+    names the other places, an action that opens each one, and a lens that opens the next one.
+    Install chock first: <code>cargo install chock</code>.
+    ]]></description>
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lsp</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <platform.lsp.serverSupportProvider implementation="chock.ChockLspProvider"/>
+    </extensions>
+</idea-plugin>

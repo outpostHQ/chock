@@ -3080,9 +3080,16 @@ fn a_commit_carries_its_passes_to_a_clone_unless_it_leaves_a_change_out() {
 }
 
 #[test]
-fn the_editor_extension_carries_the_version_of_chock() {
+fn the_editor_plugins_carry_the_version_of_chock() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("editors/vscode/package.json");
     let text = std::fs::read_to_string(manifest).unwrap();
     let read: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(read["version"], env!("CARGO_PKG_VERSION"));
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("editors/jetbrains/gradle.properties");
+    let text = std::fs::read_to_string(plugin).unwrap();
+    let version = text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "version").then(|| value.trim())
+    });
+    assert_eq!(version, Some(env!("CARGO_PKG_VERSION")));
 }

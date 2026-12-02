@@ -10,6 +10,9 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once and again after each save, so an answer takes about 70 ms on a tree of 108,000 lines. An
   action opens each other place of a copy. A lens above each copy says how many places say it, and
   opens the next one.
+- **Plugins for VS Code and JetBrains IDEs.** `editors/vscode` and `editors/jetbrains` start
+  `chock lsp` for the open folder, so the editor shows copies while you type. CI runs each one in
+  a real editor.
 
 ## [0.23.0] - 2026-12-02
 

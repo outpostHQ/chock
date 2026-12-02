@@ -11,7 +11,11 @@ lcov.info
 .chock/verdicts*
 .chock/last-edit
 rustc-ice-*.txt
-# What the editor extension's test downloads and what its packaging writes, at any depth.
+# What the editor plugins' builds and tests download and write, at any depth.
 node_modules
 .vscode-test
 *.vsix
+.gradle
+.intellijPlatform
+.kotlin
+build
