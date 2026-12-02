@@ -141,6 +141,16 @@ pub(crate) fn repo(name: &str, files: &[(&str, &str)]) -> Scratch {
     root
 }
 
+/// A runner that fails at once, for a test whose scratch folder holds no crate: cargo would find
+/// chock's own manifest above the folder, so a mutant on the runner's path would run chock's suite.
+#[must_use]
+pub(crate) fn no_suite() -> crate::run::Runner {
+    crate::run::Runner {
+        argv: ["sh", "-c", "exit 9"].map(str::to_string).to_vec(),
+        tools: vec!["sh".to_string()],
+    }
+}
+
 /// A proof gate's tools in `dir`, with `sh` running `script` in place of each program; the script
 /// reads the program as `$1`, and its arguments after it.
 /// # Panics

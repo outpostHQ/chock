@@ -148,10 +148,13 @@ jobs:
       - name: Every gate gives the same answer on a second run
         run: |
           told() { jq -S '[.gates[] | del(.duration_ms, .ran_at, .recalled, .peak_mb, .tests_ms)]' .chock/last-run.json; }
+          # Where the runs differ, the lines no test ran in each say which lines coverage moved.
+          lines=target/test-scratch/chock/coverage.txt
           told > "$RUNNER_TEMP/first.json"
+          cp "$lines" "$RUNNER_TEMP/first-lines.txt" || :
           chock run --ci --skip=miri,mutest --no-cache
           told > "$RUNNER_TEMP/second.json"
-          diff "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/second.json"
+          diff "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/second.json" || { diff "$RUNNER_TEMP/first-lines.txt" "$lines"; exit 1; }
 
       # A gate that could not run says why in its own output, which this keeps for reading.
       - name: Processes still running
@@ -284,6 +287,12 @@ jobs:
           status=0
           chock run --ci mutest --mutest-partition=${{ matrix.part }}/4 || status=$?
           kill "$beat"
+          # The start of each file a run left in the tree names the test that wrote it.
+          if [ "$status" != 0 ]; then
+            git status --porcelain --untracked-files=all | cut -c 4- | head -n 5 | while read -r left; do
+              echo "== $left"; head -c 300 "$left"; echo
+            done
+          fi
           exit "$status"
 
       # A gate that could not run says why in its own output, which these keep for reading.

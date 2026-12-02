@@ -649,6 +649,7 @@ mod tests {
     fn writer(dir: &mut Ctx, body: &str) {
         std::fs::write(dir.root.join("coverage.sh"), body).unwrap();
         dir.coverage = vec!["sh".to_string(), "coverage.sh".to_string()].into();
+        dir.runner = crate::testdir::no_suite();
     }
 
     /// Where the coverage run gives the `test` verdict too, it is the suite's one run, and it wants

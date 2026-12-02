@@ -1765,6 +1765,7 @@ mod tests {
         let dir = crate::testdir::tree("init-crap-unmade", &files);
         let mut ctx = crate::run::Ctx::at(&dir);
         ctx.coverage = vec!["sh".to_string(), "coverage.sh".to_string()].into();
+        ctx.runner = crate::testdir::no_suite();
         assert!(!record_crap(&ctx, Keep::Record, "recorded"));
         assert!(
             dir.join("lcov.info").is_file(),

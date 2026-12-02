@@ -1667,6 +1667,7 @@ mod tests {
             std::fs::write(dir.join("coverage.sh"), "cp measured.info lcov.info").unwrap();
             let mut ctx = Ctx::at(&dir);
             ctx.coverage = vec!["sh".to_string(), "coverage.sh".to_string()].into();
+            ctx.runner = crate::testdir::no_suite();
             let gate = &crate::gates::coverage::crap::GATE;
             let kept = record_one(gate, &ctx, &mut Baseline::empty("0.1.0"), keep);
             assert!(
