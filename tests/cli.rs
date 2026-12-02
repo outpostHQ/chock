@@ -3078,3 +3078,11 @@ fn a_commit_carries_its_passes_to_a_clone_unless_it_leaves_a_change_out() {
     let recalled = gate_of(&parsed(&ran.out), "modcheck").recalled;
     assert!(recalled, "{}", ran.err);
 }
+
+#[test]
+fn the_editor_extension_carries_the_version_of_chock() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("editors/vscode/package.json");
+    let text = std::fs::read_to_string(manifest).unwrap();
+    let read: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(read["version"], env!("CARGO_PKG_VERSION"));
+}

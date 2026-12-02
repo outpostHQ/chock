@@ -1,0 +1,43 @@
+{
+  "name": "chock",
+  "displayName": "chock",
+  "description": "Shows copied code while you type: each place that another place of the tree also says.",
+  "version": "0.23.0",
+  "publisher": "chock",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/outpostHQ/chock"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Linters"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "chock",
+      "properties": {
+        "chock.path": {
+          "type": "string",
+          "default": "chock",
+          "description": "The chock program that the editor starts as `chock lsp`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^2.4.1"
+  }
+}

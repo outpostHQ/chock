@@ -54,6 +54,38 @@ jobs:
       - name: Every gate that needs no compiler
         run: chock run --fast --ci
 
+  # The extension in a real VS Code, with the chock of this checkout: a diagnostic while you type,
+  # and an action and a lens that open the other place.
+  editor:
+    name: VS Code shows what chock lsp finds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: editor
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build chock
+        run: cargo build --locked
+
+      - name: Run the extension in VS Code
+        working-directory: editors/vscode
+        env:
+          CHOCK: ${{ github.workspace }}/target/debug/chock
+        run: |
+          npm ci --no-audit --no-fund
+          xvfb-run -a npm test
+
   # The same run on each system chock ships for. `system` is the name tool-versions.env uses.
   everything:
     name: Every gate on ${{ matrix.system }}, installed from scratch
