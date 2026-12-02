@@ -651,6 +651,26 @@ mod tests {
         dir.coverage = vec!["sh".to_string(), "coverage.sh".to_string()].into();
     }
 
+    /// Where the coverage run gives the `test` verdict too, it is the suite's one run, and it wants
+    /// a test as the runner does; a command that cannot start says what the gate needs.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_coverage_run_that_serves_the_tests_runs_once_and_wants_a_test() {
+        let mut dir = held("coverage-serves");
+        let lcov = "printf 'SF:src/lib.rs\\nDA:1,1\\nend_of_record\\n' > lcov.info";
+        writer(&mut dir, &format!("printf '%s\\n' \"$1\" >> calls; {lcov}"));
+        dir.coverage.argv.push("--no-tests=pass".to_string());
+        dir.coverage.serves_tests = true;
+        assert!(write_report(&dir).is_ok());
+        assert!(crate::gates::tools::suite::first_run(&dir).is_ok());
+        let calls = std::fs::read_to_string(dir.root.join("calls")).unwrap();
+        assert_eq!(calls, "--no-tests=fail\n", "one run, which wants a test");
+        dir.coverage = vec!["chock-no-such-command".to_string()].into();
+        let said = run_command(&dir).unwrap_err();
+        let needs = format!("this gate needs a command that writes {FILE}");
+        assert!(said.ends_with(&needs), "{said}");
+    }
+
     const WRITE: &str = "printf 'measured\\n' >> calls; printf 'SF:src/lib.rs\\nDA:1,0\\nend_of_record\\n' > lcov.info";
 
     #[test]

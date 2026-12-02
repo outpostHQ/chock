@@ -232,6 +232,62 @@ mod tests {
         assert!(elsewhere.is_none(), "the root is not the workspace's");
     }
 
+    /// A push tests the members its change reaches where chock can narrow each command of the
+    /// suite and holds the records that a narrowed run leaves alone; another run tests them all.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_push_tests_the_members_its_change_reaches_where_each_command_narrows() {
+        let member = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let (a, b, scores) = (member("a"), member("b"), crap::baseline());
+        let workspace = "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n";
+        let files = [
+            ("Cargo.toml", workspace),
+            ("a/Cargo.toml", &a),
+            ("b/Cargo.toml", &b),
+        ];
+        let sources = [
+            ("a/src/lib.rs", ""),
+            ("b/src/lib.rs", ""),
+            (scores.as_str(), "{}"),
+        ];
+        let dir = crate::testdir::repo("around-push", &[&files[..], &sources].concat());
+        let git = |args: &[&str]| crate::exec::run("git", args, &dir).unwrap().success();
+        assert!(git(&["branch", "base"]) && git(&["branch", "--set-upstream-to=base"]));
+        std::fs::write(dir.join("b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+        let who = ["-c", "user.email=t@example.com", "-c", "user.name=t"];
+        assert!(git(&[&who[..], &["commit", "-qam", "b"]].concat()));
+        let held = || {
+            let mut ctx = Ctx::at(&dir);
+            ctx.vcs = Some(vcs::Kind::Git);
+            ctx
+        };
+        let recorded = || {
+            let mut ctx = held();
+            ctx.baseline
+                .set("coverage", crate::run::baseline::Series::new());
+            ctx
+        };
+        let suite = ["test", "coverage", "crap"].map(|name| crate::gates::find(name).unwrap());
+        let tested = |ctx: Ctx, tier: Tier| reached_at_push(ctx, tier, &suite).scope;
+        let pushed = tested(recorded(), Tier::Pushing);
+        assert_eq!(pushed.packages, ["b"]);
+        assert!(
+            pushed
+                .reach
+                .is_some_and(|reach| !reach.holds("a/src/lib.rs"))
+        );
+        let mut made = recorded();
+        made.runner.argv = vec!["make".to_string(), "test".to_string()];
+        // make cannot narrow, a run with no coverage record stays whole, and a commit is no push.
+        let whole = [
+            (made, Tier::Pushing),
+            (held(), Tier::Pushing),
+            (recorded(), Tier::Committing),
+        ];
+        let packages = whole.map(|(ctx, tier)| tested(ctx, tier).packages);
+        assert_eq!(packages, [Vec::<String>::new(), vec![], vec![]]);
+    }
+
     /// A file is judged where its own member is reached: the deepest directory above it decides.
     #[test]
     fn a_file_is_judged_where_the_change_reaches_its_own_member() {

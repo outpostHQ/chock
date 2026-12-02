@@ -1785,12 +1785,11 @@ mod tests {
     /// A pass that a commit carries answers in a clone that never judged the gate, and that clone
     /// keeps it; a gate that reads the commits shares none.
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_pass_a_commit_carries_answers_in_another_clone_of_the_same_files() {
-        let files = [("a.rs", "fn a() {}\n")];
-        let first = crate::testdir::tree("run-carried-a", &files);
-        let other = crate::testdir::tree("run-carried-b", &files);
         let probe = declaring(agreeable);
+        let clone = |name: &str| crate::testdir::tree(name, &[("a.rs", "fn a() {}\n")]);
+        let (first, other) = (clone("run-carried-a"), clone("run-carried-b"));
         assert!(run_one(&probe, &Ctx::at(&first)).shared_key.is_some());
         let carried = crate::run::verdicts::kept_passes(&[&probe], &Ctx::at(&first));
         assert!(crate::run::verdicts::committed::carry(&other, &carried, None).is_some());
