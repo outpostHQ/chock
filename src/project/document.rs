@@ -92,6 +92,11 @@ pub fn parse<T: Versioned>(text: &str, path: &str) -> Result<T, Error> {
     };
     let parsed: T = serde_json::from_str(text).map_err(unparsable)?;
     let Declared { version } = serde_json::from_str(text).map_err(unparsable)?;
+    readable::<T>(version, path).map(|()| parsed)
+}
+
+/// Whether this chock reads a document `T` that declares `version`: a later chock may have written it.
+fn readable<T: Versioned>(version: u32, path: &str) -> Result<(), Error> {
     if version > T::SCHEMA {
         return Err(Error::FromTheFuture {
             path: path.to_string(),
@@ -99,7 +104,7 @@ pub fn parse<T: Versioned>(text: &str, path: &str) -> Result<T, Error> {
             reads: T::SCHEMA,
         });
     }
-    Ok(parsed)
+    Ok(())
 }
 
 /// Reads the document under `root`; `Ok(None)` when there is no file.
