@@ -42,10 +42,10 @@ quote = "1.0.47"
 saphyr-parser = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
-syn = { version = "3.0.9", features = ["full", "visit"] }
+syn = { version = "3.0.10", features = ["full", "visit"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1.1.5", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process"] }
 
 # Size everywhere but the parser chock spends its own time in. `"z"` since 0.4.0: 3.61 MB on Linux
 # rather than 3.85 with `"s"`, for a `chock lean` of this tree 0.03 s slower.

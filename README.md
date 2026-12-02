@@ -6,7 +6,7 @@
 
 **Quality gates for Rust: new code must be clean, and old debt has a limit that each fix lowers.**
 
-chock checks a Rust project with 69 gates and gives one answer with one exit code. The gates cover
+chock checks a Rust project with 70 gates and gives one answer with one exit code. The gates cover
 your tests, clippy, rustfmt, coverage, mutation testing, the supply chain, complexity, and
 duplication.
 
@@ -158,6 +158,7 @@ The commands for every day:
 | `chock enable GATE...` | switches gates on |
 | `chock disable GATE... --reason WHY` | switches gates off and records the reason |
 | `chock doctor` | says whether this machine has the tools that this project pins |
+| `chock copies [DIR]` | lists the code that a tree says twice, in ten languages, with a plan to merge it |
 | `chock baseline GATE` | accepts today's counts as the record, also where they got worse |
 
 `--json` gives machine-readable output, for an agent or a CI job. The guide lists
@@ -196,7 +197,7 @@ with each field explained.
 
 ## The gates
 
-69 gates: 42 are on by default and 27 are opt-in. `chock gates` prints the list from the binary,
+70 gates: 42 are on by default and 28 are opt-in. `chock gates` prints the list from the binary,
 and [docs/gates.md](docs/gates.md) says when each one trips.
 
 | topic | on by default | opt-in |
@@ -204,7 +205,7 @@ and [docs/gates.md](docs/gates.md) says when each one trips.
 | Tests | `test`, `coverage`, `crap`, `assertions`, `testlint`, `admits` | `mutest`, `idempotent`, `miri` |
 | Lints and format | `lint`, `codeslop`, `source`, `typos` | `fmt`, `shellcheck` |
 | Docs and comments | `doc`, `slop`, `echoes`, `citations`, `claims`, `pinned` | `phrases` |
-| Code shape | `complexity`, `nesting`, `bigfiles`, `splits`, `lean`, `duplication`, `unsafety`, `clone-abuse`, `blocking-async`, `modcheck` | `duplicates`, `dead`, `lines` |
+| Code shape | `complexity`, `nesting`, `bigfiles`, `splits`, `lean`, `duplication`, `unsafety`, `clone-abuse`, `blocking-async`, `modcheck` | `duplicates`, `copies`, `dead`, `lines` |
 | Dependencies | `deps`, `manifest`, `placement`, `features`, `sort`, `dupdeps`, `unused`, `supply` | `unused-deep`, `acl` |
 | Build and release | `msrv`, `profile`, `toolchain`, `binsize` | `bsize` |
 | Repository | `commits`, `hygiene`, `wiring`, `workflows` | `history` |

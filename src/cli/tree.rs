@@ -8,7 +8,7 @@ use super::{VERSION, cannot_run, emit, usage};
 use crate::gates::metrics::lean::report;
 use crate::run::report::{Format, Verdict};
 use crate::run::{Ctx, baseline::Baseline};
-use crate::{oracle, slop, sweep};
+use crate::{copies, oracle, serve, slop, sweep};
 
 /// Why a command stopped with no exit code of its own: its words were wrong, or it could not read.
 enum Stop {
@@ -39,9 +39,18 @@ pub(super) fn reads(name: &str, args: &[&str]) -> ExitCode {
         "lean" => lean(&rest, format),
         "oracle" => compare(&rest, format),
         "sweep" | "moved" => proof(name, &rest, format),
-        _ => long_comments(&rest, format),
+        _ => texts(name, &rest, format),
     };
     done.map_or_else(|stop| stop.exit(name), ExitCode::from)
+}
+
+/// The commands that read only the text of the files: `copies`, `mcp`, `lsp` and `slop`.
+fn texts(name: &str, rest: &[&str], format: Format) -> Result<u8, Stop> {
+    match name {
+        "copies" => copied(rest, format),
+        "mcp" | "lsp" => served(name, rest),
+        _ => long_comments(rest, format),
+    }
 }
 
 /// The directory a command named, or the one chock was started in.
@@ -89,6 +98,41 @@ fn lean(rest: &[&str], format: Format) -> Result<u8, Stop> {
     let found = report::survey(&ctx, asked, VERSION)?;
     shown(format, &found.render_json(), &found.render());
     found.whole().map_err(Stop::CannotRun)
+}
+
+/// `chock copies`: a report, and a verdict only where a part of the lines is too much.
+fn copied(rest: &[&str], format: Format) -> Result<u8, Stop> {
+    let asked = copies::Asked::read(rest).map_err(Stop::Usage)?;
+    let root = dir_or_here(asked.dir)?;
+    let found = copies::answer(&root, &asked, typed)?;
+    shown(format, &found.json(), &found.text());
+    let over = found.is_over(asked.max_percent);
+    Ok(if over { Verdict::Tripped.code() } else { 0 })
+}
+
+/// `chock mcp` and `chock lsp`: a server on stdin and stdout, until the client leaves.
+fn served(name: &str, rest: &[&str]) -> Result<u8, Stop> {
+    let ([] | [_]) = rest else {
+        return Err(Stop::Usage(format!("{name} takes at most one directory")));
+    };
+    let root = dir_or_here(rest.first().copied())?;
+    let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
+    if name == "mcp" {
+        serve::mcp(&root, &mut input, &mut output)?;
+    } else {
+        let whole = std::path::absolute(&root);
+        let whole = whole.map_err(|why| format!("cannot read {}: {why}", root.display()))?;
+        serve::lsp(whole, &mut input, &mut output)?;
+    }
+    Ok(0)
+}
+
+/// What stdin holds.
+fn typed() -> Result<String, String> {
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+        .map_err(|why| format!("cannot read the code from stdin: {why}"))?;
+    Ok(text)
 }
 
 fn compare(rest: &[&str], format: Format) -> Result<u8, Stop> {

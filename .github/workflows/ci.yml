@@ -20,7 +20,7 @@ jobs:
       # No `toolchain:` input: the action reads rust-toolchain.toml, so CI and a laptop compile the
       # same tree with the same rustc. Its own cache is off because the next step is the cache.
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
 
@@ -33,14 +33,15 @@ jobs:
       # Downloads prebuilt binaries rather than compiling each tool, which is minutes against tens
       # of minutes. It falls back to `cargo install` for anything with no release to fetch.
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@5885714d0a40a14b2535c6ffc051fd8e49aa9665 # v1.27.0
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
 
-      # cargo-deny builds from source; the setup step's build-warnings: deny stays off just here.
+      # binstall compiles a tool that has no prebuilt release; the setup step's build-warnings:
+      # deny stays off just here.
       - name: Install the pinned tools these gates need
         env: { CARGO_BUILD_WARNINGS: warn }
         run: |
           . ./tool-versions.env
-          cargo install --locked --git "$CARGO_DENY_GIT" --rev "$CARGO_DENY_REV" cargo-deny
+          cargo binstall -y --locked cargo-deny@"$CARGO_DENY_VERSION"
           cargo binstall -y --locked cargo-machete@"$CARGO_MACHETE_VERSION"
           cargo binstall -y --locked cargo-sort@"$CARGO_SORT_VERSION"
           cargo binstall -y --locked typos-cli@"$TYPOS_CLI_VERSION"
@@ -78,7 +79,7 @@ jobs:
           fetch-depth: 2
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           components: clippy, rustfmt, llvm-tools-preview
           cache: false
@@ -102,10 +103,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@5885714d0a40a14b2535c6ffc051fd8e49aa9665 # v1.27.0
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
 
-      # A tool missing from KEY_OS is skipped (`chock run` names its gate); cargo-deny builds
-      # from source, so the setup step's build-warnings: deny stays off just here.
+      # A tool missing from KEY_OS is skipped (`chock run` names its gate); binstall compiles a
+      # tool that has no prebuilt release, so the setup step's build-warnings: deny stays off here.
       - name: Install the pinned tools
         env: { CARGO_BUILD_WARNINGS: warn }
         run: |
@@ -114,7 +115,7 @@ jobs:
           cargo binstall -y --locked cargo-nextest@"$CARGO_NEXTEST_VERSION"
           cargo binstall -y --locked cargo-llvm-cov@"$CARGO_LLVM_COV_VERSION"
           cargo binstall -y --locked cargo-crap@"$CARGO_CRAP_VERSION"
-          cargo install --locked --git "$CARGO_DENY_GIT" --rev "$CARGO_DENY_REV" cargo-deny
+          cargo binstall -y --locked cargo-deny@"$CARGO_DENY_VERSION"
           cargo binstall -y --locked cargo-machete@"$CARGO_MACHETE_VERSION"
           cargo binstall -y --locked cargo-sort@"$CARGO_SORT_VERSION"
           if here "$CARGO_ACL_OS"; then cargo binstall -y --locked cargo-acl@"$CARGO_ACL_VERSION"; fi
@@ -186,7 +187,7 @@ jobs:
           fetch-depth: 2
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
 
@@ -257,7 +258,7 @@ jobs:
 
       # One test runs cargo-crap, so each job that runs the tests installs the pinned one.
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@5885714d0a40a14b2535c6ffc051fd8e49aa9665 # v1.27.0
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
 
       - name: Install cargo-crap
         run: |
@@ -330,7 +331,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
 

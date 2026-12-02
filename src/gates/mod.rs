@@ -62,6 +62,7 @@ static REGISTRY: &[Gate] = &[
     tools::MSRV,
     text::slop::GATE,
     text::echoes::GATE,
+    text::copies::GATE,
     metrics::bigfiles::GATE,
     metrics::splits::GATE,
     metrics::lean::GATE,
@@ -122,7 +123,7 @@ pub fn runs_on(gate: &str, os: &str) -> bool {
 
 /// Ratchets whose count is the same on every machine and system, because they read source text or
 /// every target's metadata. Only these lower their own record: the rest wait for `--lower`.
-const SETTLES_ANYWHERE: [&str; 32] = [
+const SETTLES_ANYWHERE: [&str; 33] = [
     "admits",
     "assertions",
     "bigfiles",
@@ -132,6 +133,7 @@ const SETTLES_ANYWHERE: [&str; 32] = [
     "claims",
     "clone-abuse",
     "complexity",
+    "copies",
     "dupdeps",
     "duplication",
     "features",

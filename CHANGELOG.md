@@ -5,8 +5,28 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.23.0] - 2026-12-01
+## [0.23.0] - 2026-12-02
 
+- **`chock copies` finds the code that a tree says twice, in ten languages.** It reads C and C++,
+  C#, Dart, F#, Go, JavaScript, TypeScript, PHP, Python and Rust with no parser. Each group of
+  places that say the same comes with a plan: what stays, which values become parameters, and
+  which blocks differ. The group that removes the most lines comes first. `--html FILE` writes one
+  page with the places side by side, `--since REV` keeps the copies in changed lines, `--like`
+  lists what is like some lines or a draft on stdin, and `--compare` shows what two places have in
+  common. A renamed or an edited copy must say at least 6 different names, numbers or texts alike,
+  so two lists with the same shape are no copy. [docs/copies.md](docs/copies.md) has the rule.
+- **The opt-in `copies` gate counts copied lines of code per file** and trips when a file gains
+  one. On 1,619 pairs of places that people judged, chock finds 1,392 of 1,502 copies and reports
+  none of the 117 pairs that are no copy.
+- **`chock mcp` and `chock lsp` give the same answers to an agent and to an editor.** `mcp` is an
+  MCP server with four tools; `lsp` gives a diagnostic for each copied place of an open file, with
+  its other places.
+- **The pinned tools are the newest:** Rust 1.100.1, cargo-binstall 1.29.0, cargo-nextest 0.9.152,
+  cargo-llvm-cov 0.9.2, cargo-crap 0.10.0, cargo-deny 0.22.2, cargo-sort 2.1.5, cargo-machete
+  0.10.1 and typos 1.53.0. cargo-deny comes from crates.io again: its fix for a dependency cycle
+  shipped in 0.21.0, so chock no longer compiles a fork. The CI actions are the newest too.
+  **On upgrade:** run `chock init --global`. The newer typos knows more misspellings, so `typos` can
+  find a word that passed before.
 - **`duplicates`, `padding` and `boundaries` count code that Outpost cannot place.** They read only
   the production rows of `outpost check`, so a copy in a file behind `#[cfg(windows)]`, or in a
   whole tree that Outpost could not place, counted as none and the gate passed. Such a line now
@@ -26,7 +46,7 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   has the same limit as the run, and the run gets its whole limit after it.
 - **A failed test of chock leaves no directory in `target/test-scratch`,** and a run removes what
   a killed run left there more than a day ago. Set `CHOCK_KEEP_SCRATCH=1` to keep a failed test's.
-- `saphyr-parser` is 0.4.1.
+- `saphyr-parser` is 0.4.1, `syn` is 3.0.10 and `rustix` is 1.1.6.
 
 ## [0.22.3] - 2026-11-29
 

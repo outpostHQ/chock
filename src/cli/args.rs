@@ -71,7 +71,7 @@ pub enum Command<'a> {
     Hook(&'a [&'a str]),
     /// `edited`: checks single files for an edit hook, with no baseline and no build.
     Edited(&'a [&'a str]),
-    /// `slop`, `lean` and `oracle`: each reads a tree or a program that chock does not own.
+    /// `slop`, `copies`, `lean` and `oracle`: each reads a tree or a program that chock does not own.
     Tree(&'a str, &'a [&'a str]),
     /// `init`: sets up the project, installs the tools it pins, or both.
     Init(&'a [&'a str]),
@@ -85,7 +85,9 @@ pub enum Command<'a> {
 /// A command that takes its own arguments apart, or the error for a word that is no command.
 fn named<'a>(cmd: &'a str, rest: &'a [&'a str]) -> Command<'a> {
     match cmd {
-        "lean" | "oracle" | "sweep" | "moved" => Command::Tree(cmd, rest),
+        "copies" | "lean" | "lsp" | "mcp" | "oracle" | "sweep" | "moved" => {
+            Command::Tree(cmd, rest)
+        }
         _ => Command::Usage(format!(
             "unknown command `{cmd}`{}",
             crate::usage::guess(cmd, &crate::usage::commands(), "chock ")

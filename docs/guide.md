@@ -340,6 +340,15 @@ record. [Cut code with proof](#10-cut-code-with-proof) explains them.
 | `chock sweep REV [PATH...]` | proves that only comments changed since `REV` |
 | `chock moved REV PATH...` | proves that code only moved between the named files since `REV` |
 
+Three commands find copied code in any tree. They need no config and write no record.
+[copies.md](copies.md) explains them.
+
+| command | what it does |
+|---|---|
+| `chock copies [DIR]` | lists what the tree says twice, in ten languages, with a plan to merge each copy |
+| `chock mcp [DIR]` | gives the same answers to an agent, as an MCP server on stdin and stdout |
+| `chock lsp [DIR]` | gives the same answers to an editor, as the diagnostics of a language server |
+
 Exit codes: `0` every gate passed, `1` a gate tripped, `2` a gate could not run.
 
 ## 10. Cut code with proof

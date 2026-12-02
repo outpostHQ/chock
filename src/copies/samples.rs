@@ -1,0 +1,81 @@
+//! Code for the tests. The same seed gives the same code.
+#![cfg(test)]
+
+use super::find::{LIMITS, Pair};
+use super::{Tree, written};
+
+/// A generator of numbers that needs no crate.
+#[derive(Debug, Clone)]
+pub(crate) struct Dice(u64);
+
+impl Dice {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    /// A number under `sides`.
+    pub(crate) fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 >> 40)
+            .unwrap()
+            .checked_rem(sides)
+            .unwrap()
+    }
+}
+
+/// How many seeds a property is tried with. Miri is a thousand times slower.
+pub(crate) const SEEDS: u64 = if cfg!(miri) { 2 } else { 200 };
+
+/// Lines of code with names, numbers and texts that only this seed has.
+pub(crate) fn code(seed: u64, lines: usize) -> String {
+    let mut dice = Dice::new(seed);
+    let line = |_| {
+        let form = dice.roll(6);
+        let mut name = || format!("n{seed}x{}", dice.roll(5));
+        let names = [name(), name(), name()];
+        let number = seed
+            .saturating_mul(100)
+            .saturating_add(u64::try_from(dice.roll(90)).unwrap());
+        shaped(form, &names, number)
+    };
+    (0..lines).map(line).collect()
+}
+
+/// One line of code in one of six forms.
+fn shaped(form: usize, [first, second, third]: &[String; 3], number: u64) -> String {
+    match form {
+        0 => format!("let {first} = {second}({third}, {number});\n"),
+        1 => format!("if {first} > {number} {{ {second}({third}); }}\n"),
+        2 => format!("{first}.put({second} + {third} * {number});\n"),
+        3 => format!("for {first} in {second} {{ {third}({first}, \"t{number}\"); }}\n"),
+        4 => format!("match {first} {{ {number} => {second}, _ => {third} }}\n"),
+        _ => format!("return {first}({second}, {third}).max({number});\n"),
+    }
+}
+
+/// A tree with these files, as a read of a directory gives it.
+pub(crate) fn tree(files: &[(&str, &str)]) -> Tree {
+    let read = |(shown, source): &(&str, &str)| written(shown, source.as_bytes().to_vec());
+    Tree {
+        files: files.iter().filter_map(read).collect(),
+        left_out: 0,
+    }
+}
+
+/// The tree with its pairs at the gate's limits.
+pub(crate) fn paired(files: &[(&str, &str)]) -> (Tree, Vec<Pair>) {
+    let tree = tree(files);
+    let pairs = tree.pairs(LIMITS, None);
+    (tree, pairs)
+}
+
+/// Five lines and 53 tokens that each of these tests copies.
+pub(crate) const COPY: &str = "\
+let total = add(price, tax);
+if total > limit { refuse(total); }
+store.put(total + fee * 3);
+for row in rows { print(row, \"paid\"); }
+return store.close(total);
+";

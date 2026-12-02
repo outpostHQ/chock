@@ -1164,7 +1164,8 @@ mod tests {
     fn the_usage_text_lists_every_subcommand_that_parses() {
         for name in [
             "run", "gates", "enable", "disable", "explain", "baseline", "cache", "doctor",
-            "message", "edited", "slop", "lean", "oracle", "sweep", "moved", "init",
+            "message", "edited", "slop", "copies", "lean", "mcp", "lsp", "oracle", "sweep",
+            "moved", "init",
         ] {
             assert!(
                 crate::usage::USAGE.contains(&format!("chock {name}")),

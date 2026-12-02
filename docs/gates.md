@@ -1,6 +1,6 @@
 # The gates
 
-`chock gates` prints this list from the binary: 69 gates, 42 on by default and 27 opt-in.
+`chock gates` prints this list from the binary: 70 gates, 42 on by default and 28 opt-in.
 `chock gates --json` gives the same list to a program.
 
 A gate is one of two kinds.
@@ -70,6 +70,7 @@ records the reason under `left_off` in the config.
 |---|:-:|---|
 | `mutest` | ✓ | a mutation changes a decision and no test notices, one more time per file and operator; a run whose tests leave a file of the repository changed gives no verdict |
 | `duplicates` | ✓ | the same job is written twice in different shapes, once more |
+| `copies` | ✓ | a file gains a line of code that another place in the tree says too, in any of ten languages; [copies.md](copies.md) has the rule |
 | `lines` | ✓ | the files the repository tracks hold more lines in total, blank lines included; the records under `.chock` do not count |
 | `commands` | ✓ | a check you declared fails, or counts more than it held |
 | `commands-build` | ✓ | the same, for your declared checks that need a compiler |
@@ -124,7 +125,7 @@ EXAMPLE_TOOL_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 | `X_URL`, `X_SHA256` | the file and its hash. chock refuses a file with another hash. |
 | `X_URL_<system>`, `X_SHA256_<system>` | one file for each system, in words that name it, such as `x86_linux`, `x86_64_linux_gnu`, `arm64_macos`, `arm64_darwin` or `x86_win` |
 | `X_SETUP` | a command that runs after the download |
-| `X_GIT`, `X_REV` | a cargo tool that `chock init --global` builds from one commit of a repository, such as `CARGO_DENY_GIT` |
+| `X_GIT`, `X_REV` | a cargo tool that `chock init --global` builds from one commit of a repository |
 
 chock keeps the files in `CHOCK_TOOLS`, else in `chock-tools` in cargo's home, such as
 `~/.cargo/chock-tools`. `chock init --global` fetches every pinned download, and

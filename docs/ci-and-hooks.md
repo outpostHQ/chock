@@ -99,8 +99,8 @@ Install the pinned tools, then run every gate but the `local_only` ones:
 `chock init --global` also fetches every pinned download that `tool-versions.env` names. A job that
 needs only the downloads, not a cargo tool, can run `chock init --downloads` instead.
 
-A tool that `tool-versions.env` pins to a git commit, such as `cargo-deny` with `CARGO_DENY_GIT`,
-has no prebuilt file, so `chock init --global` compiles it. That step takes some minutes.
+A tool that `tool-versions.env` pins to a git commit, with `X_GIT` and `X_REV`, has no prebuilt
+file, so `chock init --global` compiles it. That step takes some minutes.
 
 `chock run --fast --ci` runs only the gates of the commit set, with CI's rules. chock's own CI runs
 it as a quick first job on Linux.

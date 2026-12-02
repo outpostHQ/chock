@@ -3,6 +3,7 @@
 
 pub mod citations;
 pub mod claims;
+pub mod copies;
 pub mod echoes;
 pub mod phrases;
 pub mod pinned;

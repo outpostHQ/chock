@@ -48,6 +48,13 @@ Called by the hooks
 Cut code, then show that nothing changed
   chock lean [DIR]                every line this tree could lose, file by file; no record
   chock lean --tests --min N      count test code too; list only files with N lines to lose
+  chock copies [DIR]              what this tree says twice, in ten languages, with a merge plan
+  chock copies --since REV        only copies in the lines that changed; `--max-percent N` trips
+  chock copies --html FILE        the same as a page; `--top N`, `--min-lines N`, `--min-tokens N`
+  chock copies --like FILE:A-B    what is like these lines; `--like - --lang rs` reads stdin
+  chock copies --compare P Q      what two places FILE:A-B have in common, and what differs
+  chock mcp [DIR]                 the same for an agent: an MCP server on stdin and stdout
+  chock lsp [DIR]                 the same for an editor: a language server, one file at a time
   chock oracle --old A --new B --corpus FILE
                                   run two builds over the same scenarios and compare each answer
   chock sweep REV [PATH...]       prove that only comments changed since REV, file by file

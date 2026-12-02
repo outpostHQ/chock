@@ -90,11 +90,14 @@ fn ran(command: &mut Command) -> Ran {
     }
 }
 
-/// The same, with the editor's tool JSON on stdin, which is what `--hook` reads.
-fn chock_hook(cwd: &Path, tool_json: &str) -> Ran {
+/// What the editor hook runs: it reads the editor's tool JSON on stdin.
+const HOOK: [&str; 2] = ["edited", "--hook"];
+
+/// The same as `chock`, with `input` on stdin.
+fn fed(cwd: &Path, args: &[&str], input: &str) -> Ran {
     use std::io::Write as _;
     let mut child = Command::new(env!("CARGO_BIN_EXE_chock"))
-        .args(["edited", "--hook"])
+        .args(args)
         .env_remove("GITHUB_ACTIONS")
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
@@ -106,7 +109,7 @@ fn chock_hook(cwd: &Path, tool_json: &str) -> Ran {
         .stdin
         .take()
         .unwrap()
-        .write_all(tool_json.as_bytes())
+        .write_all(input.as_bytes())
         .unwrap();
     let done = child.wait_with_output().unwrap();
     Ran {
@@ -1632,8 +1635,9 @@ fn edited_refuses_a_path_it_cannot_open_rather_than_reporting_it_clean() {
 #[test]
 fn the_hook_reads_the_file_the_editor_names_and_answers_where_the_agent_hears_it() {
     let dir = set_up(project("edited-hook", &[("src/bad.rs", OVER_LIMIT)]));
-    let ran = chock_hook(
+    let ran = fed(
         &dir,
+        &HOOK,
         r#"{"tool_name":"Edit","tool_input":{"file_path":"src/bad.rs"}}"#,
     );
     assert_eq!((ran.code, ran.out.as_str()), (2, ""));
@@ -1650,7 +1654,7 @@ fn the_hook_is_silent_about_a_file_no_project_holds_and_a_direct_ask_still_judge
         outside.display().to_string().replace('\\', "\\\\")
     );
     let dir = project("edited-hook-outside", &[]);
-    let hooked = chock_hook(&dir, &json);
+    let hooked = fed(&dir, &HOOK, &json);
     let asked = chock(&dir, &["edited", outside.to_str().unwrap()]);
     std::fs::remove_file(&outside).unwrap();
     assert_eq!((hooked.code, hooked.err.as_str()), (0, ""));
@@ -1673,7 +1677,7 @@ fn the_hook_is_silent_in_a_crate_not_set_up_for_chock() {
         bad.display().to_string().replace('\\', "\\\\")
     );
     let dir = project("edited-hook-unadopted", &[]);
-    let hooked = chock_hook(&dir, &json);
+    let hooked = fed(&dir, &HOOK, &json);
     let asked = chock(&dir, &["edited", bad.to_str().unwrap()]);
     let left = crate_dir.join(".chock").exists();
     std::fs::remove_dir_all(&crate_dir).unwrap();
@@ -1688,8 +1692,9 @@ fn the_hook_is_silent_in_a_crate_not_set_up_for_chock() {
 #[test]
 fn the_hook_is_quiet_about_a_write_chock_has_no_rule_for() {
     let dir = project("edited-hook-quiet", &[]);
-    let ran = chock_hook(
+    let ran = fed(
         &dir,
+        &HOOK,
         r#"{"tool_name":"Write","tool_input":{"file_path":"logo.png"}}"#,
     );
     assert_eq!(ran.code, 0);
@@ -2856,4 +2861,66 @@ fn init_downloads_installs_no_crate_and_asks_only_the_pinned_downloads() {
     let dir = project("init-downloads", &[]);
     put(&dir, "tool-versions.env", "CARGO_DENY_VERSION=0.20.2\n");
     exits(&dir, &["init", "--downloads"], 0);
+}
+
+/// Five lines that the copies tests write in two files.
+const COPIED: &str = "\
+let total = add(price, tax);
+if total > limit { refuse(total); }
+store.put(total + fee * 3);
+for row in rows { print(row, \"paid\"); }
+return store.close(total);
+";
+
+/// A tree of two files that say the same.
+fn copied(name: &str) -> Scratch {
+    let dir = scratch(name);
+    put(&dir, "a.rs", COPIED);
+    put(&dir, "b.rs", COPIED);
+    dir
+}
+
+#[test]
+fn copies_names_the_places_that_say_the_same_and_trips_over_its_percent() {
+    let dir = copied("copies");
+    let ran = exits(&dir, &["copies", "--json"], 0);
+    let found: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    let places = serde_json::json!([
+        {"file": "a.rs", "line": 1, "end_line": 5},
+        {"file": "b.rs", "line": 1, "end_line": 5},
+    ]);
+    let row = &found["rows"][0];
+    assert_eq!(
+        (&row["likeness"], &row["places"]),
+        (&"identical".into(), &places)
+    );
+    exits(&dir, &["copies", "--max-percent", "99"], 1);
+    exits(&dir, &["copies", "--max-percent", "100"], 0);
+    let wrong = exits(&dir, &["copies", "--nope"], 2);
+    says(&wrong.err, "copies does not take `--nope`");
+}
+
+#[test]
+fn mcp_answers_a_tool_call_on_stdin_with_one_line_of_json() {
+    let dir = copied("mcp");
+    let call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"copies"}}"#;
+    let ran = fed(&dir, &["mcp"], &format!("{call}\n"));
+    assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+    let reply: serde_json::Value = serde_json::from_str(ran.out.trim()).unwrap();
+    assert_eq!(
+        (&reply["id"], &reply["result"]["isError"]),
+        (&7.into(), &false.into())
+    );
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let found: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(found["rows"][0]["likeness"], "identical");
+}
+
+#[test]
+fn a_server_takes_at_most_one_directory() {
+    let dir = scratch("servers");
+    for server in ["mcp", "lsp"] {
+        let ran = exits(&dir, &[server, "a", "b"], 2);
+        says(&ran.err, &format!("{server} takes at most one directory"));
+    }
 }

@@ -2,12 +2,14 @@
 //! here, not in the binary, so each one is unit-tested and a hook or a harness can call them.
 
 pub mod cli;
+mod copies;
 pub mod edited;
 pub mod exec;
 pub mod gates;
 pub mod oracle;
 pub mod project;
 pub mod run;
+mod serve;
 pub mod setup;
 pub mod slop;
 pub mod sweep;

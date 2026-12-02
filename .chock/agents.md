@@ -12,6 +12,9 @@ chock edited PATH...        what the commit would refuse in these files; no buil
 chock run --no-cache        judge every gate again; no kept verdict answers
 chock baseline GATE...      raise a record to where this tree is; read the rule below first
 chock lean [DIR] --json     every line this tree could lose, file by file; no record
+chock copies [DIR] --json   what this tree says twice, with a plan to merge each copy; no record
+chock copies --like - --lang rs --json
+                            the places that already say the draft on stdin; ask before writing
 chock oracle --old A --new B --corpus FILE --json
                             two builds over the same scenarios; each answer compared
 chock sweep REV [PATH...]   proof that only comments changed since REV; exit 1 where code did
