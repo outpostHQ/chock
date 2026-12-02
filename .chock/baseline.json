@@ -194,7 +194,7 @@
       "src/gates/source/testonly.rs": 24,
       "src/gates/text/citations.rs": 19,
       "src/gates/text/claims.rs": 68,
-      "src/gates/text/copies.rs": 29,
+      "src/gates/text/copies.rs": 27,
       "src/gates/text/echoes.rs": 46,
       "src/gates/text/phrases.rs": 73,
       "src/gates/text/pinned.rs": 55,
@@ -846,7 +846,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 106574
+      "total": 106610
     },
     "manifest": {},
     "measures": {

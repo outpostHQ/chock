@@ -2917,6 +2917,42 @@ fn mcp_answers_a_tool_call_on_stdin_with_one_line_of_json() {
 }
 
 #[test]
+fn lsp_answers_an_editor_until_its_input_ends() {
+    let dir = copied("lsp");
+    let start = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let framed = format!("Content-Length: {}\r\n\r\n{start}", start.len());
+    let ran = fed(&dir, &["lsp"], &framed);
+    assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+    assert!(ran.out.contains(r#""capabilities""#), "{}", ran.out);
+}
+
+#[test]
+fn a_draft_on_stdin_is_compared_with_the_tree() {
+    let dir = copied("draft");
+    let ran = fed(
+        &dir,
+        &["copies", "--like", "-", "--lang", "rs", "--json"],
+        COPIED,
+    );
+    assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+    let found: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    let place = |place: &serde_json::Value| place["file"].as_str().map(str::to_string);
+    let files: Vec<String> = found["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(place)
+        .collect();
+    assert_eq!(
+        (found["like"].as_str(), files),
+        (
+            Some("the draft"),
+            vec!["a.rs".to_string(), "b.rs".to_string()]
+        )
+    );
+}
+
+#[test]
 fn a_server_takes_at_most_one_directory() {
     let dir = scratch("servers");
     for server in ["mcp", "lsp"] {
