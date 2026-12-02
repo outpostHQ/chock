@@ -97,16 +97,20 @@ real.
 
 ## Agents and editors
 
-Two servers give the same answers. Both speak JSON-RPC 2.0 over stdin and stdout, and read the
-tree each time they answer, so an answer is never older than the files.
+Two servers give the same answers. Both speak JSON-RPC 2.0 over stdin and stdout. `mcp` reads the
+tree each time it answers. `lsp` reads it at the first need and again after each save, and puts the
+text that the editor holds in place of each open file, so it warns while you type.
 
 | command | for | what it gives |
 |---|---|---|
 | `chock mcp [DIR]` | an agent | MCP tools: the copies of the tree, what is like some lines or a draft, and what two places have in common |
-| `chock lsp [DIR]` | an editor | a diagnostic for each place of the open file that another place says too, with the other places |
+| `chock lsp [DIR]` | an editor | a diagnostic for each place of the open file that another place says too, with the other places; an action that opens each other place; a lens above each copy that opens the next place |
 
 An agent can ask before it writes code: `--like -` with a draft on stdin lists the places that
 already say it.
+
+The action and the lens run the command `chock.open`. The server then asks the editor to show the
+place (`window/showDocument`), so an editor that cannot show a document gets an error instead.
 
 ## How sure it is
 

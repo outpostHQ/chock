@@ -352,7 +352,7 @@ Three commands find copied code in any tree. They need no config and write no re
 |---|---|
 | `chock copies [DIR]` | lists what the tree says twice, in ten languages, with a plan to merge each copy |
 | `chock mcp [DIR]` | gives the same answers to an agent, as an MCP server on stdin and stdout |
-| `chock lsp [DIR]` | gives the same answers to an editor, as the diagnostics of a language server |
+| `chock lsp [DIR]` | gives the same answers to an editor while you type, as the diagnostics, actions and lenses of a language server |
 
 Exit codes: `0` every gate passed, `1` a gate tripped, `2` a gate could not run.
 

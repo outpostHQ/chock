@@ -108,6 +108,18 @@ impl Tree {
         Ok(tree)
     }
 
+    /// The tree with `source` as the text of the file `shown`, as an editor holds it before a save.
+    /// A file that the tree does not hold stays out, as the reader left it out.
+    pub(crate) fn put(&mut self, shown: &str, source: &str) {
+        let found = self
+            .files
+            .binary_search_by(|file| file.shown.as_str().cmp(shown));
+        if let Ok(number) = found {
+            let file = written(shown, source.into());
+            drop(self.files.splice(number..=number, file));
+        }
+    }
+
     /// Every pair of places that say the same; with a file named, only those with a place in it.
     pub(crate) fn pairs(&self, limits: Limits, with: Option<usize>) -> Vec<Pair> {
         let code = self.files.iter().map(|file| find::Code {
@@ -204,6 +216,33 @@ mod tests {
         assert_eq!(tree.left_out, 1);
         let none = Tree::read(&OnceLock::new(), &ctx.root.join("none"));
         assert!(none.is_err());
+    }
+
+    #[test]
+    fn a_draft_takes_the_place_of_its_file_and_never_adds_one() {
+        let file = |shown: &str| File::of(shown, lang(shown).unwrap(), COPY.to_string());
+        let mut tree = Tree {
+            files: vec![file("a.rs"), file("b.rs"), file("c.rs")],
+            left_out: 0,
+        };
+        let sources = |tree: &Tree| -> Vec<(String, String)> {
+            let each = tree.files.iter();
+            each.map(|file| (file.shown.clone(), file.source.clone()))
+                .collect()
+        };
+        tree.put("b.rs", "let b = 2;\n");
+        tree.put("ab.rs", "let c = 3;\n");
+        tree.put("d.rs", "let d = 4;\n");
+        let said = |shown: &str, source: &str| (shown.to_string(), source.to_string());
+        let kept = [
+            said("a.rs", COPY),
+            said("b.rs", "let b = 2;\n"),
+            said("c.rs", COPY),
+        ];
+        assert_eq!(sources(&tree), kept);
+        assert_eq!(tree.files.get(1).map(|b| b.tokens.len()), Some(5));
+        tree.put("c.rs", "// @generated\n");
+        assert_eq!(sources(&tree), kept.get(..2).unwrap());
     }
 
     #[test]

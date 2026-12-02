@@ -236,7 +236,6 @@
       "src/run/report/settle.rs": 35,
       "src/run/since.rs": 23,
       "src/run/verdicts.rs": 210,
-      "src/serve/lsp.rs": 7,
       "src/serve/mcp.rs": 10,
       "src/setup/adoption.rs": 48,
       "src/setup/agents.rs": 132,
@@ -846,7 +845,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 108286
+      "total": 108943
     },
     "manifest": {},
     "measures": {

@@ -1,20 +1,17 @@
-//! `chock lsp`: the copies of the file that an editor shows, as diagnostics.
+//! `chock lsp`: the copies of the file that an editor shows, as diagnostics while you type, with
+//! an action and a lens that open the other places.
+
+mod server;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 
-use super::{LARGEST, NO_METHOD, NOT_JSON, answered, line, send};
-use crate::copies::{At, LIMITS, Tree, groups};
-
-/// The `Information` severity: a copy is something to know, and not an error.
-const INFORMATION: u8 = 3;
-
-/// How many other places one diagnostic names.
-const PLACES: usize = 10;
+use super::{LARGEST, NOT_JSON, answered, line, send};
+use crate::copies::At;
+use server::Server;
 
 /// Answers messages until the client says `exit` or the input ends.
 ///
@@ -26,7 +23,8 @@ pub(crate) fn lsp(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    let mut server = Server { root };
+    let mut server = Server::default();
+    server.root = root;
     while let Some(text) = message(input)? {
         let Ok(message) = serde_json::from_str::<Value>(&text) else {
             let why = "the message is not JSON".to_string();
@@ -38,6 +36,9 @@ pub(crate) fn lsp(
         }
         if let Some(reply) = server.replied(&message) {
             written(output, &reply)?;
+        }
+        for asked in std::mem::take(&mut server.asks) {
+            written(output, &asked)?;
         }
     }
     Ok(())
@@ -79,92 +80,6 @@ fn written(output: &mut impl Write, message: &Value) -> Result<(), String> {
         output,
         &format!("Content-Length: {}\r\n\r\n{body}", body.len()),
     )
-}
-
-struct Server {
-    root: PathBuf,
-}
-
-impl Server {
-    /// What the server says to one message; none where the client waits for nothing.
-    fn replied(&mut self, message: &Value) -> Option<Value> {
-        let params = message.get("params").unwrap_or(&Value::Null);
-        let uri = params.pointer("/textDocument/uri").and_then(Value::as_str);
-        match (message.get("method")?.as_str()?, message.get("id")) {
-            ("initialize", Some(id)) => {
-                self.root = root(params).unwrap_or(std::mem::take(&mut self.root));
-                Some(answered(id, Ok(able())))
-            }
-            ("shutdown", Some(id)) => Some(answered(id, Ok(Value::Null))),
-            ("textDocument/didOpen" | "textDocument/didSave", None) => {
-                uri.map(|uri| published(uri, &self.copies(uri)))
-            }
-            ("textDocument/didClose", None) => uri.map(|uri| published(uri, &[])),
-            (method, Some(id)) => {
-                let why = format!("chock has no method `{method}`");
-                Some(answered(id, Err((NO_METHOD, why))))
-            }
-            (_, None) => None,
-        }
-    }
-
-    /// A diagnostic for each place of the file that another place says too. A tree that cannot be
-    /// read has none: the gate and the command say why.
-    fn copies(&self, uri: &str) -> Vec<Value> {
-        let shown = path(uri).and_then(|path| under(&self.root, &path));
-        let tree = Tree::read(&OnceLock::new(), &self.root).ok();
-        let (Some(shown), Some(tree)) = (shown, tree) else {
-            return Vec::new();
-        };
-        let Some(of) = tree.files.iter().position(|file| file.shown == shown) else {
-            return Vec::new();
-        };
-        let pairs = tree.pairs(LIMITS, Some(of));
-        let mut found = Vec::new();
-        for group in groups(&tree, &pairs) {
-            let places: Vec<At> = group.places.iter().map(|at| At::of(&tree, at)).collect();
-            for (number, here) in places.iter().enumerate() {
-                if here.file == shown {
-                    let others = places.iter().enumerate().filter(|(at, _)| *at != number);
-                    let others: Vec<&At> = others.map(|(_, at)| at).collect();
-                    found.push(self.diagnostic(here, &others, group.likeness.word()));
-                }
-            }
-        }
-        found
-    }
-
-    fn diagnostic(&self, here: &At, others: &[&At], likeness: &str) -> Value {
-        let shown = others.iter().take(PLACES);
-        let related: Vec<Value> = shown.map(|at| self.related(at)).collect();
-        let message = format!("copied code ({likeness}): also at {}", also(others));
-        json!({
-            "range": range(here), "severity": INFORMATION, "source": "chock", "code": "copies",
-            "message": message, "relatedInformation": related,
-        })
-    }
-
-    /// One other place, as the protocol names a place that a diagnostic is about.
-    fn related(&self, at: &At) -> Value {
-        let location = json!({"uri": uri(&self.root.join(&at.file)), "range": range(at)});
-        json!({"location": location, "message": "the same code"})
-    }
-}
-
-/// The first other place, and how many more there are.
-fn also(others: &[&At]) -> String {
-    let first = others.first().map_or_else(String::new, |at| at.said());
-    match others.len() {
-        1 => first,
-        count => format!("{first} and {} more", count.saturating_sub(1)),
-    }
-}
-
-fn able() -> Value {
-    json!({
-        "capabilities": {"textDocumentSync": {"openClose": true, "change": 0, "save": true}},
-        "serverInfo": {"name": "chock", "version": env!("CARGO_PKG_VERSION")},
-    })
 }
 
 fn published(uri: &str, diagnostics: &[Value]) -> Value {
@@ -241,24 +156,10 @@ fn uri(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir;
-
-    const COPY: &str = "let total = add(price, tax);\nif total > limit { refuse(total); }\n\
-                        store.put(total + fee * 3);\nfor row in rows { print(row, \"paid\"); }\n";
-
-    fn server(root: &Path) -> Server {
-        Server {
-            root: root.to_path_buf(),
-        }
-    }
 
     fn framed(message: &Value) -> String {
         let body = message.to_string();
         format!("Content-Length: {}\r\n\r\n{body}", body.len())
-    }
-
-    fn opens(method: &str, uri: &str) -> Value {
-        json!({"method": method, "params": {"textDocument": {"uri": uri}}})
     }
 
     #[test]
@@ -283,151 +184,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_file_that_opens_has_a_diagnostic_for_each_copy() {
-        let second = format!("one();\n{COPY}two(3);\n{COPY}");
-        let files = [("in/a b.rs", COPY), ("c.rs", second.as_str())];
-        let root = testdir::tree("lsp-opens", &files);
-        let mut server = server(&root);
-        let (first, other) = (
-            uri(&root.join("in").join("a b.rs")),
-            uri(&root.join("c.rs")),
-        );
-        let lines = |from: u32, to: u32| json!({"start": {"line": from, "character": 0}, "end": {"line": to, "character": 0}});
-        let same = |uri: &str, range: Value| json!({"location": {"uri": uri, "range": range}, "message": "the same code"});
-        let found = server
-            .replied(&opens("textDocument/didOpen", &first))
-            .unwrap();
-        assert_eq!(
-            found,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "textDocument/publishDiagnostics",
-                "params": {"uri": first, "diagnostics": [{
-                    "range": lines(0, 4),
-                    "severity": 3,
-                    "source": "chock",
-                    "code": "copies",
-                    "message": "copied code (identical): also at c.rs:2-5 and 1 more",
-                    "relatedInformation": [same(&other, lines(1, 5)), same(&other, lines(6, 10))],
-                }]},
-            })
-        );
-        let found = server
-            .replied(&opens("textDocument/didSave", &other))
-            .unwrap();
-        let rows = found
-            .pointer("/params/diagnostics")
-            .and_then(Value::as_array)
-            .unwrap();
-        let ranges: Vec<&Value> = rows.iter().filter_map(|row| row.get("range")).collect();
-        assert_eq!(ranges, [&lines(1, 5), &lines(6, 10)]);
-        let found = server
-            .replied(&opens("textDocument/didClose", &other))
-            .unwrap();
-        assert_eq!(
-            found.get("params"),
-            Some(&json!({"uri": other, "diagnostics": []}))
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_copy_with_one_other_place_names_it_and_one_with_many_names_some() {
-        let two = testdir::tree("lsp-two", &[("a.rs", COPY), ("b.rs", COPY)]);
-        let rows = server(&two).copies(&uri(&two.join("a.rs")));
-        let message = |rows: &[Value]| rows.first().and_then(|row| row.get("message")).cloned();
-        let said = Some(json!("copied code (identical): also at b.rs:1-4"));
-        assert_eq!(message(&rows), said);
-        let names: Vec<String> = (0..13).map(|at| format!("f{at:02}.rs")).collect();
-        let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), COPY)).collect();
-        let many = testdir::tree("lsp-many", &files);
-        let rows = server(&many).copies(&uri(&many.join("f00.rs")));
-        let related = rows
-            .first()
-            .and_then(|row| row.get("relatedInformation")?.as_array());
-        let uris = related
-            .unwrap()
-            .iter()
-            .filter_map(|place| place.pointer("/location/uri"));
-        let files: Vec<&str> = uris
-            .filter_map(|uri| uri.as_str()?.rsplit('/').next())
-            .collect();
-        assert_eq!(files, names.get(1..=PLACES).unwrap());
-        let said = Some(json!(
-            "copied code (identical): also at f01.rs:1-4 and 11 more"
-        ));
-        assert_eq!(message(&rows), said);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_out_of_the_tree_or_with_no_code_has_no_diagnostic() {
-        let root = testdir::tree(
-            "lsp-none",
-            &[("a.rs", COPY), ("b.rs", COPY), ("c.md", COPY)],
-        );
-        let server = server(&root);
-        for uri in [
-            uri(&root.join("c.md")),
-            uri(&root.join("d.rs")),
-            uri(Path::new("/elsewhere/a.rs")),
-            "untitled:1".to_string(),
-        ] {
-            assert_eq!(server.copies(&uri), Vec::<Value>::new(), "{uri}");
-        }
-        let gone = super::tests::server(&root.join("none"));
-        assert_eq!(
-            gone.copies(&uri(&root.join("none/a.rs"))),
-            Vec::<Value>::new()
-        );
-    }
-
-    #[test]
-    fn the_client_names_the_root_and_an_unknown_request_is_refused() {
-        let mut server = server(Path::new("/first"));
-        let starts = |params: Value| json!({"id": 1, "method": "initialize", "params": params});
-        let able = json!({
-            "capabilities": {"textDocumentSync": {"openClose": true, "change": 0, "save": true}},
-            "serverInfo": {"name": "chock", "version": env!("CARGO_PKG_VERSION")},
-        });
-        let reply = server.replied(&starts(json!({"rootUri": "file:///a%20b"})));
-        assert_eq!(
-            reply,
-            Some(json!({"jsonrpc": "2.0", "id": 1, "result": able}))
-        );
-        assert_eq!(server.root, PathBuf::from("/a b"));
-        server.replied(&starts(json!({"rootUri": null})));
-        assert_eq!(
-            server.root,
-            PathBuf::from("/a b"),
-            "no root named keeps the one there is"
-        );
-        let folders = json!({"rootUri": "file:///c", "workspaceFolders": [{"uri": "file:///d"}]});
-        server.replied(&starts(folders));
-        assert_eq!(server.root, PathBuf::from("/d"));
-        server.replied(&starts(json!({"rootPath": "/e"})));
-        assert_eq!(server.root, PathBuf::from("/e"));
-        assert_eq!(
-            server.replied(&json!({"id": 2, "method": "shutdown"})),
-            Some(json!({"jsonrpc": "2.0", "id": 2, "result": null}))
-        );
-        assert_eq!(
-            server.replied(&json!({"id": 3, "method": "textDocument/hover"})),
-            Some(json!({"jsonrpc": "2.0", "id": 3, "error": {
-                "code": -32601, "message": "chock has no method `textDocument/hover`"}}))
-        );
-        for message in [
-            json!({"method": "initialized"}),
-            json!({"id": 4, "result": null}),
-            json!({"method": "textDocument/didOpen", "params": {}}),
-            json!({"method": "textDocument/didClose", "params": {}}),
-        ] {
-            assert_eq!(server.replied(&message), None, "{message}");
-        }
-    }
-
-    #[test]
     fn the_server_stops_at_exit_and_at_the_end_of_the_input() {
         let shutdown = framed(&json!({"id": 1, "method": "shutdown"}));
         let reply = framed(&json!({"jsonrpc": "2.0", "id": 1, "result": null}));
@@ -435,6 +191,26 @@ mod tests {
         let not_json = "Content-Length: 1\r\n\r\n{";
         let wrong = framed(&json!({"jsonrpc": "2.0", "id": null, "error": {
             "code": -32700, "message": "the message is not JSON"}}));
+        let able = framed(&json!({"id": 2, "method": "initialize", "params": {
+            "capabilities": {"window": {"showDocument": {"support": true}}}}}));
+        let open = framed(
+            &json!({"id": 3, "method": "workspace/executeCommand", "params": {
+            "command": "chock.open", "arguments": [{"uri": "file:///a/b.rs"}]}}),
+        );
+        let opened = framed(&json!({"jsonrpc": "2.0", "id": 3, "result": null}));
+        let shown = framed(
+            &json!({"jsonrpc": "2.0", "id": "chock-1", "method": "window/showDocument",
+            "params": {"uri": "file:///a/b.rs", "takeFocus": true}}),
+        );
+        let mut output = Vec::new();
+        lsp(
+            PathBuf::from("/a"),
+            &mut format!("{able}{open}").as_bytes(),
+            &mut output,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.ends_with(&format!("{opened}{shown}")), "{output}");
         for (sent, said) in [
             (format!("{shutdown}{exit}{shutdown}"), reply.clone()),
             (format!("{not_json}{shutdown}"), format!("{wrong}{reply}")),

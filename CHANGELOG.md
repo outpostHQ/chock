@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **`chock lsp` warns while you type.** The editor sends the whole text of a file at each change,
+  and chock finds the copies of that text, not of the file on the disk. The server reads the tree
+  once and again after each save, so an answer takes about 70 ms on a tree of 108,000 lines. An
+  action opens each other place of a copy. A lens above each copy says how many places say it, and
+  opens the next one.
+
 ## [0.23.0] - 2026-12-02
 
 - **Each gate runs at the steps you name.** `chock stage fmt commit,ci` runs `fmt` at each commit
