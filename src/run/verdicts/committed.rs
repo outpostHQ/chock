@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn only_a_small_pass_with_nothing_to_write_gets_a_line_and_each_gate_one() {
         let large = GateReport {
-            tests_ms: (0..LARGEST).map(|at| (at.to_string(), 1)).collect(),
+            tests_ms: [("t".repeat(LARGEST), 1)].into_iter().collect(),
             ..GateReport::passing("c")
         };
         let wrote = GateReport {

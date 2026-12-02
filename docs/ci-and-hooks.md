@@ -86,6 +86,8 @@ directory, so every worktree of the clone shares it:
   commit of some files only, such as `git commit -- PATH`.
 - **The key of a committed pass** holds the files, the config, the record, the chock version and
   the tool versions, with the system, such as `linux-x86_64`. It holds no binary of one machine.
+  It holds the bytes of each file, so where git changes line ends at checkout (`core.autocrlf`),
+  a clone recalls a pass only for files with the same line ends.
   A gate that reads the commits or the change set keeps its passes local.
 - **Merges.** `.chock/.gitattributes` gives the file git's `union` merge, so two branches keep the
   lines of both. A line whose key no longer matches the files answers nothing.

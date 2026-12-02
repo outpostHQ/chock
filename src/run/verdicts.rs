@@ -334,19 +334,25 @@ fn newest_first(kept: &mut Vec<Kept>, new: Kept) {
 }
 
 fn read(root: &Path, gate: &str) -> Option<Vec<Kept>> {
-    let text = std::fs::read_to_string(store(root).join(format!("{gate}.json"))).ok()?;
+    let text = std::fs::read_to_string(file_of(root, gate)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// The file of a gate's verdicts. A store that is no absolute path lies under the root, never in
+/// the directory that chock started in.
+fn file_of(root: &Path, gate: &str) -> std::path::PathBuf {
+    root.join(store(root)).join(format!("{gate}.json"))
 }
 
 /// Writes a staged file and renames it over the gate's verdicts, so a crash never leaves it cut.
 fn write(root: &Path, gate: &str, kept: &[Kept]) -> Option<()> {
-    let dir = store(root);
-    std::fs::create_dir_all(&dir).ok()?;
+    let file = file_of(root, gate);
+    std::fs::create_dir_all(file.parent()?).ok()?;
     let text = serde_json::to_string(kept).ok()?;
     // Named for this process, since another worktree's run may write the same gate at once.
-    let staged = dir.join(format!("{gate}.json.{}", std::process::id()));
+    let staged = file.with_extension(format!("json.{}", std::process::id()));
     std::fs::write(&staged, text).ok()?;
-    std::fs::rename(&staged, dir.join(format!("{gate}.json"))).ok()
+    std::fs::rename(&staged, &file).ok()
 }
 
 /// The directory of this tree's verdicts: in git's common directory where git holds the tree, so
@@ -374,9 +380,9 @@ const WHERE: [&str; 4] = [
 /// `<common directory>/chock/verdicts/<the project's path in the repository>`, or `None` where git
 /// does not hold the tree, or ignores it, as it does a test's tree under `target`.
 fn in_git(root: &Path) -> Option<std::path::PathBuf> {
-    let said = crate::exec::run("git", &WHERE, root)
-        .ok()
-        .filter(crate::exec::Output::success)?;
+    // Miri cannot start git, and each tree it tests is scratch that git ignores.
+    let asked = (!cfg!(miri)).then(|| crate::exec::run("git", &WHERE, root));
+    let said = asked?.ok().filter(crate::exec::Output::success)?;
     let mut lines = said.stdout.lines();
     let (common, prefix) = (lines.next()?, lines.next().unwrap_or_default());
     let ignored = crate::project::vcs::git_on(root, None, &["check-ignore", "-q", "."]);

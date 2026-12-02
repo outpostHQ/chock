@@ -206,16 +206,21 @@ pub fn unmerged(ctx: &Ctx) -> Vec<String> {
 /// # Errors
 /// Returns `Err` that names each profile the merge left out.
 pub fn merged_whole(ctx: &Ctx) -> Result<(), String> {
-    if ctx.scope.reach.is_some() {
-        return Err(
-            "this run tested only the members the change reaches, so it makes no record".into(),
-        );
-    }
     let left = unmerged(ctx);
     if left.is_empty() {
-        Ok(())
+        whole(ctx)
     } else {
         Err(crate::run::unread_of(&left))
+    }
+}
+
+/// Refuses a record from a run that tested only the members a change reaches.
+fn whole(ctx: &Ctx) -> Result<(), String> {
+    match ctx.scope.reach {
+        None => Ok(()),
+        Some(_) => {
+            Err("this run tested only the members the change reaches, so it makes no record".into())
+        }
     }
 }
 

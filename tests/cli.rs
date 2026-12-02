@@ -3057,26 +3057,23 @@ fn a_server_takes_at_most_one_directory() {
 /// recalls them; a commit that leaves a change out carries none, since they judged another tree.
 #[test]
 fn a_commit_carries_its_passes_to_a_clone_unless_it_leaves_a_change_out() {
-    let carries = |dir: &Path| {
-        let hook = exits(dir, &["hook", "pre-commit"], 0);
-        hook.err
-            .contains(".chock/cache.jsonl carries 1 pass(es) into this commit")
-    };
+    let said = |dir: &Path| exits(dir, &["hook", "pre-commit"], 0).err;
+    let carried = ".chock/cache.jsonl carries 1 pass(es) into this commit";
     let dir = project("carry", &[("src/lib.rs", "pub fn f() {}\n")]);
     turn_on(&dir, &["modcheck"]);
     exits(&dir, &["baseline", "modcheck"], 0);
     first_commit(&dir);
     put(&dir, "src/lib.rs", "pub fn g() {}\n");
-    assert!(
-        !carries(&dir),
-        "a change left out keeps the passes in this clone"
-    );
+    let partial = said(&dir);
+    assert!(!partial.contains(carried), "a change left out: {partial}");
     assert!(git(&dir, &["add", "src/lib.rs"]).status.success());
-    assert!(carries(&dir));
+    says(&said(&dir), carried);
     assert!(git(&dir, &["commit", "-q", "-m", "g"]).status.success());
     let other = scratch("carry-clone");
     let source = dir.to_str().unwrap();
-    assert!(git(&other, &["clone", "-q", source, "."]).status.success());
+    // A key holds the bytes of the files, so the clone keeps the line ends the test wrote.
+    let clone = ["clone", "-q", "-c", "core.autocrlf=false", source, "."];
+    assert!(git(&other, &clone).status.success());
     let ran = exits(&other, &["run", "modcheck", "--json"], 0);
     let recalled = gate_of(&parsed(&ran.out), "modcheck").recalled;
     assert!(recalled, "{}", ran.err);
