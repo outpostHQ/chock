@@ -13,7 +13,7 @@ tree once, and again after each save, so an answer comes in some milliseconds.
 ## Install
 
 1. Install chock: `cargo install chock`.
-2. Install the extension from the `.vsix` file of a chock release: in VS Code, run
+2. Install the extension from `chock-<version>.vsix` of a chock release: in VS Code, run
    **Extensions: Install from VSIX...**.
 
 If `chock` is not on your `PATH`, set `chock.path` to the program.

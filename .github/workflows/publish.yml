@@ -132,9 +132,69 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "$archive" --repo "$GITHUB_REPOSITORY" --clobber
           done
 
+  # The VS Code extension and the JetBrains plugin, as files on the release (owner, 2026-12-02).
+  # It holds no write token, since it runs the packaging tools that npm and Gradle fetch.
+  editors:
+    name: Package the editor plugins
+    needs: draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Package
+        run: |
+          (cd editors/vscode && npm ci --no-audit --no-fund --ignore-scripts)
+          mkdir editor-files
+          editors/package.sh editor-files
+          test -f "editor-files/chock-${GITHUB_REF_NAME#v}.vsix"
+          test -f "editor-files/chock-jetbrains-${GITHUB_REF_NAME#v}.zip"
+
+      - name: Hand the files to the next job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: editor-files
+          path: editor-files/
+          if-no-files-found: error
+
+  editors-attach:
+    name: Attach the editor plugins
+    needs: editors
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Take the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: editor-files
+
+      - name: Attach to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in chock-*.vsix chock-jetbrains-*.zip; do
+            held=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+              --jq "(.isDraft | not) and any(.assets[]; .name == \"$file\")")
+            if [ "$held" = true ]; then
+              echo "$file is already on the public release $GITHUB_REF_NAME; it stays as it is"
+              continue
+            fi
+            gh release upload "$GITHUB_REF_NAME" "$file" --repo "$GITHUB_REPOSITORY" --clobber
+          done
+
   publish:
     name: crates.io
-    needs: [gates, binaries]
+    needs: [gates, binaries, editors-attach]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Trusted publishing hands the job a short-lived token instead of a stored secret.

@@ -113,7 +113,8 @@ The action and the lens run the command `chock.open`. The server then asks the e
 place (`window/showDocument`), so an editor that cannot show a document gets an error instead.
 
 `editors/vscode` holds an extension for VS Code, and `editors/jetbrains` a plugin for JetBrains IDEs
-from version 2025.2 on. Each starts `chock lsp` for the open folder.
+from version 2025.2 on. Each starts `chock lsp` for the open folder, and each release carries both
+as files to install.
 
 ## How sure it is
 

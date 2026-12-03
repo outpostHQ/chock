@@ -12,7 +12,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   opens the next one.
 - **Plugins for VS Code and JetBrains IDEs.** `editors/vscode` and `editors/jetbrains` start
   `chock lsp` for the open folder, so the editor shows copies while you type. CI runs each one in
-  a real editor.
+  a real editor. Each release carries `chock-<version>.vsix` and `chock-jetbrains-<version>.zip`
+  to install.
 
 ## [0.23.0] - 2026-12-02
 

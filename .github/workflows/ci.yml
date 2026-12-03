@@ -78,12 +78,17 @@ jobs:
       - name: Build chock
         run: cargo build --locked
 
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
       - name: Run the extension in VS Code
         working-directory: editors/vscode
         env:
           CHOCK: ${{ github.workspace }}/target/debug/chock
         run: |
-          npm ci --no-audit --no-fund
+          npm ci --no-audit --no-fund --ignore-scripts
           xvfb-run -a npm test
 
       - name: Run the plugin in IntelliJ IDEA
@@ -91,6 +96,13 @@ jobs:
         env:
           CHOCK: ${{ github.workspace }}/target/debug/chock
         run: ./gradlew test --no-daemon
+
+      # The files that publish.yml attaches to a release, so a release never finds them broken.
+      - name: Package both editors
+        run: |
+          mkdir -p target/editor-files
+          editors/package.sh target/editor-files
+          ls -l target/editor-files
 
   # The same run on each system chock ships for. `system` is the name tool-versions.env uses.
   everything:

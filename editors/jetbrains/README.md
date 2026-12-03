@@ -18,8 +18,8 @@ IntelliJ IDEA, or Android Studio.
 ## Install
 
 1. Install chock: `cargo install chock`.
-2. Install the plugin from the `.zip` file of a chock release: in **Settings | Plugins**, open the
-   gear menu and select **Install Plugin from Disk...**.
+2. Install the plugin from `chock-jetbrains-<version>.zip` of a chock release: in
+   **Settings | Plugins**, open the gear menu and select **Install Plugin from Disk...**.
 
 The plugin starts the program that the `CHOCK` environment variable names, or else `chock` from
 your `PATH`.
