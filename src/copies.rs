@@ -142,8 +142,19 @@ fn written(shown: &str, bytes: Vec<u8>) -> Option<File> {
     if by_program || packed || bytes.len() > LARGEST {
         return None;
     }
-    let source = String::from_utf8(bytes).ok()?;
-    Some(File::of(shown, lang, source))
+    Some(File::of(shown, lang, text(bytes)?))
+}
+
+/// The text of a file; none for one with a zero byte. A byte that is not UTF-8, such as a Latin-1
+/// letter in a comment, reads as U+FFFD, so the lines stay where they are.
+pub(crate) fn text(bytes: Vec<u8>) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(
+        String::from_utf8(bytes)
+            .unwrap_or_else(|not| String::from_utf8_lossy(not.as_bytes()).into_owned()),
+    )
 }
 
 #[cfg(test)]
@@ -160,7 +171,14 @@ mod tests {
     fn only_code_that_a_person_wrote_is_read() {
         assert!(kept("a.rs", COPY) && kept("a.rs", ""));
         assert!(!kept("a.md", COPY) && !kept("a.min.js", COPY));
-        assert!(!kept("a.rs", b"let a = \"\xff\";".to_vec()), "not text");
+        assert!(!kept("a.rs", b"let a = \"\0\";".to_vec()), "not text");
+        let latin = b"// \xa9 1995\nfn a() {}\n".to_vec();
+        let read = written("a.rs", latin).map(|file| file.source);
+        assert_eq!(
+            read.as_deref(),
+            Some("// \u{fffd} 1995\nfn a() {}\n"),
+            "text in Latin-1"
+        );
         for said in WRITTEN_BY_PROGRAM {
             assert!(!kept("a.rs", format!("// {said}\n{COPY}")), "{said}");
             let low = format!("{}// {said}\n", "let a = 1;\n".repeat(200));

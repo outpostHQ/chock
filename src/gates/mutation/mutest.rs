@@ -462,20 +462,7 @@ mod tests {
     const FAILED: &str = "error: the test harness of `launch` in package `app-adapters` did not build, so none of its mutations were evaluated\n";
 
     fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output {
-            code,
-            stdout: stdout.to_string(),
-            stderr: "it broke".to_string(),
-            truncated: false,
-        }
-    }
-
-    /// A run whose output chock cut off at its limit.
-    fn cut_off(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output {
-            truncated: true,
-            ..ran(stdout, code)
-        }
+        exec::Output::of(code, stdout, "it broke")
     }
 
     fn survivor(operator: &str) -> Survivor {
@@ -795,7 +782,7 @@ mod tests {
     #[test]
     fn output_chock_cut_short_would_under_count_every_file_after_the_cut() {
         assert_eq!(
-            counted(&cut_off(TOTALS, Some(0)), &one),
+            counted(&ran(TOTALS, Some(0)).cut_off(), &one),
             Err("mutest printed more than chock keeps; the survivors would be partial".to_string())
         );
     }

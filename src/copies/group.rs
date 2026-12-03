@@ -77,14 +77,14 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// Whether this group has as many places as `inner`, with each of them in one of its own, and
-    /// the first in its place `at`.
+    /// Whether each place of `inner` is in a place of its own of this group, the first in `at`: two
+    /// in one place are a copy that this group does not say.
     fn holds(&self, inner: &Self, at: usize) -> bool {
-        let first = self.places.get(at).zip(inner.places.first());
-        let at_first = first.is_some_and(|(outer, first)| first.is_in(outer));
-        let inside = |place: &Place| self.places.iter().any(|outer| place.is_in(outer));
-        let as_many = self.places.len() >= inner.places.len();
-        at_first && as_many && inner.places.iter().all(inside)
+        let home = |place: &Place| self.places.iter().position(|outer| place.is_in(outer));
+        let homes: Option<Vec<usize>> = inner.places.iter().map(home).collect();
+        let homes = homes.unwrap_or_default();
+        let own: BTreeSet<&usize> = homes.iter().collect();
+        homes.first() == Some(&at) && own.len() == inner.places.len()
     }
 }
 
@@ -317,14 +317,25 @@ mod tests {
         let kept = |groups: &[&Group]| outermost(groups.iter().copied().cloned().collect());
         assert_eq!(kept(&[&outer, &inner]), std::slice::from_ref(&outer));
         assert_eq!(kept(&[&outer, &outer]), std::slice::from_ref(&outer));
-        let half = group(&[place(0, 10, 50), place(1, 90, 150)]);
-        assert_eq!(kept(&[&outer, &half]), [outer.clone(), half.clone()]);
-        let more = group(&[place(0, 10, 30), place(0, 40, 60), place(1, 10, 30)]);
-        assert_eq!(kept(&[&outer, &more]), [outer.clone(), more.clone()]);
+        for (places, why) in [
+            (
+                vec![place(0, 10, 50), place(1, 90, 150)],
+                "a place half out",
+            ),
+            (
+                vec![place(0, 10, 30), place(0, 40, 60), place(1, 10, 30)],
+                "more places",
+            ),
+            (vec![place(2, 10, 50), place(3, 10, 50)], "other files"),
+            (
+                vec![place(1, 10, 50), place(1, 60, 100)],
+                "two in one place",
+            ),
+        ] {
+            let stays = group(&places);
+            assert_eq!(kept(&[&outer, &stays]), [outer.clone(), stays], "{why}");
+        }
         let other = group(&[place(2, 10, 50), place(3, 10, 50)]);
-        assert_eq!(kept(&[&outer, &other]), [outer.clone(), other.clone()]);
-        let second = group(&[place(1, 10, 50), place(1, 60, 100)]);
-        assert_eq!(kept(&[&outer, &second]), std::slice::from_ref(&outer));
         assert_eq!(kept(&[&other, &outer, &inner]), [other, outer]);
     }
 

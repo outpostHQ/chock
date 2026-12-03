@@ -5,6 +5,15 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **`chock copies` reads C# verbatim strings right.** `@""""` is a text of one quote, and `@"…"`
+  runs over lines. Before, the code after such a text had no tokens, so its copies were not found.
+- **A file that is not UTF-8 is read.** A Latin-1 byte reads as U+FFFD, and the lines stay where
+  they are. Only a file with a zero byte is left out as not text.
+- **A copy inside one wide place is reported.** A group no longer counts as a part of a larger one
+  when two of its places are in one place of the larger group, which does not say that copy. On a
+  judged set of 1502 copies in 37 repositories, the three fixes take `chock copies` from 1423 to
+  1441 found; it still reports 4 of 117 judged non-copies.
+
 ## [0.24.0] - 2026-12-03
 
 - **`chock lsp` warns while you type.** The editor sends the whole text of a file at each change,

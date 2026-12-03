@@ -668,14 +668,6 @@ mod tests {
         exec::Output::of(code, stdout, "")
     }
 
-    /// `ran`, with the capture chock cut at its cap.
-    fn cut_off(code: Option<i32>, stdout: &str) -> exec::Output {
-        exec::Output {
-            truncated: true,
-            ..ran(code, stdout)
-        }
-    }
-
     const NO_RECORD_IN_CI: &str = "is committed — `chock run crap` outside CI writes the first one";
 
     #[test]
@@ -814,7 +806,7 @@ mod tests {
 
     #[test]
     fn a_run_chock_had_to_cut_short_produced_no_baseline() {
-        let out = cut_off(Some(0), "{}");
+        let out = ran(Some(0), "{}").cut_off();
         assert_eq!(
             produced(&out, "the coverage run"),
             Err("the coverage run printed more than chock keeps".to_string())

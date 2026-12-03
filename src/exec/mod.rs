@@ -143,6 +143,14 @@ impl Output {
             truncated: false,
         }
     }
+
+    /// The same run, with the capture cut at chock's limit.
+    pub(crate) fn cut_off(self) -> Self {
+        Self {
+            truncated: true,
+            ..self
+        }
+    }
 }
 
 /// Whether a tool exited 0, for a reader that needs only that.

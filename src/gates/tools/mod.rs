@@ -1394,7 +1394,7 @@ mod tests {
     fn output_typos_had_cut_short_would_under_count_and_stops_the_gate() {
         let out =
             r#"{"type":"typo","path":"a.rs","line_num":1,"typo":"teh","corrections":["the"]}"#;
-        let err = read_typos(&cut_off(out, Some(2))).unwrap_err();
+        let err = read_typos(&ran(out, Some(2)).cut_off()).unwrap_err();
         assert!(err.contains("more than chock keeps"), "{err}");
     }
 
@@ -1559,7 +1559,7 @@ mod tests {
 
     #[test]
     fn output_udeps_had_cut_short_stops_the_deep_check() {
-        let out = cut_off("{}", Some(1));
+        let out = ran("{}", Some(1)).cut_off();
         let err = read_deep(&out, root()).unwrap_err();
         assert!(err.contains("more than chock keeps"), "{err}");
     }
@@ -1798,7 +1798,7 @@ mod tests {
     fn hunks_only_in_another_repository_pass_unless_the_output_was_cut() {
         let elsewhere = ran("Diff in /o/x.rs:3:\n", Some(1));
         assert!(formatted(&elsewhere, Path::new("/w")).unwrap().passed);
-        let cut = cut_off("Diff in /o/x.rs:3:\n", Some(1));
+        let cut = ran("Diff in /o/x.rs:3:\n", Some(1)).cut_off();
         let refused = formatted(&cut, Path::new("/w")).unwrap_err();
         assert!(
             refused.starts_with("cargo fmt named no file in this tree"),
@@ -1836,20 +1836,7 @@ mod tests {
     }
 
     fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output {
-            code,
-            stdout: stdout.to_string(),
-            stderr: "it broke".to_string(),
-            truncated: false,
-        }
-    }
-
-    /// A run whose output chock cut off at its limit.
-    fn cut_off(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output {
-            truncated: true,
-            ..ran(stdout, code)
-        }
+        exec::Output::of(code, stdout, "it broke")
     }
 
     fn coloured(message: &str) -> exec::Output {
@@ -2046,7 +2033,7 @@ mod tests {
 
     #[test]
     fn a_cut_objection_from_cargo_sort_is_refused_since_its_count_would_be_partial() {
-        let why = read_sort(&cut_off("", Some(1))).unwrap_err();
+        let why = read_sort(&ran("", Some(1)).cut_off()).unwrap_err();
         assert!(why.contains("printed more than chock keeps"), "{why}");
     }
 
@@ -2057,22 +2044,22 @@ mod tests {
         let partial = format!("output: {CUT}");
         let erred = "error[E0425]: cannot find value\n --> /w/proj/a.rs:3:5\n";
         assert_eq!(
-            said(&verdict(&cut_off(erred, Some(101)), root())),
+            said(&verdict(&ran(erred, Some(101)).cut_off(), root())),
             ["a.rs:3: E0425: cannot find value", partial.as_str()]
         );
         assert_eq!(
-            said(&read_suite(&cut_off(FAILED_TEST, Some(100)), root())),
+            said(&read_suite(&ran(FAILED_TEST, Some(100)).cut_off(), root())),
             [
                 "chock a_rule_that_holds: this test failed",
                 partial.as_str()
             ]
         );
-        let differs = cut_off("Diff in /w/proj/src/a.rs:624:\n", Some(1));
+        let differs = ran("Diff in /w/proj/src/a.rs:624:\n", Some(1)).cut_off();
         assert_eq!(
             said(&formatted(&differs, root()).unwrap()),
             [format!("src/a.rs: {UNFORMATTED}"), partial.clone()]
         );
-        let reached = cut_off("ERROR: 'syn' uses disallowed API `fs`\n", Some(255));
+        let reached = ran("ERROR: 'syn' uses disallowed API `fs`\n", Some(255)).cut_off();
         assert_eq!(
             said(&read_acl(&reached).unwrap()),
             [
@@ -2088,7 +2075,7 @@ mod tests {
             said(&read_suite(&ran(FAILED_TEST, Some(100)), root())),
             ["chock a_rule_that_holds: this test failed"]
         );
-        let silent = verdict(&cut_off("", Some(101)), root());
+        let silent = verdict(&ran("", Some(101)).cut_off(), root());
         assert_eq!(silent.findings, Vec::new());
     }
 }

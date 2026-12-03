@@ -257,20 +257,7 @@ mod tests {
     }
 
     fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output {
-            code,
-            stdout: stdout.to_string(),
-            stderr: "it broke".to_string(),
-            truncated: false,
-        }
-    }
-
-    /// A run whose output chock cut off at its limit.
-    fn cut_off(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output {
-            truncated: true,
-            ..ran(stdout, code)
-        }
+        exec::Output::of(code, stdout, "it broke")
     }
 
     fn ctx_of(files: &[(&str, &str)]) -> crate::testdir::Held {
@@ -373,7 +360,7 @@ mod tests {
 
     #[test]
     fn output_machete_had_cut_short_stops_the_gate_rather_than_reporting_half() {
-        let out = cut_off("chock -- /w/proj/Cargo.toml:\n\tserde\n", Some(1));
+        let out = ran("chock -- /w/proj/Cargo.toml:\n\tserde\n", Some(1)).cut_off();
         let err = read_machete(&out, root()).unwrap_err();
         assert!(err.contains("more than chock keeps"), "{err}");
     }

@@ -8,7 +8,7 @@ use super::find::{Limits, Span, of};
 use super::group::Place;
 use super::plan::{Side, compare};
 use super::report::{Alike, At, Likes, Two};
-use super::{File, Tree, lang};
+use super::{File, Tree, lang, text};
 
 /// Tokens in a row that start a match with code that was asked about.
 const GRAM: usize = 8;
@@ -26,8 +26,9 @@ fn opened(root: &Path, shown: &str) -> Result<File, String> {
         return Err(format!("`{shown}` is not a path from the root of the tree"));
     }
     let lang = lang(shown).ok_or_else(|| format!("chock reads no code in {shown}"))?;
-    let source = std::fs::read_to_string(root.join(shown));
-    let source = source.map_err(|why| format!("cannot read {shown}: {why}"))?;
+    let bytes = std::fs::read(root.join(shown));
+    let bytes = bytes.map_err(|why| format!("cannot read {shown}: {why}"))?;
+    let source = text(bytes).ok_or_else(|| format!("{shown} is not text"))?;
     Ok(File::of(shown, lang, source))
 }
 
@@ -283,7 +284,8 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_path_stays_in_the_tree() {
-        let root = crate::testdir::tree("copies-like-path", &[("a.rs", COPY), ("b.md", "")]);
+        let files = [("a.rs", COPY), ("b.md", ""), ("c.rs", "a\0b")];
+        let root = crate::testdir::tree("copies-like-path", &files);
         let read = |file: &str| opened(&root, file).map(|file| file.tokens.len());
         assert_eq!(read("a.rs"), Ok(53));
         assert_eq!(read("./a.rs"), Ok(53));
@@ -293,6 +295,7 @@ mod tests {
             assert_eq!(read(out), Err(why));
         }
         assert_eq!(read("b.md"), Err("chock reads no code in b.md".to_string()));
+        assert_eq!(read("c.rs"), Err("c.rs is not text".to_string()));
         assert!(
             read("none.rs")
                 .unwrap_err()

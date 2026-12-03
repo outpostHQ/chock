@@ -440,20 +440,7 @@ mod tests {
     }
 
     fn ran(code: i32, stdout: &str, stderr: &str) -> exec::Output {
-        exec::Output {
-            code: Some(code),
-            stdout: stdout.to_string(),
-            stderr: stderr.to_string(),
-            truncated: false,
-        }
-    }
-
-    /// A run whose output chock cut off at its limit.
-    fn cut_off(code: i32, stdout: &str, stderr: &str) -> exec::Output {
-        exec::Output {
-            truncated: true,
-            ..ran(code, stdout, stderr)
-        }
+        exec::Output::of(Some(code), stdout, stderr)
     }
 
     fn real_run() -> String {
@@ -780,7 +767,7 @@ mod tests {
     #[test]
     fn truncated_output_is_refused_rather_than_counted_from_its_prefix() {
         assert_eq!(
-            from_run(&cut_off(0, &real_run(), "")),
+            from_run(&ran(0, &real_run(), "").cut_off()),
             Err(
                 "clippy's findings came to over 16777216 bytes, cut to the fields chock counts; a \
                  count from the prefix chock kept would be wrong"

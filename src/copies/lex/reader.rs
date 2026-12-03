@@ -211,15 +211,21 @@ impl Reader<'_> {
     /// Where a text in quotes ends whose quote is at `opened`; none where no quote is there.
     fn quoted_end(&self, opened: usize) -> Option<usize> {
         let rest = self.bytes.get(opened..).unwrap_or_default();
-        let quote = *quotes(self.lang)
-            .iter()
-            .find(|quote| rest.starts_with(quote.mark))?;
+        let quote = *self.opening(rest)?;
         let quote = if self.is_raw() {
             quote.raw(self.lang)
         } else {
             quote
         };
         Some(quote.end(self.bytes, opened.saturating_add(quote.mark.len())))
+    }
+
+    /// The quote that opens a text at the start of `rest`. In C# and F#, a text with `@` before its
+    /// quote is verbatim: one quote opens it even where three follow, so `@""""` holds one quote.
+    fn opening(&self, rest: &[u8]) -> Option<&'static Quote> {
+        let verbatim = self.is_raw() && matches!(self.lang, Lang::CSharp | Lang::FSharp);
+        let mut marks = quotes(self.lang).iter();
+        marks.find(|quote| rest.starts_with(quote.mark) && (!verbatim || quote.mark == b"\""))
     }
 
     /// Where a regular expression ends: a slash opens one only where a value can start.
@@ -276,13 +282,14 @@ struct Quote {
 }
 
 impl Quote {
-    /// The quote after letters that make its text raw: no escapes, and two quotes for one in C# and
-    /// F#.
+    /// The quote after letters that make its text raw: no escapes; in C# and F#, two quotes for one,
+    /// over as many lines as it takes.
     fn raw(self, lang: Lang) -> Self {
         let doubled = self.mark == b"\"" && lang != Lang::Dart;
         Self {
             escapes: false,
             doubled,
+            lines: self.lines || doubled,
             ..self
         }
     }
