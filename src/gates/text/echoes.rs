@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::project;
-use crate::run::baseline::{Keys, Series};
+use crate::run::baseline::Keys;
 use crate::run::report::{Detail, Place};
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 use crate::slop;
@@ -41,38 +41,32 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let entered = |name: &str| !slop::skipped(name);
     let commented = |_: &str, path: &Path| slop::markers_for(&path.to_string_lossy()).is_some();
     let files = project::walked(&ctx.listing, &ctx.root, &entered, &commented)?;
-    let mut read = Measurement::of(Series::new(), Vec::new());
-    for path in files {
-        let shown = project::relative(&ctx.root, &path);
-        if let Some(detail) = in_file(&path, &shown)? {
-            read.series.set(
-                &shown,
-                u64::try_from(detail.places.len()).unwrap_or(u64::MAX),
-            );
-            read.details.insert(shown, detail);
-        }
-    }
-    Ok(read)
+    let read: Result<Vec<_>, String> = files.iter().map(|path| in_file(&ctx.root, path)).collect();
+    Ok(Measurement::of_places(
+        read?.into_iter().flatten().collect(),
+    ))
 }
 
 /// One file's echoes, each placed through the line it echoes; none in a file that has none.
-fn in_file(path: &Path, shown: &str) -> Result<Option<Detail>, String> {
+fn in_file(root: &Path, path: &Path) -> Result<Option<(String, Detail)>, String> {
+    let shown = project::relative(root, path);
     let Some((src, marks)) = slop::commented(path)? else {
         return Ok(None);
     };
-    let quotes: &[char] = if Path::new(shown).extension().is_some_and(|ext| ext == "rs") {
+    let quotes: &[char] = if Path::new(&shown).extension().is_some_and(|ext| ext == "rs") {
         &['"']
     } else {
         &['"', '\'', '`']
     };
-    let echo = |(first, code)| Place::at("echo", shown, first).through(code);
+    let echo = |(first, code)| Place::at("echo", &shown, first).through(code);
     let places: Vec<Place> = echoes(&src, marks, quotes).into_iter().map(echo).collect();
     let line = places.first().map(|place| place.line);
-    Ok(line.map(|line| Detail {
+    let detail = |line| Detail {
         line: Some(line),
         places,
         fix: Some(FIX.to_string()),
-    }))
+    };
+    Ok(line.map(|line| (shown, detail(line))))
 }
 
 /// Each block of `src` that echoes the code line under it: the numbers of its first line and of
@@ -196,6 +190,7 @@ fn singular(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::baseline::Series;
 
     const RUST: &[&str] = &["///", "//!", "//"];
     const HASH: &[&str] = &["#"];

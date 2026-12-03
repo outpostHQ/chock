@@ -28,8 +28,10 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let rules = rules(&ctx.calls)?;
     let mut debt = Vec::new();
     for (shown, broken) in for_each_source(ctx, &|src| broken(src, &rules))? {
-        for (index, function, line) in broken {
-            debt.push(finding(&shown, &ctx.calls[index], &function, line));
+        for (function, rules_broken) in broken {
+            for (index, line) in rules_broken {
+                debt.push(finding(&shown, &ctx.calls[index], &function, line));
+            }
         }
     }
     Ok(Inspection::debt(debt))
@@ -154,9 +156,10 @@ trait Faked { fn grab(&self) { self.reserve_name("t") } }
     fn a_function_breaks_a_rule_when_the_call_comes_first_or_alone() {
         let rules = rules(&listed()).unwrap();
         let found = broken(SOURCE, &rules).unwrap();
-        let named: Vec<(usize, &str, u32)> = found
-            .iter()
-            .map(|(index, function, line)| (*index, function.as_str(), *line))
+        let named: Vec<(usize, &str, u32)> = (found.iter())
+            .flat_map(|(function, rules)| {
+                (rules.iter()).map(move |&(index, line)| (index, function.as_str(), line))
+            })
             .collect();
         assert_eq!(
             named,

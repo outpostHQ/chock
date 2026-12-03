@@ -180,16 +180,14 @@ impl Seen {
     }
 
     /// Each estimate with its file. `lines` gives a re-export module's length.
-    pub(crate) fn cuts(&self, lines: &BTreeMap<String, u64>) -> Vec<(String, Cut)> {
+    pub(crate) fn cuts(&self, lines: &BTreeMap<String, u64>) -> Vec<(&str, Cut)> {
         let mut cuts = Vec::new();
         for shown in &self.reexports {
             let whole = lines.get(shown).copied().unwrap_or(0);
             let fix = "name each item by the module that defines it, then remove this module";
             let last = u32::try_from(whole).unwrap_or(u32::MAX);
-            cuts.push((
-                shown.clone(),
-                Cut::estimate("reexport_module", (1, last), whole, fix),
-            ));
+            let cut = Cut::estimate("reexport_module", (1, last), whole, fix);
+            cuts.push((shown.as_str(), cut));
         }
         // A type of another crate takes no inherent `impl`, so its one trait is an extension.
         let sole = |it: &&Named| match self.impls.get(&it.name).map(Vec::as_slice) {
@@ -204,7 +202,7 @@ impl Seen {
             );
             let whole = u64::from(it.last + 1 - it.line);
             let cut = Cut::estimate("single_impl_trait", (it.line, it.last), whole, &fix);
-            cuts.push((it.file.clone(), cut));
+            cuts.push((it.file.as_str(), cut));
         }
         cuts.extend(
             self.conversions
@@ -215,7 +213,7 @@ impl Seen {
     }
 
     /// The struct a `From` builds, where it has the fields of the struct it is built from.
-    fn mirror(&self, from: &str, by: &Named) -> Option<(String, Cut)> {
+    fn mirror(&self, from: &str, by: &Named) -> Option<(&str, Cut)> {
         let find = |name: &str| self.structs.iter().find(|it| it.name == name);
         let (source, copy) = (find(from)?, find(&by.name)?);
         if source.fields != copy.fields || copy.fields.len() < 2 || source.name == copy.name {
@@ -229,7 +227,7 @@ impl Seen {
         let whole = u64::from(copy.last + 1 - copy.line) + u64::from(by.last + 1 - by.line);
         let mut cut = Cut::estimate("mirror_type", (copy.line, copy.last), whole, &fix);
         cut.twin = Some(format!("{}:{}", source.file, source.line));
-        Some((copy.file.clone(), cut))
+        Some((copy.file.as_str(), cut))
     }
 }
 
@@ -264,7 +262,10 @@ mod tests {
                 u64::try_from(src.lines().count()).unwrap_or(u64::MAX),
             );
         }
-        seen.cuts(&lines)
+        let cuts = seen.cuts(&lines);
+        cuts.into_iter()
+            .map(|(file, cut)| (file.to_string(), cut))
+            .collect()
     }
 
     fn kinds(files: &[(&str, &str)]) -> Vec<(String, &'static str, u32, u32, u64)> {

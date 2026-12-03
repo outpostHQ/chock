@@ -97,7 +97,7 @@ fn assertionless(scans: &[FileScan]) -> Vec<Finding> {
     for s in scans {
         let generated =
             |t: &TestItem| (t.attrs.end..t.body.start).any(|i| s.lexed.ident(i) == "in");
-        let checks = |t: &TestItem| has_an_assertion(&s.lexed, t.body.clone(), &helpers);
+        let checks = |t: &TestItem| has_an_assertion(&s.lexed, &t.body, &helpers);
         let asserts = |t: &TestItem| generated(t) || per_test::expects_a_panic(s, t) || checks(t);
         let silent = |t: &&TestItem| !waived(t, NO_ASSERTION) && !asserts(t);
         found.extend(s.tests.iter().filter(silent).map(|t| {
@@ -117,10 +117,10 @@ fn early_returns(scans: &[FileScan]) -> Vec<Finding> {
         let lexed = &s.lexed;
         let functions: Vec<Range<usize>> = lexed.functions().into_iter().map(|it| it.1).collect();
         for t in s.tests.iter().filter(|t| !waived(t, EARLY_RETURN)) {
-            let Some(at) = quitting_return(lexed, t.body.clone(), &functions) else {
+            let Some(at) = quitting_return(lexed, &t.body, &functions) else {
                 continue;
             };
-            if checked_only_after(lexed, t.body.clone(), at, &helpers) {
+            if checked_only_after(lexed, &t.body, at, &helpers) {
                 let detail = format!(
                     "`{}` returns on line {} before it asserts anything, so it passes without a \
                      check: fail instead, or drop the return and mark the test `#[ignore = \"why\"]`",
@@ -135,14 +135,18 @@ fn early_returns(scans: &[FileScan]) -> Vec<Finding> {
 
 /// The first `return` in a test's body that leaves the test and says it passed: `return;`, a
 /// `return` that ends a block, or `return Ok(())`.
-fn quitting_return(lexed: &Lexed, body: Range<usize>, functions: &[Range<usize>]) -> Option<usize> {
-    let nested = nested_blocks(lexed, body.clone(), functions);
+fn quitting_return(
+    lexed: &Lexed,
+    body: &Range<usize>,
+    functions: &[Range<usize>],
+) -> Option<usize> {
+    let nested = nested_blocks(lexed, body, functions);
     let unit = [Tok::Open('('), Tok::Close(')')];
     let ok = |i: usize| lexed.ident(i) == "Ok" && lexed.inside(i + 1) == unit;
     let ends = |i: usize| lexed.is_punct(i, ';') || lexed.toks.get(i) == Some(&Tok::Close('}'));
     let outside = |i: &usize| !nested.iter().any(|block| block.contains(i));
     let quits = |&i: &usize| lexed.ident(i) == "return" && (ends(i + 1) || ok(i + 1));
-    body.into_iter().filter(outside).find(quits)
+    body.clone().filter(outside).find(quits)
 }
 
 /// Whether the tokens of `body` before `at` check nothing, and those from `at` on check something.
@@ -151,17 +155,17 @@ fn quitting_return(lexed: &Lexed, body: Range<usize>, functions: &[Range<usize>]
 #[cfg_attr(mutest, mutest::skip)]
 fn checked_only_after(
     lexed: &Lexed,
-    body: Range<usize>,
+    body: &Range<usize>,
     at: usize,
     helpers: &BTreeSet<&str>,
 ) -> bool {
-    let checked_first = has_an_assertion(lexed, body.start..at, helpers);
-    !checked_first && has_an_assertion(lexed, at..body.end, helpers)
+    let checked_first = has_an_assertion(lexed, &(body.start..at), helpers);
+    !checked_first && has_an_assertion(lexed, &(at..body.end), helpers)
 }
 
 /// The token ranges in a test's body that a `return` leaves without leaving the test: a nested
 /// function, and the block of a closure or of an `async` block.
-fn nested_blocks(lexed: &Lexed, body: Range<usize>, fns: &[Range<usize>]) -> Vec<Range<usize>> {
+fn nested_blocks(lexed: &Lexed, body: &Range<usize>, fns: &[Range<usize>]) -> Vec<Range<usize>> {
     let inner = body.start + 1..body.end;
     let within = |block: &&Range<usize>| inner.contains(&block.start);
     let after = |i: usize| lexed.is_punct(i, '|') || matches!(lexed.ident(i), "async" | "move");
@@ -179,8 +183,8 @@ fn helpers(scans: &[FileScan]) -> impl Iterator<Item = (&FileScan, &Helper)> {
 
 /// Whether the tokens hold what fails a helper: an assert or a panic macro, or the name of a
 /// helper in `known`.
-fn fails(lexed: &Lexed, body: Range<usize>, known: &BTreeSet<&str>) -> bool {
-    fails_by_macro(lexed, body.clone()) || names_one(lexed, body, known)
+fn fails(lexed: &Lexed, body: &Range<usize>, known: &BTreeSet<&str>) -> bool {
+    fails_by_macro(lexed, body.clone()) || names_one(lexed, body.clone(), known)
 }
 
 /// The names of the helpers a test asserts through: a function of the test code that holds an
@@ -188,7 +192,7 @@ fn fails(lexed: &Lexed, body: Range<usize>, known: &BTreeSet<&str>) -> bool {
 fn asserting_helpers(scans: &[FileScan]) -> BTreeSet<&str> {
     let (mut names, mut grew) = (BTreeSet::new(), true);
     while grew {
-        let failing = helpers(scans).filter(|(s, h)| fails(&s.lexed, h.body.clone(), &names));
+        let failing = helpers(scans).filter(|(s, h)| fails(&s.lexed, &h.body, &names));
         let all: BTreeSet<&str> = failing.map(|(_, h)| h.name.as_str()).collect();
         grew = all.len() > names.len();
         names = all;
@@ -253,7 +257,7 @@ fn invoked(lexed: &Lexed, i: usize) -> bool {
 
 /// Whether the tokens hold a shape that can fail a test: an assert or panic macro, an `unwrap`,
 /// a call to a function named for checking, or the name of a helper that asserts.
-fn has_an_assertion(lexed: &Lexed, body: Range<usize>, helpers: &BTreeSet<&str>) -> bool {
+fn has_an_assertion(lexed: &Lexed, body: &Range<usize>, helpers: &BTreeSet<&str>) -> bool {
     const CHECKS: [&str; 4] = ["require", "expect", "verify", "must_"];
     let named_for_checking = |i: usize| {
         let name = lexed.ident(i);
@@ -262,7 +266,7 @@ fn has_an_assertion(lexed: &Lexed, body: Range<usize>, helpers: &BTreeSet<&str>)
             || CHECKS.iter().any(|prefix| name.starts_with(prefix));
         checks && (lexed.opens(i + 1, '(') || invoked(lexed, i))
     };
-    fails(lexed, body.clone(), helpers) || body.into_iter().any(named_for_checking)
+    fails(lexed, body, helpers) || body.clone().any(named_for_checking)
 }
 
 /// Each test whose failure line a test of another file has too: the same name at the same module

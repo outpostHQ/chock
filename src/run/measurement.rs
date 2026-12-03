@@ -38,6 +38,16 @@ impl Measurement {
         }
     }
 
+    /// Each key counted by its places, for a gate whose detail holds one place for each it counts.
+    #[must_use]
+    pub fn of_places(details: Details) -> Self {
+        let mut series = Series::new();
+        for (key, detail) in &details {
+            series.set(key, u64::try_from(detail.places.len()).unwrap_or(u64::MAX));
+        }
+        Self::detailed(series, details)
+    }
+
     /// A series and its per-key detail, with no scope notes.
     #[must_use]
     pub fn detailed(series: Series, details: Details) -> Self {

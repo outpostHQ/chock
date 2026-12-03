@@ -122,37 +122,38 @@ const COUNTED: &str = "each line of a .rs file outside its #[cfg(test)] modules,
                        comment lines too; test files are not in `files` or `lines`";
 
 /// Each forwarder as an exact cut of its own lines.
-fn forwarders(tree: &Tree) -> Vec<(String, Cut)> {
-    let cut = |(shown, it): &(String, super::Forwarder)| {
+fn forwarders(tree: &Tree) -> Vec<(&str, Cut)> {
+    let cut = |it: &super::Forwarder, shown: &str| {
         let fix = it.shows(shown).fix.unwrap_or_default();
         let lines = u64::from(it.last + 1 - it.line);
         let mut cut = Cut::estimate("forwarder", (it.line, it.last), lines, &fix);
         cut.evidence = "exact";
-        (shown.clone(), cut)
+        cut
     };
-    tree.forwarders.iter().map(cut).collect()
+    (tree.forwarders.iter())
+        .map(|(shown, it)| (&**shown, cut(it, shown)))
+        .collect()
 }
 
 /// Each copy of one repeated group, with its part of the lines the merge removes, so the group
 /// counts once. A copy's twin is the first other copy.
-fn copies(repeat: &Repeat) -> Vec<(String, Cut)> {
+fn copies(repeat: &Repeat) -> Vec<(&str, Cut)> {
     let fix = repeat.fix();
     let mut cuts = Vec::new();
     for (at, (site, share)) in repeat.sites.iter().zip(repeat.shares()).enumerate() {
         let other = (repeat.sites.iter().enumerate()).find(|(it, _)| *it != at);
         let mut cut = Cut::estimate("repeat", (site.line, site.last), share, &fix);
         cut.twin = other.map(|(_, twin)| format!("{}:{}", twin.file, twin.line));
-        cuts.push((site.file.clone(), cut));
+        cuts.push((site.file.as_str(), cut));
     }
     cuts
 }
 
 /// The copies of each repeated group. A group of test code is in only where asked.
-fn repeats(tree: &Tree, asked: Asked) -> Vec<(String, Cut)> {
+fn repeats<'g>(tree: &Tree, groups: &'g [Repeat], asked: Asked) -> Vec<(&'g str, Cut)> {
     let in_tests = tree.corpus.test_starts();
     let test = |site: &Site| in_tests.contains(&(site.file.as_str(), site.line));
     let kept = |repeat: &&Repeat| asked.tests || !repeat.sites.first().is_some_and(test);
-    let groups = tree.corpus.repeats();
     groups.iter().filter(kept).flat_map(copies).collect()
 }
 
@@ -161,9 +162,10 @@ fn repeats(tree: &Tree, asked: Asked) -> Vec<(String, Cut)> {
 /// When the tree cannot be walked, or a file that a crate compiles cannot be read or parsed.
 pub fn survey(ctx: &Ctx, asked: Asked, version: &str) -> Result<Report, String> {
     let tree = read_tree(ctx)?;
-    let mut cuts = forwarders(&tree);
-    cuts.extend(repeats(&tree, asked));
+    let groups = tree.corpus.repeats();
     let mut seen = Seen::default();
+    let mut cuts = forwarders(&tree);
+    cuts.extend(repeats(&tree, &groups, asked));
     let production = tree.lines.keys().map(|shown| (shown, Code::Production));
     for (shown, code) in production.chain(tree.tests.iter().map(|shown| (shown, Code::Test))) {
         if let Ok(src) = std::fs::read_to_string(ctx.root.join(shown)) {
@@ -187,22 +189,22 @@ pub fn survey(ctx: &Ctx, asked: Asked, version: &str) -> Result<Report, String> 
 /// is a test file. The totals cover every file; `asked.min` only drops rows.
 fn tally(
     lines: &BTreeMap<String, u64>,
-    cuts: Vec<(String, Cut)>,
+    cuts: Vec<(&str, Cut)>,
     asked: Asked,
     whole: &dyn Fn(&str) -> u64,
 ) -> Report {
     let mut by_kind = BTreeMap::new();
-    let mut by_file: BTreeMap<String, Vec<Cut>> = BTreeMap::new();
+    let mut by_file: BTreeMap<&str, Vec<Cut>> = BTreeMap::new();
     for (shown, cut) in cuts {
         *by_kind.entry(cut.kind).or_default() += cut.removable_lines;
         by_file.entry(shown).or_default().push(cut);
     }
-    let row = |(path, mut places): (String, Vec<Cut>)| {
+    let row = |(path, mut places): (&str, Vec<Cut>)| {
         places.sort_by_key(|it| (it.line, it.end_line));
         Row {
-            lines: lines.get(&path).copied().unwrap_or_else(|| whole(&path)),
+            lines: lines.get(path).copied().unwrap_or_else(|| whole(path)),
             removable_lines: places.iter().map(|it| it.removable_lines).sum(),
-            path,
+            path: path.to_string(),
             places,
         }
     };
@@ -329,11 +331,11 @@ mod tests {
     fn rows_put_the_most_removable_lines_first_then_the_path_and_places_go_by_line() {
         let lines = BTreeMap::from([("b.rs".to_string(), 40), ("a.rs".to_string(), 30)]);
         let cuts = vec![
-            ("b.rs".to_string(), cut("repeat", 9, 3)),
-            ("a.rs".to_string(), cut("repeat", 2, 5)),
-            ("b.rs".to_string(), cut("forwarder", 4, 2)),
-            ("t.rs".to_string(), cut("repeat", 1, 9)),
-            ("c.rs".to_string(), cut("repeat", 1, 5)),
+            ("b.rs", cut("repeat", 9, 3)),
+            ("a.rs", cut("repeat", 2, 5)),
+            ("b.rs", cut("forwarder", 4, 2)),
+            ("t.rs", cut("repeat", 1, 9)),
+            ("c.rs", cut("repeat", 1, 5)),
         ];
         let report = tally(&lines, cuts, Asked::default(), &|_| 7);
         assert_eq!(
@@ -359,10 +361,7 @@ mod tests {
 
     #[test]
     fn min_drops_the_rows_below_it_and_leaves_the_totals_whole() {
-        let cuts = vec![
-            ("a.rs".to_string(), cut("repeat", 2, 5)),
-            ("b.rs".to_string(), cut("repeat", 2, 4)),
-        ];
+        let cuts = vec![("a.rs", cut("repeat", 2, 5)), ("b.rs", cut("repeat", 2, 4))];
         let asked = Asked {
             tests: false,
             min: 5,
@@ -491,7 +490,9 @@ mod tests {
 
     #[test]
     fn the_text_shows_the_totals_each_kind_and_the_first_thirty_files() {
-        let cuts = (0..32).map(|n| (format!("f{n:02}.rs"), cut("repeat", 1, 40 - n)));
+        let names: Vec<String> = (0..32).map(|n| format!("f{n:02}.rs")).collect();
+        let cuts =
+            (names.iter().zip(0..)).map(|(name, n)| (name.as_str(), cut("repeat", 1, 40 - n)));
         let mut report = tally(&BTreeMap::new(), cuts.collect(), Asked::default(), &|_| 50);
         report.unread = vec!["src/x.rs: line 1: bad".to_string()];
         let text = report.render();
@@ -520,7 +521,10 @@ mod tests {
             empty.render(),
             "chock lean: 0 removable line(s) in 0 production file(s) of 0 line(s)\n"
         );
-        let cuts = (0..30).map(|n| (format!("f{n:02}.rs"), cut("repeat", 1, 1)));
+        let names: Vec<String> = (0..30).map(|n| format!("f{n:02}.rs")).collect();
+        let cuts = names
+            .iter()
+            .map(|name| (name.as_str(), cut("repeat", 1, 1)));
         let thirty = tally(&BTreeMap::new(), cuts.collect(), Asked::default(), &|_| 1);
         assert!(!thirty.render().contains("more file(s)"));
     }
@@ -529,10 +533,7 @@ mod tests {
     fn the_json_names_each_field_and_leaves_out_a_twin_a_place_does_not_have() {
         let mut twin = cut("repeat", 3, 2);
         twin.twin = Some("b.rs:9".to_string());
-        let cuts = vec![
-            ("a.rs".to_string(), twin),
-            ("a.rs".to_string(), cut("forwarder", 8, 1)),
-        ];
+        let cuts = vec![("a.rs", twin), ("a.rs", cut("forwarder", 8, 1))];
         let report = tally(&BTreeMap::new(), cuts, Asked::default(), &|_| 20);
         let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
         assert_eq!(json["removable_lines"], 3);

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::spanned::Spanned;
@@ -193,8 +194,8 @@ pub(crate) struct Corpus {
     files: Vec<String>,
     holders: Vec<Holder>,
     units: Vec<Unit>,
-    names: HashMap<String, u32>,
-    texts: Vec<String>,
+    names: HashMap<Rc<str>, u32>,
+    texts: Vec<Rc<str>>,
 }
 
 impl Corpus {
@@ -518,12 +519,15 @@ impl Corpus {
     fn ids(&mut self, names: Vec<String>) -> Vec<u32> {
         let mut ids = Vec::with_capacity(names.len());
         for name in names {
+            if let Some(id) = self.names.get(name.as_str()) {
+                ids.push(*id);
+                continue;
+            }
             let next = u32::try_from(self.texts.len()).unwrap_or(u32::MAX);
-            let texts = &mut self.texts;
-            ids.push(*self.names.entry(name).or_insert_with_key(|name| {
-                texts.push(name.clone());
-                next
-            }));
+            let name: Rc<str> = name.into();
+            self.texts.push(Rc::clone(&name));
+            self.names.insert(name, next);
+            ids.push(next);
         }
         ids
     }

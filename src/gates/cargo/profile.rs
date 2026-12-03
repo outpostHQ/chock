@@ -381,7 +381,7 @@ fn permissive(doc: &Doc, table: &str, file: &str, review: &mut Review) {
     for tool in [CLIPPY, RUST] {
         for (rule, level, line) in levels(doc, table, tool.name) {
             let cost = if level == "allow" {
-                tool.cost(&rule)
+                tool.cost(rule)
             } else {
                 None
             };
@@ -398,7 +398,7 @@ fn permissive(doc: &Doc, table: &str, file: &str, review: &mut Review) {
 
 /// Every level one lint table sets, however the table spells it: a bare level, or the detailed
 /// form whose `level` key carries it. `priority` says where a rule applies, not whether.
-fn levels(doc: &Doc, table: &str, tool: &str) -> Vec<(String, String, u32)> {
+fn levels<'d>(doc: &'d Doc, table: &str, tool: &str) -> Vec<(&'d str, &'d str, u32)> {
     let prefix = format!("{table}.{tool}.");
     let mut found = Vec::new();
     for (key, (value, line)) in &doc.keys {
@@ -409,7 +409,7 @@ fn levels(doc: &Doc, table: &str, tool: &str) -> Vec<(String, String, u32)> {
             .split_once('.')
             .map_or((rest, None), |(r, f)| (r, Some(f)));
         if let (None | Some("level"), Value::Text(level)) = (field, value) {
-            found.push((rule.to_string(), level.clone(), *line));
+            found.push((rule, level.as_str(), *line));
         }
     }
     found

@@ -75,8 +75,17 @@ impl<'ast> Visit<'ast> for Clones {
         }
     }
 
+    /// What a `for` iterates is worked out once, before the first pass; its pattern and its body
+    /// run on every pass.
     fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
-        self.within_loop(|me| syn::visit::visit_expr_for_loop(me, node));
+        node.attrs
+            .iter()
+            .for_each(|attr| self.visit_attribute(attr));
+        self.visit_expr(&node.expr);
+        self.within_loop(|me| {
+            me.visit_pat(&node.pat);
+            me.visit_block(&node.body);
+        });
     }
 
     fn visit_expr_while(&mut self, node: &'ast ExprWhile) {
@@ -151,6 +160,18 @@ mod tests {
         let loop_src =
             "fn f(a: &A) {\n    loop {\n        let _ = a.clone();\n        break;\n    }\n}\n";
         assert_eq!(lines(loop_src, "clone-in-loop"), [3]);
+    }
+
+    /// `for x in xs.clone()` clones once. Inside another loop it clones on each pass of that one.
+    #[test]
+    fn what_a_for_loop_iterates_is_cloned_once_unless_an_outer_loop_repeats_it() {
+        let once = "fn f(xs: &V) {\n    for _ in xs.clone() {\n        g();\n    }\n}\n";
+        assert_eq!(lines(once, "clone-in-loop"), Vec::<u32>::new());
+        let nested = "fn f(xs: &V) {\n    loop {\n        for _ in xs.clone() {}\n    }\n}\n";
+        assert_eq!(lines(nested, "clone-in-loop"), [3]);
+        let pattern =
+            "fn f(xs: &V) {\n    for _ in xs {\n        for _ in xs.clone() {}\n    }\n}\n";
+        assert_eq!(lines(pattern, "clone-in-loop"), [3]);
     }
 
     #[test]

@@ -17,15 +17,16 @@ pub(super) fn of(ctx: &Ctx) -> Result<Option<Vec<String>>, String> {
     Ok(chosen(ctx, named).map(|files| {
         let kept = files.into_iter();
         kept.filter(|file| !left_out(&ctx.not_mutated, file))
+            .map(str::to_string)
             .collect()
     }))
 }
 
 /// The files `--mutate` names; else `None`, the whole crate, for CI, `--whole` or a run with no
 /// record; else those a change to Rust source alone touched.
-fn chosen(ctx: &Ctx, named: &[String]) -> Option<Vec<String>> {
+fn chosen<'c>(ctx: &'c Ctx, named: &'c [String]) -> Option<Vec<&'c str>> {
     if !named.is_empty() {
-        Some(named.to_vec())
+        Some(named.iter().map(String::as_str).collect())
     } else if ctx.ci || ctx.whole || !ctx.baseline.has(crate::gates::tools::MUTEST.name) {
         None
     } else {
@@ -142,12 +143,12 @@ fn mutable(path: &str) -> bool {
 
 /// The changed `.rs` files under `src`, or `None` for a change that can move a survivor anywhere: a
 /// test, a manifest, the toolchain, data the source reads, or a path the filter cannot spell.
-fn narrowed(changed: &[String]) -> Option<Vec<String>> {
+fn narrowed(changed: &[String]) -> Option<Vec<&str>> {
     let mut files = Vec::new();
     for path in changed {
         let parts: Vec<&str> = path.split('/').collect();
         if mutable(path) {
-            files.push(path.clone());
+            files.push(path.as_str());
         } else if !reaches_no_mutation(path, &parts) {
             return None;
         }
@@ -329,7 +330,7 @@ mod tests {
         ]);
         assert_eq!(
             narrowed(&changed),
-            Some(paths(&["src/a.rs", "crates/b/src/c.rs"]))
+            Some(vec!["src/a.rs", "crates/b/src/c.rs"])
         );
         assert_eq!(narrowed(&paths(&["docs/notes.md"])), Some(Vec::new()));
     }

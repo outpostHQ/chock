@@ -148,7 +148,7 @@ pub(super) fn hold(table: &Table<'_>, floor: Floor, promise: Option<Release>, re
 }
 
 /// The level the table sets for each lint of one tool, keyed by its name with `_` for `-`.
-fn set_levels(doc: &Doc, table: &str, tool: &str) -> BTreeMap<String, String> {
+fn set_levels<'d>(doc: &'d Doc, table: &str, tool: &str) -> BTreeMap<String, &'d str> {
     levels(doc, table, tool)
         .into_iter()
         .map(|(rule, level, _)| (rule.replace('-', "_"), level))
@@ -158,12 +158,12 @@ fn set_levels(doc: &Doc, table: &str, tool: &str) -> BTreeMap<String, String> {
 /// The floor lints the table leaves below `warn`, each with the level it sets, if any. A named
 /// pedantic lint is a gap only where the table lowers it, as the `pedantic` group holds the rest.
 fn gaps<'a>(
-    set: &'a BTreeMap<String, String>,
+    set: &BTreeMap<String, &'a str>,
     named: &[&'static str],
     pedantic: &[&'static str],
 ) -> Vec<(&'static str, Option<&'a str>)> {
     let below = |name: &&'static str| {
-        let level = set.get(*name).map(String::as_str);
+        let level = set.get(*name).copied();
         (!level.is_some_and(|level| HELD.contains(&level))).then_some((*name, level))
     };
     let lowered = |gap: &(&'static str, Option<&'a str>)| gap.1.is_some();

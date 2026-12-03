@@ -11,6 +11,7 @@ pub(crate) use walk::forwarded;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -85,7 +86,7 @@ pub struct Read {
 /// that do not parse, each production file's lines, each test file, and the corpus of all code.
 #[derive(Debug, Default)]
 struct Tree {
-    forwarders: Vec<(String, Forwarder)>,
+    forwarders: Vec<(Rc<str>, Forwarder)>,
     candidates: Vec<Finding>,
     unread: Vec<String>,
     lines: BTreeMap<String, u64>,
@@ -111,7 +112,11 @@ fn read_tree(ctx: &Ctx) -> Result<Tree, String> {
         tree.candidates.extend(found.candidates);
         tree.corpus.add(&shown, &src, Code::Production);
         tree.constants.add(&shown, &src);
-        let here = found.forwarders.into_iter().map(|it| (shown.clone(), it));
+        let file: Rc<str> = Rc::from(shown.as_str());
+        let here = found
+            .forwarders
+            .into_iter()
+            .map(|it| (Rc::clone(&file), it));
         tree.forwarders.extend(here);
         tree.lines
             .insert(shown, u64::try_from(lines).unwrap_or(u64::MAX));

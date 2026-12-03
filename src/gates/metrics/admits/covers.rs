@@ -121,22 +121,21 @@ fn defined(
             (name, dir.trim_prefix(&base).to_path_buf())
         })
         .collect();
-    let mut tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (name, _) in &crates {
-        tests.entry(name.clone()).or_default();
-    }
+    let mut held: Vec<BTreeSet<String>> = crates.iter().map(|_| BTreeSet::new()).collect();
     for file in files {
         let shown = crate::project::relative(root, file);
-        let holding = crates
-            .iter()
-            .filter(|(_, dir)| Path::new(&shown).starts_with(dir));
-        let Some((name, _)) = holding.max_by_key(|(_, dir)| dir.components().count()) else {
+        let holding =
+            (crates.iter().enumerate()).filter(|(_, (_, dir))| Path::new(&shown).starts_with(dir));
+        let Some((at, _)) = holding.max_by_key(|(_, (_, dir))| dir.components().count()) else {
             continue;
         };
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let scanned = crate::gates::metrics::testlint::scan::scan_source(&shown, &text);
-        let names = scanned.tests.into_iter().map(|test| test.name);
-        tests.entry(name.clone()).or_default().extend(names);
+        held[at].extend(scanned.tests.into_iter().map(|test| test.name));
+    }
+    let mut tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ((name, _), names) in crates.into_iter().zip(held) {
+        tests.entry(name).or_default().extend(names);
     }
     Ok(tests)
 }

@@ -25,14 +25,17 @@ fn measure(ctx: &Ctx) -> Result<Series, String> {
 }
 
 /// Every measure's own total keyed by name, zeros included, and each withheld row with its reason.
-fn counted(check: &super::Check) -> Result<(Series, Vec<(String, String)>), String> {
+/// Each measure outpost withheld, by its name, with the reason it gave.
+type Withheld<'c> = Vec<(&'c str, String)>;
+
+fn counted(check: &super::Check) -> Result<(Series, Withheld<'_>), String> {
     let mut series = Series::new();
     let mut withheld = Vec::new();
     for held in &check.measures {
         let ran = match held.ran() {
             Ok(ran) => ran,
             Err(why) => {
-                withheld.push((held.measure.clone(), why));
+                withheld.push((held.measure.as_str(), why));
                 continue;
             }
         };
@@ -51,7 +54,7 @@ fn counted(check: &super::Check) -> Result<(Series, Vec<(String, String)>), Stri
 /// with none, or with no record to regress from, the census is an error.
 fn judged(
     mut ran: Series,
-    withheld: &[(String, String)],
+    withheld: &[(&str, String)],
     held: Option<&Series>,
 ) -> Result<Series, String> {
     if withheld.is_empty() {
@@ -107,11 +110,17 @@ mod tests {
         assert_eq!(judged(series.clone(), &withheld, None), Ok(series));
     }
 
+    /// The census `WITHHELD` reads, judged against the record `held`.
+    fn judged_withheld(held: Option<&Series>) -> Result<Series, String> {
+        let check = checked_from(WITHHELD);
+        let (ran, withheld) = counted(&check).unwrap();
+        judged(ran, &withheld, held)
+    }
+
     #[test]
     fn a_census_with_a_withheld_row_is_no_first_record() {
-        let (ran, withheld) = counted(&checked_from(WITHHELD)).unwrap();
         assert_eq!(
-            judged(ran, &withheld, None).unwrap_err(),
+            judged_withheld(None).unwrap_err(),
             "outpost could not measure `commit_message_faults`: no remote named `origin`; \
              with no record, the census needs every measure"
         );
@@ -124,11 +133,10 @@ mod tests {
 
     #[test]
     fn a_withheld_row_leaves_the_census_unmeasured_while_the_rest_hold() {
-        let (ran, withheld) = counted(&checked_from(WITHHELD)).unwrap();
         let mut held = Series::new();
         held.set("sparse", 9);
         assert_eq!(
-            judged(ran, &withheld, Some(&held)).unwrap_err(),
+            judged_withheld(Some(&held)).unwrap_err(),
             "outpost could not measure `commit_message_faults`: no remote named `origin`; \
              the other 1 measure(s) hold"
         );
@@ -136,11 +144,10 @@ mod tests {
 
     #[test]
     fn a_regression_among_the_rows_that_ran_still_trips_beside_a_withheld_row() {
-        let (ran, withheld) = counted(&checked_from(WITHHELD)).unwrap();
         let mut held = Series::new();
         held.set("sparse", 6);
         held.set("commit_message_faults", 2);
-        let now = judged(ran, &withheld, Some(&held)).unwrap();
+        let now = judged_withheld(Some(&held)).unwrap();
         assert_eq!(
             (now.get("sparse"), now.get("commit_message_faults")),
             (Some(9), Some(2))
@@ -181,7 +188,7 @@ mod tests {
         assert_eq!(
             withheld,
             [(
-                "commit_message_faults".to_string(),
+                "commit_message_faults",
                 "outpost could not measure `commit_message_faults`: no remote named `origin`"
                     .to_string()
             )]

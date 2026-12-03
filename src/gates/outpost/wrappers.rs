@@ -78,17 +78,20 @@ fn wrappers_in(ctx: &Ctx, graph: &Graph) -> Result<Measurement, String> {
     let mut files = Files::default();
     let mut read = Measurement::of(Series::new(), Vec::new());
     for (node, caller) in called_once(graph) {
-        let Some(shape) = files.read(&ctx.root, &node.file)?.wrapper(node) else {
-            continue;
-        };
-        let (public, callee) = (shape.public, shape.callee.clone());
-        if prodlines::is_test_path(&caller.file) {
+        if files.read(&ctx.root, &node.file)?.wrapper(node).is_none()
+            || prodlines::is_test_path(&caller.file)
+        {
             continue;
         }
-        let at = files.read(&ctx.root, &caller.file)?;
+        files.read(&ctx.root, &caller.file)?;
+        let (Some(shape), Some(at)) = (files.held(&node.file, node), files.0.get(&caller.file))
+        else {
+            continue;
+        };
         if at.in_tests(caller.line) || !at.calls(&node.name, caller) {
             continue;
         }
+        let (public, callee) = (shape.public, &shape.callee);
         let why = if named.get(&node.name) != Some(&2) {
             Some("the tree names it beyond that call")
         } else if caller.file != node.file {
@@ -98,7 +101,7 @@ fn wrappers_in(ctx: &Ctx, graph: &Graph) -> Result<Measurement, String> {
         } else {
             None
         };
-        record(&mut read, (node, &caller.name, &callee), why);
+        record(&mut read, (node, &caller.name, callee), why);
     }
     Ok(read)
 }
@@ -213,6 +216,11 @@ impl Files {
             self.0.insert(file.to_string(), parsed);
         }
         Ok(&self.0[file])
+    }
+
+    /// The wrapper shape of `node` in a file already read.
+    fn held(&self, file: &str, node: &Node) -> Option<&Shape> {
+        self.0.get(file)?.wrapper(node)
     }
 }
 

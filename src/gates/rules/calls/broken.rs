@@ -21,7 +21,7 @@ struct Function {
 
 /// Each rule a function breaks (nothing it needs ends before its first listed call or comes with
 /// it), by its place in `calls`, with the function and that call's line. Tests are not read.
-pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<(usize, String, u32)>, String> {
+pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<Broken>, String> {
     let file = parse_rust(src)?;
     let mut found = Functions {
         aliases: Aliases::of(&file),
@@ -33,7 +33,8 @@ pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<(usize, String, u3
         found.visit_item(item);
     }
     let mut broken = Vec::new();
-    for Function { name, made } in &found.done {
+    for Function { name, made } in found.done {
+        let mut rules_broken = Vec::new();
         for (index, rule) in rules.iter().enumerate() {
             let Some(first) = made
                 .iter()
@@ -50,12 +51,18 @@ pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<(usize, String, u3
             if rule.after.as_ref().is_some_and(|after| !before(after))
                 || rule.with.as_ref().is_some_and(|other| !with(other))
             {
-                broken.push((index, name.clone(), first.line));
+                rules_broken.push((index, first.line));
             }
+        }
+        if !rules_broken.is_empty() {
+            broken.push((name, rules_broken));
         }
     }
     Ok(broken)
 }
+
+/// A function by its name, with each rule it breaks: the rule's index and the line of the call.
+pub(super) type Broken = (String, Vec<(usize, u32)>);
 
 struct Functions {
     aliases: Aliases,

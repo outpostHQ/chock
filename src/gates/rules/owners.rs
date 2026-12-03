@@ -2,6 +2,7 @@
 //! through `std::env::var` in two files drifts apart when one of them changes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use syn::visit::Visit;
 
@@ -52,7 +53,7 @@ fn patterns(owners: &[Owner]) -> Result<Vec<Pattern>, String> {
 }
 
 /// One read: the listed call by its place in `owners`, the value it reads, and the line.
-type Read = (usize, String, u32);
+type Read = (usize, Rc<str>, u32);
 
 /// Each read of a value through a listed call in production code. A value chock cannot name, such
 /// as a variable or a `format!`, is not a read.
@@ -76,9 +77,10 @@ impl Reads<'_> {
         let Some(value) = value else {
             return;
         };
+        let value: Rc<str> = value.into();
         for (index, pattern) in self.patterns.iter().enumerate() {
             if pattern.calls(callee) {
-                self.seen.push((index, value.clone(), line));
+                self.seen.push((index, Rc::clone(&value), line));
             }
         }
     }
@@ -129,7 +131,7 @@ fn shared(read: &[(String, Vec<Read>)], owners: &[Owner]) -> Vec<Finding> {
     for (shown, reads) in read {
         for (index, value, _) in reads {
             readers
-                .entry((*index, value.as_str()))
+                .entry((*index, &**value))
                 .or_default()
                 .insert(shown.as_str());
         }
@@ -137,7 +139,7 @@ fn shared(read: &[(String, Vec<Read>)], owners: &[Owner]) -> Vec<Finding> {
     let mut found = Vec::new();
     for (shown, reads) in read {
         for (index, value, line) in reads {
-            let files = &readers[&(*index, value.as_str())];
+            let files = &readers[&(*index, &**value)];
             if files.len() < 2 {
                 continue;
             }
@@ -180,7 +182,11 @@ mod tests {
             .iter()
             .map(|call| Pattern::of(call).unwrap())
             .collect();
-        reads(src, &patterns).unwrap()
+        let found = reads(src, &patterns).unwrap();
+        found
+            .into_iter()
+            .map(|(at, value, line)| (at, value.to_string(), line))
+            .collect()
     }
 
     #[test]
@@ -208,7 +214,7 @@ mod tests {
     #[test]
     fn each_read_of_a_value_two_files_read_is_found_and_names_the_files() {
         let owners = [owner("std::env::var"), owner(".lookup")];
-        let path = || "\"PATH\"".to_string();
+        let path = || Rc::from("\"PATH\"");
         let read = |shown: &str, reads: Vec<Read>| (shown.to_string(), reads);
         let files = [
             read(

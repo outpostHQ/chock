@@ -271,7 +271,7 @@ impl Node {
 /// The file's production items as nodes, each `impl` of a local type joined to the type.
 fn nodes(file: &syn::File, outside: &dyn Fn(&str) -> bool) -> Vec<Node> {
     let mut nodes = Vec::new();
-    let mut types = HashMap::new();
+    let mut types = Vec::new();
     let mut tests = Names::default();
     let mut impls = Vec::new();
     for item in &file.items {
@@ -285,10 +285,8 @@ fn nodes(file: &syn::File, outside: &dyn Fn(&str) -> bool) -> Vec<Node> {
             continue;
         }
         let node = node(item, &seen);
-        if is_type(item)
-            && let Some(name) = node.names.first()
-        {
-            types.insert(name.clone(), nodes.len());
+        if is_type(item) && !node.names.is_empty() {
+            types.push(nodes.len());
         }
         nodes.push(node);
     }
@@ -392,8 +390,15 @@ fn impl_method(member: &ImplItem) -> Option<String> {
 }
 
 /// Joins an `impl` to the local type it is for; an `impl` for any other type stays where it is.
-fn attach(nodes: &mut Vec<Node>, types: &HashMap<String, usize>, block: &ItemImpl) {
-    let index = if let Some(&index) = self_name(&block.self_ty).and_then(|name| types.get(&name)) {
+/// The last type of a name wins, as a later definition hides an earlier one.
+fn attach(nodes: &mut Vec<Node>, types: &[usize], block: &ItemImpl) {
+    let named = |name: String| {
+        let found = types.iter().rev().copied();
+        found
+            .into_iter()
+            .find(|&at| nodes[at].names.first() == Some(&name))
+    };
+    let index = if let Some(index) = self_name(&block.self_ty).and_then(named) {
         index
     } else {
         nodes.push(Node {

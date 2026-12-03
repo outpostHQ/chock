@@ -299,7 +299,7 @@ fn merge(member: &Function, others: &[&Function], sources: &BTreeMap<String, Str
         return "move the part they share into one function that each of them calls".to_string();
     };
     let pairs = leaves(member, sources).zip(leaves(exact, sources));
-    match pairs.and_then(|(left, right)| differs(&left, &right)) {
+    match (pairs.as_ref()).and_then(|(left, right)| differs(left, right)) {
         Some(pairs) if pairs.is_empty() => format!(
             "delete this copy and call `{}`; saves about {saves} line(s)",
             exact.name
@@ -312,7 +312,7 @@ fn merge(member: &Function, others: &[&Function], sources: &BTreeMap<String, Str
     }
 }
 
-fn named(pairs: &[(String, String)]) -> String {
+fn named(pairs: &[(&str, &str)]) -> String {
     let shown: Vec<String> = pairs
         .iter()
         .take(NAMED_PAIRS)
@@ -345,13 +345,13 @@ fn flatten(tokens: TokenStream, out: &mut Vec<String>) {
 
 /// Each distinct pair of names or values where two bodies of one form differ, in order of first
 /// use, or `None` where their leaves do not line up one to one.
-fn differs(left: &[String], right: &[String]) -> Option<Vec<(String, String)>> {
+fn differs<'a>(left: &'a [String], right: &'a [String]) -> Option<Vec<(&'a str, &'a str)>> {
     if left.len() != right.len() {
         return None;
     }
     let mut pairs = Vec::new();
     for (here, there) in left.iter().zip(right) {
-        let pair = (here.clone(), there.clone());
+        let pair = (here.as_str(), there.as_str());
         if here != there && !pairs.contains(&pair) {
             pairs.push(pair);
         }
@@ -1686,20 +1686,18 @@ mod tests {
     #[test]
     fn each_differing_pair_is_named_once_in_order_of_first_use() {
         let leaves = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let pair = |here: &str, there: &str| (here.to_string(), there.to_string());
-        assert_eq!(
-            differs(
-                &leaves(&["a", "x", "a", "y"]),
-                &leaves(&["b", "x", "b", "z"])
-            ),
-            Some(vec![pair("a", "b"), pair("y", "z")])
-        );
+        let (left, right) = (leaves(&["a", "x", "a", "y"]), leaves(&["b", "x", "b", "z"]));
+        assert_eq!(differs(&left, &right), Some(vec![("a", "b"), ("y", "z")]));
     }
 
     #[test]
     fn a_long_list_of_differences_names_the_first_four_and_counts_the_rest() {
-        let pairs: Vec<(String, String)> =
+        let owned: Vec<(String, String)> =
             (0..6).map(|n| (format!("a{n}"), format!("b{n}"))).collect();
+        let pairs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
         assert_eq!(
             named(&pairs),
             "a0 / b0, a1 / b1, a2 / b2, a3 / b3, and 2 more"

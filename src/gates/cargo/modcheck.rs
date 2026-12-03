@@ -161,31 +161,30 @@ fn walked(tree: &Tree, crates: &[String]) -> Result<Reach, String> {
         .collect();
 
     while let Some(site) = queue.pop_front() {
-        if !reach.reached.insert(site.path.clone()) {
+        let held = tree.0.get_key_value(site.path.as_str());
+        if !reach.reached.insert(site.path) {
             continue;
         }
-        let Some(src) = tree.get(&site.path) else {
+        let Some((path, Some(src))) = held else {
             continue;
         };
         if src.contains(WAIVER) {
             reach.waived.push(site.base);
             continue;
         }
-        let found = match reaches(src, &site.base, &beside(&site.path)) {
+        let found = match reaches(src, &site.base, &beside(path)) {
             Ok(found) => found,
             // Outside `src/` a file may be test input that never parses, as may an `include!`d
             // fragment; under `src/` the build would fail too.
-            Err(_)
-                if !project::is_crate_code(&site.path, crates) || pulled_in(tree, &site.path) =>
-            {
+            Err(_) if !project::is_crate_code(path, crates) || pulled_in(tree, path) => {
                 continue;
             }
-            Err(why) => return Err(format!("{}: {why}", site.path)),
+            Err(why) => return Err(format!("{path}: {why}")),
         };
         for (decl, reportable) in found.declarations() {
             let named = sites(tree, decl);
             if named.is_empty() && reportable {
-                reach.absent.push(absent(&site.path, decl));
+                reach.absent.push(absent(path, decl));
             }
             queue.extend(named);
         }

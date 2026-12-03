@@ -129,7 +129,6 @@ impl Watch {
                 .into_string()
                 .map_err(|_| "non-UTF-8 mutation progress filename")?;
             let (pid, instance) = journal_name(&name, &self.nonce)?;
-            seen.push(name.clone());
             if !self.files.contains_key(&name) {
                 self.admit(&entry.path(), &name)?;
             }
@@ -150,6 +149,7 @@ impl Watch {
                 }
             }
             journal.progress.check(self.started.elapsed())?;
+            seen.push(name);
         }
         if self.files.keys().any(|name| !seen.contains(name)) {
             return Err("mutation progress file was removed during execution".to_string());

@@ -83,9 +83,9 @@ struct Site {
 
 /// What one package's own sources say about features.
 #[derive(Debug, Default)]
-struct Read {
+struct Read<'t> {
     /// Each feature a `cfg` names, to the first line naming it in each file.
-    cfgs: BTreeMap<String, BTreeMap<String, u32>>,
+    cfgs: BTreeMap<String, BTreeMap<&'t str, u32>>,
     /// The `CARGO_FEATURE_…` variables this package's build script writes as literals.
     env: BTreeSet<String>,
 }
@@ -117,13 +117,13 @@ fn pulled_in(tree: &Tree, path: &str) -> bool {
 
 /// What each member's compiled sources say, in one pass over the tree. A crate file that does not
 /// parse stops the gate rather than leaving a feature looking unread.
-fn sources<'a>(
-    tree: &Tree,
+fn sources<'a, 't>(
+    tree: &'t Tree,
     members: &'a [(String, &'a Package)],
-) -> Result<BTreeMap<&'a str, Read>, String> {
+) -> Result<BTreeMap<&'a str, Read<'t>>, String> {
     let dirs = homes(tree);
     let mine: BTreeSet<&str> = members.iter().map(|(dir, _)| dir.as_str()).collect();
-    let mut reads: BTreeMap<&str, Read> = BTreeMap::new();
+    let mut reads: BTreeMap<&str, Read<'t>> = BTreeMap::new();
     for (path, src) in tree
         .iter()
         .filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext == "rs"))
@@ -143,8 +143,8 @@ fn sources<'a>(
         };
         for site in found {
             let seen = read.cfgs.entry(site.feature).or_default();
-            let first = seen.get(path).copied().unwrap_or(u32::MAX);
-            seen.insert(path.clone(), first.min(site.line));
+            let first = seen.get(path.as_str()).copied().unwrap_or(u32::MAX);
+            seen.insert(path.as_str(), first.min(site.line));
         }
         if script {
             read.env.extend(env_names(src));
@@ -183,7 +183,7 @@ fn compiled_by<'a>(
 
 /// Declared features that activate nothing and that nothing reaches. `default` and an optional
 /// dependency's implicit feature are exempt.
-fn unreferenced(package: &Package, read: &Read, manifest: &str) -> Vec<Finding> {
+fn unreferenced(package: &Package, read: &Read<'_>, manifest: &str) -> Vec<Finding> {
     let optional = package.optional();
     let reached = reached(package, read);
     package
@@ -205,7 +205,7 @@ fn unreferenced(package: &Package, read: &Read, manifest: &str) -> Vec<Finding> 
 
 /// The features something reaches: a `cfg`, another feature activating it, a target's
 /// `required-features`, or a build script reading its `CARGO_FEATURE_` variable.
-fn reached<'a>(package: &'a Package, read: &'a Read) -> BTreeSet<&'a str> {
+fn reached<'a>(package: &'a Package, read: &'a Read<'_>) -> BTreeSet<&'a str> {
     let listed = package
         .features
         .values()
@@ -241,7 +241,7 @@ fn env_name(feature: &str) -> String {
 
 /// `cfg`s naming a feature their package does not declare, so the code behind them never compiles.
 /// Reported once per file, at the first site.
-fn undeclared(package: &Package, read: &Read) -> Vec<Finding> {
+fn undeclared(package: &Package, read: &Read<'_>) -> Vec<Finding> {
     let declared = package.declares();
     read.cfgs
         .iter()
@@ -297,30 +297,32 @@ impl<'ast> Visit<'ast> for Cfgs {
 
 /// Every `feature = "…"` in one condition at any depth; one under `not` still counts as named.
 fn named(tokens: TokenStream, out: &mut Vec<Site>) {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
-    for window in trees.windows(3) {
-        let [
-            TokenTree::Ident(key),
-            TokenTree::Punct(eq),
-            TokenTree::Literal(value),
-        ] = window
-        else {
-            continue;
-        };
-        if key != "feature" || eq.as_char() != '=' {
-            continue;
-        }
-        if let syn::Lit::Str(text) = syn::Lit::new(value.clone()) {
-            out.push(Site {
-                feature: text.value(),
-                line: u32::try_from(value.span().start().line).unwrap_or(u32::MAX),
-            });
+    // Whether the tree before this one is `feature`, and whether the two before are `feature =`.
+    let mut after = (false, false);
+    for tree in tokens {
+        let follows = after.1;
+        let equals = matches!(&tree, TokenTree::Punct(eq) if eq.as_char() == '=');
+        after = (
+            matches!(&tree, TokenTree::Ident(key) if key == "feature"),
+            after.0 && equals,
+        );
+        match tree {
+            TokenTree::Literal(value) if follows => out.extend(site_of(value)),
+            TokenTree::Group(group) => named(group.stream(), out),
+            _ => {}
         }
     }
-    for tree in trees {
-        if let TokenTree::Group(group) = tree {
-            named(group.stream(), out);
-        }
+}
+
+/// The feature a string literal names, at its line; `None` for a literal of another kind.
+fn site_of(value: proc_macro2::Literal) -> Option<Site> {
+    let line = u32::try_from(value.span().start().line).unwrap_or(u32::MAX);
+    match syn::Lit::new(value) {
+        syn::Lit::Str(text) => Some(Site {
+            feature: text.value(),
+            line,
+        }),
+        _ => None,
     }
 }
 

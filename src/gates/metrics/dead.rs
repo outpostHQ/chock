@@ -1,6 +1,7 @@
 //! Private functions nothing in the tree names, counted across every crate at once.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use proc_macro2::TokenTree;
 use quote::ToTokens;
@@ -33,10 +34,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
 
 /// A definition is unreached when the tree names it no more often than it is defined, since each
 /// definition names itself once.
-fn unreached(
-    defined: &BTreeMap<String, Vec<(String, u32)>>,
-    named: &BTreeMap<String, u64>,
-) -> Vec<Finding> {
+fn unreached(defined: &Defined, named: &BTreeMap<String, u64>) -> Vec<Finding> {
     let mut found: Vec<Finding> = defined
         .iter()
         .filter(|(name, sites)| {
@@ -69,8 +67,12 @@ fn read_tree(ctx: &Ctx) -> Result<(Defined, BTreeMap<String, u64>), String> {
     let mut defined = Defined::new();
     let mut named = BTreeMap::new();
     for (shown, found) in crate::gates::metrics::prodlines::for_each_source(ctx, &read)? {
+        let shown: Rc<str> = shown.into();
         for (name, line) in found.defined {
-            defined.entry(name).or_default().push((shown.clone(), line));
+            defined
+                .entry(name)
+                .or_default()
+                .push((Rc::clone(&shown), line));
         }
         tally(&mut named, found.named);
     }
@@ -79,7 +81,7 @@ fn read_tree(ctx: &Ctx) -> Result<(Defined, BTreeMap<String, u64>), String> {
 }
 
 /// Where each name is defined: the file and the line of every site.
-type Defined = BTreeMap<String, Vec<(String, u32)>>;
+type Defined = BTreeMap<String, Vec<(Rc<str>, u32)>>;
 
 fn tally(into: &mut BTreeMap<String, u64>, from: BTreeMap<String, u64>) {
     for (name, count) in from {
@@ -539,13 +541,13 @@ mod tests {
         );
     }
 
-    fn sites(of: &[(&str, &str, u32)]) -> BTreeMap<String, Vec<(String, u32)>> {
-        let mut defined: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+    fn sites(of: &[(&str, &str, u32)]) -> Defined {
+        let mut defined = Defined::new();
         for (name, file, line) in of {
             defined
                 .entry((*name).to_string())
                 .or_default()
-                .push(((*file).to_string(), *line));
+                .push(((*file).into(), *line));
         }
         defined
     }

@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::project;
-use crate::run::baseline::{Keys, Series};
+use crate::run::baseline::Keys;
 use crate::run::report::Place;
-use crate::run::{Ctx, Gate, Group, Kind, Measurement};
+use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 use covers::Covers;
 use reasons::Kept;
 use tla::Unit;
@@ -55,11 +55,12 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let files = project::walked(&ctx.listing, &ctx.root, &entered, &named)?;
     let mut kept = Kept::read(&ctx.root)?;
     let mut covers = Covers::new(&ctx.root, &files);
-    let mut measured = Measurement::of(Series::new(), Vec::new());
+    let mut details = Details::new();
     for path in files {
         let shown = project::relative(&ctx.root, &path);
-        unkept(&mut measured, (&mut kept, &mut covers), &path, &shown)?;
+        unkept(&mut details, (&mut kept, &mut covers), &path, &shown)?;
     }
+    let mut measured = Measurement::of_places(details);
     measured.faults = kept.unused();
     Ok(measured)
 }
@@ -67,7 +68,7 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
 /// Counts each step of one file that no entry and no cover keeps, with its place, under
 /// `{file}#{word}`. The place of a Rust escape says why no cover keeps it.
 fn unkept(
-    measured: &mut Measurement,
+    details: &mut Details,
     (kept, covers): (&mut Kept, &mut Covers<'_>),
     path: &Path,
     shown: &str,
@@ -93,10 +94,7 @@ fn unkept(
             }
         }
         let key = format!("{shown}#{word}");
-        let places = &mut measured.details.entry(key.clone()).or_default().places;
-        places.push(place);
-        let count = u64::try_from(places.len()).unwrap_or(u64::MAX);
-        measured.series.set(&key, count);
+        details.entry(key).or_default().places.push(place);
     }
     Ok(())
 }
@@ -147,6 +145,7 @@ fn assumed(text: &str) -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::baseline::Series;
     use crate::run::report::Finding;
 
     const BARE: &str = "no `// checked: <crate> <test>` right above it";

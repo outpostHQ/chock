@@ -95,13 +95,11 @@ fn keep_over_bar(scored: Vec<Function>, series: &mut Series, details: &mut Detai
         }
         let key = format!("{}#{}", found.file, found.name);
         // Two functions under one key: the detail goes with the number kept, the worse one.
-        if series
-            .get(&key)
-            .is_none_or(|held| u64::from(found.score) > held)
-        {
-            details.insert(key.clone(), detail(&found));
-        }
+        let worse = (series.get(&key)).is_none_or(|held| u64::from(found.score) > held);
         keep_worst(series, &key, u64::from(found.score));
+        if worse {
+            details.insert(key, detail(&found));
+        }
     }
 }
 
