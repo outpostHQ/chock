@@ -12,14 +12,17 @@ const RECORDER: &str = "outpost";
 const TOOL: &str = "chock";
 const KIND: &str = "gate";
 
-/// Records a run's exit code through `outpost`. Best effort: the verdict is already reported, so a
-/// missing or refusing recorder changes nothing.
+/// Records a run's exit code through `outpost`. The verdict is already reported, so a recorder that
+/// refuses changes nothing, and one that cannot start is only told.
+#[expect(clippy::print_stderr, reason = "the run tells the user on stderr")]
 pub fn record(root: &Path, command: &str, code: u8) {
     let Some(argv) = argv(Tree::of(root), command, code) else {
         return;
     };
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let _ = exec::run(RECORDER, &words, root);
+    if let Err(why) = exec::run(RECORDER, &words, root) {
+        eprintln!("chock: {RECORDER} did not record the verdict: {why}");
+    }
 }
 
 /// Whether a tree records verdicts: whether it holds the `REPOSITORY` directory.
@@ -35,7 +38,7 @@ impl Tree {
     /// The tree at `root`.
     #[must_use]
     pub fn of(root: &Path) -> Self {
-        if root.join(REPOSITORY).is_dir() {
+        if crate::project::descends_into(&root.join(REPOSITORY)) {
             Self::Recording
         } else {
             Self::Plain

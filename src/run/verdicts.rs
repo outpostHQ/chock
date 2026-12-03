@@ -344,15 +344,13 @@ fn file_of(root: &Path, gate: &str) -> std::path::PathBuf {
     root.join(store(root)).join(format!("{gate}.json"))
 }
 
-/// Writes a staged file and renames it over the gate's verdicts, so a crash never leaves it cut.
+/// Writes the gate's verdicts whole, so a crash never leaves them cut. The temporary file is named
+/// for this process, since another worktree's run may write the same gate at once.
 fn write(root: &Path, gate: &str, kept: &[Kept]) -> Option<()> {
     let file = file_of(root, gate);
     std::fs::create_dir_all(file.parent()?).ok()?;
     let text = serde_json::to_string(kept).ok()?;
-    // Named for this process, since another worktree's run may write the same gate at once.
-    let staged = file.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&staged, text).ok()?;
-    std::fs::rename(&staged, &file).ok()
+    crate::project::document::write(&file, &text).ok()
 }
 
 /// The directory of this tree's verdicts: in git's common directory where git holds the tree, so

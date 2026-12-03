@@ -339,16 +339,18 @@ fn too_deep(path: &str, src: &str, rules: &Rules) -> Vec<Finding> {
 /// Where each hook firing is recorded, so `doctor` can tell a silent hook from a clean tree.
 pub const HEARTBEAT: &str = ".chock/last-edit";
 
-/// Records a firing, best effort. The file holds the time, since rewriting an empty file leaves its
-/// mtime alone.
+/// Records a firing, whole or not at all, and says a failure. The file holds the time, since
+/// rewriting an empty file leaves its mtime alone.
+#[expect(clippy::print_stderr, reason = "the hook tells the user on stderr")]
 pub fn note_firing(root: &std::path::Path) {
-    let path = root.join(HEARTBEAT);
-    if let Some(dir) = path.parent()
-        && std::fs::create_dir_all(dir).is_err()
-    {
-        return;
+    let now = firing_at(std::time::SystemTime::now());
+    let written = std::path::absolute(root.join(HEARTBEAT)).and_then(|path| {
+        let made = path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        made.and_then(|()| crate::project::document::write(&path, &now))
+    });
+    if let Err(why) = written {
+        eprintln!("chock: cannot write {HEARTBEAT}: {why}");
     }
-    let _ = std::fs::write(&path, firing_at(std::time::SystemTime::now()));
 }
 
 /// The firing time, as seconds since the epoch.

@@ -161,8 +161,12 @@ fn staged(path: &Path, contents: &str) -> std::io::Result<()> {
     let temp = beside.join(format!(".{name}.{}.tmp", std::process::id()));
     std::fs::write(&temp, contents)?;
     // The caller never learns the temporary's name, so a failed rename removes it here.
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
+    std::fs::rename(&temp, path).map_err(|failed| match std::fs::remove_file(&temp) {
+        Ok(()) => failed,
+        Err(left) => {
+            let shown = temp.display();
+            std::io::Error::new(failed.kind(), format!("{failed}; {shown} stays: {left}"))
+        }
     })
 }
 

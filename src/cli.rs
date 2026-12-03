@@ -2,9 +2,9 @@
 
 mod args;
 mod around;
+mod edited;
 mod keys;
 mod tree;
-use args::split_json;
 pub use args::{Command, parse};
 
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use crate::project::{
     vcs,
 };
 use crate::run::baseline::{Baseline, Keep};
-use crate::run::report::{Format, Leaves, Rows, Run, Verdict};
+use crate::run::report::{Format, Leaves, Rows, Run};
 use crate::run::{self, Ctx, Host, Pace};
 use crate::setup::{doctor, init, pins};
 
@@ -111,7 +111,7 @@ pub fn dispatch(args: &[&str]) -> ExitCode {
         Command::Survey { json } => run_survey(json),
         Command::Message(file) => check_message(file),
         Command::Hook(args) => run_hook(args),
-        Command::Edited(rest) => run_edited(rest),
+        Command::Edited(rest) => edited::run_edited(rest),
         Command::Tree(name, rest) => tree::reads(name, rest),
         Command::Init(rest) => init::run(rest),
         Command::Print(text) => {
@@ -122,11 +122,20 @@ pub fn dispatch(args: &[&str]) -> ExitCode {
     }
 }
 
-/// Ignores a closed pipe, as in `chock gates --json | head`, where `println!` would panic.
+/// Ignores a closed pipe, as in `chock gates --json | head`, where `println!` would panic, and
+/// says any other failure to write.
+#[expect(
+    clippy::print_stderr,
+    reason = "the output itself could not be written"
+)]
 fn emit(text: &str) {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    if let Err(why) = out.write_all(text.as_bytes()).and_then(|()| out.flush())
+        && why.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("chock: cannot write the output: {why}");
+    }
 }
 
 /// The problem, then the lines of the command it came from; all of the usage when none was given.
@@ -903,94 +912,6 @@ fn run_doctor(format: Format) -> ExitCode {
         emit(&doctor::render(&rows));
     }
     ExitCode::from(doctor::verdict(&rows).code())
-}
-
-/// Checks single files for an edit hook. No baseline and no build: each rule reads only the file.
-fn run_edited(args: &[&str]) -> ExitCode {
-    let (rest, format) = split_json(args);
-    let paths = match named(&rest) {
-        Ok(paths) if paths.is_empty() => return ExitCode::SUCCESS,
-        Ok(paths) => paths,
-        Err(code) => return code,
-    };
-    let caller = if rest.first() == Some(&"--hook") {
-        Caller::EditorHook
-    } else {
-        Caller::Person
-    };
-    let mut found = Vec::new();
-    for path in &paths {
-        let root = crate::edited::project_of(path);
-        // A hook skips a file outside an adopted project; a call by hand checks it.
-        if caller == Caller::EditorHook && !root.as_deref().is_some_and(crate::edited::adopted) {
-            continue;
-        }
-        // Record each firing, so `doctor` can tell "never fired" from "found nothing".
-        if let Some(root) = root.as_deref().filter(|root| crate::edited::adopted(root)) {
-            crate::edited::note_firing(root);
-        }
-        let rules = crate::edited::rules_for(root.as_deref(), path);
-        // Bytes that are not text, such as a font, hold nothing a rule reads, as in the gates.
-        match crate::gates::source::readable(std::path::Path::new(path), path) {
-            Ok(src) => found.extend(
-                src.iter()
-                    .flat_map(|src| crate::edited::faults(path, src, &rules)),
-            ),
-            // A file the hook named and chock cannot open is the hook's problem, not the file's.
-            Err(why) => return cannot_run(&format!("cannot read {why}")),
-        }
-    }
-    answered(&found, format, caller)
-}
-
-/// Who called `chock edited`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Caller {
-    /// The editor's hook, which reads only stderr and exit code 2.
-    EditorHook,
-    /// A person, or a script that reads stdout.
-    Person,
-}
-
-/// A hook's findings go to stderr with exit 2, the only output Claude Code gives the model.
-#[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
-fn answered(found: &[crate::run::report::Finding], format: Format, caller: Caller) -> ExitCode {
-    if format == Format::Json {
-        let report = crate::run::report::Run::new(VERSION, vec![crate::edited::report(found)]);
-        emit(&format!("{}\n", report.render_json()));
-    } else if caller == Caller::EditorHook && !found.is_empty() {
-        eprint!("{}", crate::edited::told(found));
-        return ExitCode::from(2);
-    } else {
-        emit(&crate::edited::told(found));
-    }
-    if found.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(Verdict::Tripped.code())
-    }
-}
-
-/// The files to read. `--hook` reads the editor's tool JSON from stdin, so a hook needs no `jq`.
-fn named(rest: &[&str]) -> Result<Vec<String>, ExitCode> {
-    if rest.first() != Some(&"--hook") {
-        return match rest {
-            [] => Err(usage(
-                "edited takes one or more paths, or --hook",
-                Some("edited"),
-            )),
-            paths => Ok(paths.iter().map(|p| (*p).to_string()).collect()),
-        };
-    }
-    let mut tool_json = String::new();
-    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut tool_json).is_err() {
-        return Err(cannot_run("cannot read the hook's JSON from stdin"));
-    }
-    // A write chock has no rule for is not a failure of the write; a hook that named no file is.
-    match crate::edited::edited_path(&tool_json) {
-        Ok(path) => Ok(path.into_iter().collect()),
-        Err(why) => Err(cannot_run(&why)),
-    }
 }
 
 #[cfg(test)]

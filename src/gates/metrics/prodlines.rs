@@ -254,7 +254,7 @@ fn names_test(tokens: &proc_macro2::TokenStream) -> bool {
     while let Some(tree) = rest.next() {
         let named = match tree {
             TokenTree::Ident(id) if id == "not" => {
-                let _ = rest.next();
+                rest.next();
                 false
             }
             TokenTree::Ident(id) => id == "test",
@@ -341,7 +341,7 @@ pub(crate) fn module_dir(file: &Path) -> Option<PathBuf> {
         return (root && in_src).then(|| parent.to_path_buf());
     }
     let beside = file.with_extension("");
-    beside.is_dir().then_some(beside)
+    crate::project::descends_into(&beside).then_some(beside)
 }
 
 /// Directories holding no production Rust: the tree-wide skip and fixture lists, `tests`, and every
