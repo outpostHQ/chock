@@ -328,14 +328,11 @@ fn named(tokens: TokenStream, out: &mut Vec<Site>) {
 fn gated(tokens: TokenStream, out: &mut Vec<Site>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, tree) in trees.iter().enumerate() {
-        match tree {
-            TokenTree::Ident(name) if name == "cfg" || name == "cfg_attr" => {
-                if let Some(condition) = condition(&trees, at) {
-                    named(condition, out);
-                }
-            }
-            TokenTree::Group(group) => gated(group.stream(), out),
-            _ => {}
+        let cfg = matches!(tree, TokenTree::Ident(name) if name == "cfg" || name == "cfg_attr");
+        if let TokenTree::Group(group) = tree {
+            gated(group.stream(), out);
+        } else if cfg && let Some(condition) = condition(&trees, at) {
+            named(condition, out);
         }
     }
 }
@@ -367,17 +364,13 @@ fn env_names(src: &str) -> BTreeSet<String> {
 
 fn literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
     for tree in tokens {
-        match tree {
-            TokenTree::Literal(value) => {
-                if let syn::Lit::Str(text) = syn::Lit::new(value) {
-                    let text = text.value();
-                    if text.starts_with(ENV_PREFIX) {
-                        out.insert(text);
-                    }
-                }
-            }
-            TokenTree::Group(group) => literals(group.stream(), out),
-            _ => {}
+        if let TokenTree::Group(group) = &tree {
+            literals(group.stream(), out);
+        } else if let TokenTree::Literal(value) = tree
+            && let syn::Lit::Str(text) = syn::Lit::new(value)
+            && text.value().starts_with(ENV_PREFIX)
+        {
+            out.insert(text.value());
         }
     }
 }

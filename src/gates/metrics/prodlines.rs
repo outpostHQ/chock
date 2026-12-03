@@ -252,21 +252,17 @@ pub(crate) fn is_test_gate(attr: &Attribute) -> bool {
 fn names_test(tokens: &proc_macro2::TokenStream) -> bool {
     let mut rest = tokens.clone().into_iter();
     while let Some(tree) = rest.next() {
-        match tree {
+        let named = match tree {
             TokenTree::Ident(id) if id == "not" => {
                 let _ = rest.next();
+                false
             }
-            TokenTree::Ident(id) => {
-                if id == "test" {
-                    return true;
-                }
-            }
-            TokenTree::Group(group) => {
-                if names_test(&group.stream()) {
-                    return true;
-                }
-            }
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            TokenTree::Ident(id) => id == "test",
+            TokenTree::Group(group) => names_test(&group.stream()),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+        };
+        if named {
+            return true;
         }
     }
     false

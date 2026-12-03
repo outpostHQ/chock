@@ -118,13 +118,10 @@ pub(super) fn unquoted(literal: &str) -> String {
 pub(super) fn arguments(tokens: TokenStream) -> Vec<TokenStream> {
     let mut out = vec![TokenStream::new()];
     for tree in tokens {
-        match &tree {
-            TokenTree::Punct(punct) if punct.as_char() == ',' => out.push(TokenStream::new()),
-            _ => {
-                if let Some(last) = out.last_mut() {
-                    last.extend(std::iter::once(tree));
-                }
-            }
+        if matches!(&tree, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            out.push(TokenStream::new());
+        } else if let Some(last) = out.last_mut() {
+            last.extend(std::iter::once(tree));
         }
     }
     out.into_iter().filter(|arm| !arm.is_empty()).collect()

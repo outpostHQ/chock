@@ -844,7 +844,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 112199
+      "total": 112183
     },
     "manifest": {},
     "measures": {
@@ -1080,14 +1080,7 @@
       "src/setup/init/install.rs#bool_expr_negate": 1,
       "src/slop.rs#match_guard_value": 1
     },
-    "nesting": {
-      "src/gates/cargo/features.rs#gated": 1,
-      "src/gates/cargo/features.rs#literals": 2,
-      "src/gates/cargo/profile.rs#inline": 1,
-      "src/gates/metrics/prodlines.rs#names_test": 1,
-      "src/gates/source/testonly.rs#arguments": 1,
-      "src/project/mod.rs#walk": 1
-    },
+    "nesting": {},
     "owners": {},
     "padding": {
       "src/gates/cargo/profile.rs#free_wins": 1,

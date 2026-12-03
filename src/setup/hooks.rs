@@ -118,14 +118,12 @@ pub fn wired() -> [(&'static str, String); 3] {
 /// The stub file for git before 2.54, which cannot declare hooks: one line delegating to chock.
 #[must_use]
 pub fn stub(name: &str) -> String {
-    let args = match name {
-        // git passes `commit-msg` the message file.
-        "commit-msg" => " \"$1\"",
-        _ => "",
-    };
+    // git passes `commit-msg` the message file.
+    let args = if name == "commit-msg" { " \"$1\"" } else { "" };
+    let note =
+        "Written by chock. Every rule lives in chock itself, so this line is all there is to keep.";
     format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\n# Written by chock. Every rule lives in chock \
-         itself, so this line is all there is to keep.\nexec {}{args}\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\n# {note}\nexec {}{args}\n",
         command(name)
     )
 }

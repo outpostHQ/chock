@@ -411,9 +411,9 @@ pub fn walk(
                 .into_owned();
             if descends_into(&path) {
                 let shown = relative(root, &path);
-                if enter(&name) && !held_apart(&path, &shown) && !ignored.holds(&shown, &name) {
-                    stack.push(path);
-                }
+                let entered =
+                    enter(&name) && !held_apart(&path, &shown) && !ignored.holds(&shown, &name);
+                stack.extend(entered.then_some(path));
             } else if keep(&name, &path) {
                 found.push(path);
             }

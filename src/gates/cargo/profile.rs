@@ -130,28 +130,30 @@ fn release_profile(doc: &Doc, sources: &Sources, review: &mut Review) {
     advisories(doc, review);
 }
 
-/// The three settings that cost only compile time. Advisory, since most projects would trip them.
+/// The three settings that cost only compile time, and what a release build loses without each.
+const FREE_WINS: [(&str, &str); 3] = [
+    (
+        "strip",
+        "release builds keep their symbol table, which the binary does not need to run: `strip = true` drops it",
+    ),
+    (
+        "lto",
+        "release builds optimise each unit in isolation: `lto = true` lets the linker drop code nothing reaches",
+    ),
+    (
+        "codegen-units",
+        "release builds are split across 16 codegen units, which hides optimisations from each other: `codegen-units = 1` restores them",
+    ),
+];
+
+/// Advises each of `FREE_WINS` that the profile lacks. Advisory, since most projects would trip it.
 fn free_wins(doc: &Doc, review: &mut Review) {
-    if !strips(doc) {
-        review.note(about(
-            doc,
-            "strip",
-            "release builds keep their symbol table, which the binary does not need to run: `strip = true` drops it",
-        ));
-    }
-    if !linked_whole(doc) {
-        review.note(about(
-            doc,
-            "lto",
-            "release builds optimise each unit in isolation: `lto = true` lets the linker drop code nothing reaches",
-        ));
-    }
-    if doc.get(&under(RELEASE, "codegen-units")) != Some(&Value::Int(1)) {
-        review.note(about(
-            doc,
-            "codegen-units",
-            "release builds are split across 16 codegen units, which hides optimisations from each other: `codegen-units = 1` restores them",
-        ));
+    let one_unit = doc.get(&under(RELEASE, "codegen-units")) == Some(&Value::Int(1));
+    let held = [strips(doc), linked_whole(doc), one_unit];
+    for (held, (key, why)) in held.into_iter().zip(FREE_WINS) {
+        if !held {
+            review.note(about(doc, key, why));
+        }
     }
 }
 
@@ -911,9 +913,7 @@ impl Toml<'_> {
                 Some(b',') => self.bump(),
                 Some(_) => {
                     let (key, value, line) = self.entry()?;
-                    if let Some(key) = key {
-                        entries.push((key, value, line));
-                    }
+                    entries.extend(key.map(|key| (key, value, line)));
                 }
             }
         }
