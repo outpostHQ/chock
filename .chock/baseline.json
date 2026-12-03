@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/outpostHQ/chock/main/schema/baseline-v1.json",
   "version": 1,
-  "chock": "0.23.0",
+  "chock": "0.24.0",
   "gates": {
     "admits": {},
     "assertions": {
@@ -845,7 +845,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 112192
+      "total": 112194
     },
     "manifest": {},
     "measures": {

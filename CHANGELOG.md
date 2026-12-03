@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-03
+
 - **`chock lsp` warns while you type.** The editor sends the whole text of a file at each change,
   and chock finds the copies of that text, not of the file on the disk. The server reads the tree
   once and again after each save, so an answer takes about 70 ms on a tree of 108,000 lines. An
