@@ -628,6 +628,7 @@ fn captured_kept(
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writing = std::sync::Arc::clone(&tail);
     std::thread::spawn(move || {
+        // outpost: ignore[discarded-result] the receiver stops waiting only at its timeout.
         let _ = tx.send(read_capped(pipe, cap, keep, &writing));
     });
     Capture { reading: rx, tail }

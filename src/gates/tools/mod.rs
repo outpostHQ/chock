@@ -920,8 +920,8 @@ mod tests {
     fn a_rustc_shaped_span_becomes_a_navigable_finding() {
         let text = "warning: length comparison to zero\n  --> /w/proj/src/a.rs:7:8\n";
         let found = spans(text, root());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].render(), "src/a.rs:7: length comparison to zero");
+        let said = Finding::rendered(&found);
+        assert_eq!(said, ["src/a.rs:7: length comparison to zero"]);
     }
 
     /// Real cargo-deny 0.20.2 output.
@@ -1362,40 +1362,23 @@ mod tests {
         assert_eq!(series.get("src/a.rs#teh"), Some(1));
     }
 
-    /// Per word, so fixing one of two misspellings in a file lowers the count.
+    /// Per word and per place: two words count apart, so fixing one lowers the count; one word
+    /// twice counts twice; and a line of another shape is skipped rather than failing the gate.
     #[test]
-    fn two_words_misspelled_in_one_file_are_counted_apart() {
-        let out = concat!(
-            r#"{"type":"typo","path":"a.rs","line_num":1,"typo":"teh","corrections":["the"]}"#,
-            "\n",
-            r#"{"type":"typo","path":"a.rs","line_num":9,"typo":"adn","corrections":["and"]}"#
-        );
-        let series = read_typos(&ran(out, Some(2))).unwrap();
-        assert_eq!(series.get("a.rs#teh"), Some(1));
-        assert_eq!(series.get("a.rs#adn"), Some(1));
-    }
-
-    #[test]
-    fn one_word_misspelled_twice_in_a_file_counts_twice() {
-        let out = concat!(
-            r#"{"type":"typo","path":"a.rs","line_num":1,"typo":"teh","corrections":["the"]}"#,
-            "\n",
-            r#"{"type":"typo","path":"a.rs","line_num":40,"typo":"teh","corrections":["the"]}"#
-        );
-        let series = read_typos(&ran(out, Some(2))).unwrap();
-        assert_eq!(series.get("a.rs#teh"), Some(2));
-    }
-
-    #[test]
-    fn a_line_of_another_shape_is_skipped_rather_than_failing_the_gate() {
-        let out = concat!(
-            r#"{"type":"error","message":"could not read a file"}"#,
-            "\n",
-            r#"{"type":"typo","path":"a.rs","line_num":1,"typo":"teh","corrections":["the"]}"#
-        );
-        let series = read_typos(&ran(out, Some(2))).unwrap();
-        assert_eq!(series.get("a.rs#teh"), Some(1));
-        assert_eq!(series.len(), 1);
+    fn each_misspelling_counts_and_a_line_of_another_shape_is_skipped() {
+        const WORD: &str = r#"{"type":"typo","path":"a.rs","line_num":1,"typo":"teh"}"#;
+        const OTHER_WORD: &str = r#"{"type":"typo","path":"a.rs","line_num":9,"typo":"adn"}"#;
+        const WORD_AGAIN: &str = r#"{"type":"typo","path":"a.rs","line_num":40,"typo":"teh"}"#;
+        const OTHER_SHAPE: &str = r#"{"type":"error","message":"could not read a file"}"#;
+        let cases = [
+            ([WORD, OTHER_WORD], vec![("a.rs#adn", 1), ("a.rs#teh", 1)]),
+            ([WORD, WORD_AGAIN], vec![("a.rs#teh", 2)]),
+            ([OTHER_SHAPE, WORD], vec![("a.rs#teh", 1)]),
+        ];
+        for (lines, counted) in cases {
+            let series = read_typos(&ran(&lines.join("\n"), Some(2))).unwrap();
+            assert_eq!(crate::testdir::rows(&series), counted, "{lines:?}");
+        }
     }
 
     #[test]

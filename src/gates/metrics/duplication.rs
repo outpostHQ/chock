@@ -1495,48 +1495,65 @@ mod tests {
         assert!(!is_fixture("src/gates/duplication.rs"));
     }
 
+    /// Each member of a family of copies counts how many others share its body. Two functions of
+    /// one name in a file keep the worst count; a file the walk passes over hides no file after it.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn the_series_gives_every_member_of_a_family_how_many_others_share_its_body() {
-        let copies: Vec<String> = ["one", "two", "three"]
-            .iter()
-            .map(|name| wide(name, "out", "3", ""))
-            .collect();
-        let dir = tree(
-            "duplication-family",
-            &[
-                ("src/a.rs", copies[0].as_str()),
-                ("src/b.rs", copies[1].as_str()),
-                ("src/c.rs", copies[2].as_str()),
-            ],
-        );
-        let series = measured(&dir).unwrap();
-        assert_eq!(series.get("src/a.rs#one"), Some(2));
-        assert_eq!(series.get("src/b.rs#two"), Some(2));
-        assert_eq!(series.get("src/c.rs#three"), Some(2));
-        assert_eq!(series.len(), 3);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn two_functions_of_the_same_name_in_one_file_keep_the_worst_duplication() {
+        let body = |name: &str| wide(name, "out", "3", "");
         let shared = format!(
             "struct A; impl A {{ {} }} struct B; impl B {{ {} }}",
-            wide("parse", "out", "3", ""),
+            body("parse"),
             other("parse")
         );
-        let dir = tree(
-            "duplication-same-name",
-            &[
-                ("src/a.rs", shared.as_str()),
-                ("src/b.rs", &wide("copy", "out", "3", "")),
-                ("src/c.rs", &wide("again", "out", "3", "")),
-                ("src/d.rs", &other("twin")),
-            ],
-        );
-        let series = measured(&dir).unwrap();
-        assert_eq!(series.get("src/a.rs#parse"), Some(2));
-        assert_eq!(series.get("src/d.rs#twin"), Some(1));
+        let cases = [
+            (
+                "duplication-family",
+                vec![
+                    ("src/a.rs", body("one")),
+                    ("src/b.rs", body("two")),
+                    ("src/c.rs", body("three")),
+                ],
+                vec![
+                    ("src/a.rs#one", 2),
+                    ("src/b.rs#two", 2),
+                    ("src/c.rs#three", 2),
+                ],
+            ),
+            (
+                "duplication-same-name",
+                vec![
+                    ("src/a.rs", shared),
+                    ("src/b.rs", body("copy")),
+                    ("src/c.rs", body("again")),
+                    ("src/d.rs", other("twin")),
+                ],
+                vec![
+                    ("src/a.rs#parse", 2),
+                    ("src/b.rs#copy", 2),
+                    ("src/c.rs#again", 2),
+                    ("src/d.rs#twin", 1),
+                ],
+            ),
+            (
+                "duplication-skip-order",
+                vec![
+                    ("src/fixtures/copy.rs", body("one")),
+                    ("src/gated.rs", format!("#![cfg(test)]\n{}", body("one"))),
+                    ("src/one.rs", body("one")),
+                    ("src/two.rs", wide("two", "kept", "3", "")),
+                ],
+                vec![("src/one.rs#one", 1), ("src/two.rs#two", 1)],
+            ),
+        ];
+        for (name, files, counted) in cases {
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(at, text)| (*at, text.as_str()))
+                .collect();
+            let series = measured(&tree(name, &files)).unwrap();
+            assert_eq!(crate::testdir::rows(&series), counted, "{name}");
+        }
     }
 
     #[test]
@@ -1561,27 +1578,6 @@ mod tests {
             ],
         );
         assert_eq!(measured(&dir).unwrap(), Series::new());
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_the_walk_passes_over_leaves_the_files_sorted_after_it_to_be_read() {
-        let body = wide("one", "out", "3", "");
-        let twin = wide("two", "kept", "3", "");
-        let dir = tree(
-            "duplication-skip-order",
-            &[
-                ("src/fixtures/copy.rs", body.as_str()),
-                ("src/gated.rs", &format!("#![cfg(test)]\n{body}")),
-                ("src/one.rs", body.as_str()),
-                ("src/two.rs", twin.as_str()),
-            ],
-        );
-        let series = measured(&dir).unwrap();
-        assert_eq!(series.get("src/one.rs#one"), Some(1));
-        assert_eq!(series.get("src/two.rs#two"), Some(1));
-        assert_eq!(series.get("src/fixtures/copy.rs#one"), None);
-        assert_eq!(series.get("src/gated.rs#one"), None);
     }
 
     #[test]

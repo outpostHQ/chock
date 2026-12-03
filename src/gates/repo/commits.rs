@@ -305,8 +305,8 @@ mod tests {
             ["abcdef12: a trailer credits a tool; the person who decided is the author"]
         );
         assert_eq!(
-            rendered("Fix the walk\n\n🤖 Generated with something").len(),
-            1
+            rendered("Fix the walk\n\n🤖 Generated with something"),
+            ["abcdef12: a trailer credits a tool; the person who decided is the author"]
         );
     }
 

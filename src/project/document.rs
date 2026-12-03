@@ -159,7 +159,13 @@ fn staged(path: &Path, contents: &str) -> std::io::Result<()> {
         .unwrap_or("document");
     // The pid keeps two chock runs in one tree from writing the same temporary file.
     let temp = beside.join(format!(".{name}.{}.tmp", std::process::id()));
+    // outpost: ignore[fs-write-not-atomic] the temporary is synced, then renamed over the target.
     std::fs::write(&temp, contents)?;
+    // Synced before the rename: after a power loss the target is the old file or the new one.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&temp)?
+        .sync_all()?;
     // The caller never learns the temporary's name, so a failed rename removes it here.
     std::fs::rename(&temp, path).map_err(|failed| match std::fs::remove_file(&temp) {
         Ok(()) => failed,

@@ -559,6 +559,17 @@ mod tests {
             .collect()
     }
 
+    /// What `STACKED` says of the two allows at `line`.
+    fn stacked(line: u32) -> String {
+        format!("src/lib.rs:{line}: {STACKED}: 2 allow attributes stack 2 suppressions on one item")
+    }
+
+    /// What `DISABLED_TLS` says of the builder call at `line`.
+    fn tls(line: u32) -> String {
+        let why = "reqwest client builder disables TLS certificate verification";
+        format!("src/lib.rs:{line}: {DISABLED_TLS}: {why}")
+    }
+
     fn only_rule(rule: &str, src: &str) -> Vec<String> {
         faults("src/lib.rs", src)
             .unwrap()
@@ -644,7 +655,9 @@ mod tests {
             "#[cfg(not(test))]\nmod m {\n    #![allow(dead_code)]\n}\n",
             "#[cfg(test = \"yes\")]\nmod m {\n    #![allow(dead_code)]\n}\n",
         ] {
-            assert_eq!(only_rule(CRATE_LEVEL, shipped).len(), 1, "{shipped}");
+            let said =
+                "src/lib.rs:3: crate_level_allow: #![allow(dead_code)] covers the whole module `m`";
+            assert_eq!(only_rule(CRATE_LEVEL, shipped), [said], "{shipped}");
         }
     }
 
@@ -787,7 +800,7 @@ mod tests {
             "#[allow(a)]\n/* /* nested */ */\n#[allow(b)]\nfn f() {}\n",
             "#[allow(a)]\n/// why\n#[allow(b)]\nfn f() {}\n",
         ] {
-            assert_eq!(only_rule(STACKED, joined).len(), 1, "{joined}");
+            assert_eq!(only_rule(STACKED, joined), [stacked(1)], "{joined}");
         }
     }
 
@@ -814,14 +827,8 @@ mod tests {
 
     #[test]
     fn a_stack_on_a_struct_field_is_found_the_same_way_as_one_on_a_function() {
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "struct S {\n    #[allow(a)]\n    #[allow(b)]\n    field: u8,\n}\n"
-            )
-            .len(),
-            1
-        );
+        let src = "struct S {\n    #[allow(a)]\n    #[allow(b)]\n    field: u8,\n}\n";
+        assert_eq!(only_rule(STACKED, src), [stacked(2)]);
     }
 
     #[test]
@@ -870,7 +877,7 @@ mod tests {
             "use reqwest::Client as Http;\nfn c() {\n    let _ = Http::builder().danger_accept_invalid_certs(true);\n}\n",
             "use reqwest as http;\nfn c() {\n    let _ = http::Client::builder().danger_accept_invalid_certs(true);\n}\n",
         ] {
-            assert_eq!(only_rule(DISABLED_TLS, imported).len(), 1, "{imported}");
+            assert_eq!(only_rule(DISABLED_TLS, imported), [tls(3)], "{imported}");
         }
     }
 
@@ -878,7 +885,7 @@ mod tests {
     fn a_builder_call_reached_through_a_longer_chain_is_still_the_same_builder() {
         let src = "fn c() {\n    let _ = reqwest::Client::builder()\n        .timeout(t)\n        \
                    .danger_accept_invalid_certs(true);\n}\n";
-        assert_eq!(only_rule(DISABLED_TLS, src).len(), 1);
+        assert_eq!(only_rule(DISABLED_TLS, src), [tls(4)]);
     }
 
     #[test]
@@ -1057,7 +1064,11 @@ mod tests {
     fn a_shell_interpolation_inside_a_test_is_still_reported() {
         let src = "#[cfg(test)]\nmod tests {\n    fn run(n: &str) {\n        let _ = \
                    std::process::Command::new(\"sh\").arg(\"-c\").arg(format!(\"ls {n}\"));\n    }\n}\n";
-        assert_eq!(only_rule(DYNAMIC_SHELL, src).len(), 1);
+        let why = "a dynamic value is interpolated into a shell command";
+        assert_eq!(
+            only_rule(DYNAMIC_SHELL, src),
+            [format!("src/lib.rs:4: {DYNAMIC_SHELL}: {why}")]
+        );
     }
 
     #[test]
@@ -1084,7 +1095,7 @@ mod tests {
     #[test]
     fn a_multi_byte_character_above_an_attribute_moves_no_offset_below_it() {
         let src = "const S: &str = \"—— ——\";\n#[allow(a)]\n#[allow(b)]\nfn f() {}\n";
-        assert_eq!(only_rule(STACKED, src).len(), 1);
+        assert_eq!(only_rule(STACKED, src), [stacked(2)]);
     }
 
     #[test]
@@ -1745,8 +1756,8 @@ mod tests {
             ("tests/corpus/broken.rs", "fn f( {\n"),
         ]);
         let series = measure(&ctx).unwrap();
-        assert_eq!(series.get(&format!("src/lib.rs#{UNREASONED}")), Some(1));
-        assert_eq!(series.len(), 1);
+        let key = format!("src/lib.rs#{UNREASONED}");
+        assert_eq!(crate::testdir::rows(&series), [(key.as_str(), 1)]);
     }
 
     #[test]

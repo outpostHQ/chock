@@ -101,12 +101,7 @@ mod tests {
         ];
         let ctx = Held::tree("gate-copies", &files);
         let read = measure(&ctx).unwrap();
-        let counts: Vec<(&str, u64)> = read
-            .series
-            .0
-            .iter()
-            .map(|(file, count)| (file.as_str(), *count))
-            .collect();
+        let counts = crate::testdir::rows(&read.series);
         assert_eq!(counts, [("src/a.rs", 4), ("src/b.rs", 8)]);
         let detail = read.details.get("src/b.rs").unwrap();
         assert_eq!(detail.line, Some(2));

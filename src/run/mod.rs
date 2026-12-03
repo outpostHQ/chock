@@ -1453,16 +1453,37 @@ mod tests {
         assert_eq!(report.findings, Vec::<Finding>::new());
     }
 
+    /// A count over its record trips and names the key that moved. So does a measure or a census
+    /// row the record never saw: it once passed with a note at every size.
     #[test]
-    fn a_ratchet_that_grew_trips_and_points_at_the_key_that_moved() {
-        let ctx = ctx_with("probe", &[("src/a.rs", 4), ("src/b.rs", 5)]);
-        let report = run_one(&ratchet_gate(), &ctx);
-        assert_eq!(report.verdict, Verdict::Tripped);
-        assert_eq!(report.findings.len(), 1);
-        assert_eq!(
-            report.findings[0].render(),
-            "src/a.rs: 10 lines, over the recorded 4"
-        );
+    fn a_count_over_its_record_or_never_recorded_trips_and_names_its_key() {
+        let measures = ratchet_of(two_items, Keys::Measures, "lines");
+        let cases = [
+            (
+                ratchet_gate(),
+                ctx_with("probe", &[("src/a.rs", 4), ("src/b.rs", 5)]),
+                "src/a.rs: 10 lines, over the recorded 4",
+            ),
+            (
+                measures,
+                ctx_with("probe", &[("src/a.rs", 10)]),
+                "src/b.rs: 5 lines, not in the baseline",
+            ),
+            (
+                census_gate(two_items),
+                ctx_with("probe", &[("src/a.rs", 10)]),
+                "src/b.rs: 5 hazard(s), not in the baseline",
+            ),
+        ];
+        for (gate, ctx, said) in cases {
+            let report = run_one(&gate, &ctx);
+            assert_eq!(
+                (report.verdict, report.exit_code),
+                (Verdict::Tripped, 1),
+                "{said}"
+            );
+            assert_eq!(Finding::rendered(&report.findings), [said]);
+        }
     }
 
     #[test]
@@ -2115,27 +2136,6 @@ mod tests {
             report.findings[0].render(),
             "src/b.rs: 5 lines, not in the baseline"
         );
-    }
-
-    /// The false green this answers: a count the record lacks passed with a note at every size.
-    #[test]
-    fn a_measure_the_baseline_never_saw_trips_once_it_counts_anything() {
-        let gate = ratchet_of(two_items, Keys::Measures, "lines");
-        let ctx = ctx_with("probe", &[("src/a.rs", 10)]);
-        let report = run_one(&gate, &ctx);
-        assert_eq!(report.verdict, Verdict::Tripped);
-        assert_eq!(report.exit_code, 1);
-        let said: Vec<String> = Finding::rendered(&report.findings);
-        assert_eq!(said, vec!["src/b.rs: 5 lines, not in the baseline"]);
-    }
-
-    #[test]
-    fn a_census_row_this_run_produced_for_the_first_time_trips_once_it_counts_anything() {
-        let ctx = ctx_with("probe", &[("src/a.rs", 10)]);
-        let report = run_one(&census_gate(two_items), &ctx);
-        assert_eq!(report.verdict, Verdict::Tripped);
-        let said: Vec<String> = Finding::rendered(&report.findings);
-        assert_eq!(said, vec!["src/b.rs: 5 hazard(s), not in the baseline"]);
     }
 
     /// A lens outpost added is checking that grew, the mirror of a lens it retired. At zero it is

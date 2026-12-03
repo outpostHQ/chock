@@ -1481,7 +1481,10 @@ mod tests {
         std::fs::write(dir.join("deny.toml"), "recipe:\n").unwrap();
         let kept = install_file(&dir, "deny.toml", "recipe:\n");
         assert_eq!(kept, Ok(Written::Unchanged("deny.toml".to_string())));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let held = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name());
+        assert_eq!(held.collect::<Vec<_>>(), ["deny.toml"]);
     }
 
     /// Installs `text` as deny.toml and asserts it lands beside the project's own, as `kept`.

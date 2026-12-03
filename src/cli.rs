@@ -1093,29 +1093,30 @@ mod tests {
         }
     }
 
+    fn names(gates: &[&run::Gate]) -> Vec<&'static str> {
+        gates.iter().map(|gate| gate.name).collect()
+    }
+
     #[test]
     fn a_project_that_has_not_run_init_gets_the_enforced_set() {
-        assert_eq!(select(&[], None).unwrap().len(), gates::enforced().len());
+        assert_eq!(
+            names(&select(&[], None).unwrap()),
+            names(&gates::enforced())
+        );
     }
 
     #[test]
     fn a_configured_project_runs_exactly_what_it_switched_on() {
         let config = Config::of(["slop", "lint"]);
         let chosen = select(&[], Some(&config)).unwrap();
-        assert_eq!(
-            chosen.iter().map(|g| g.name).collect::<Vec<_>>(),
-            vec!["lint", "slop"]
-        );
+        assert_eq!(names(&chosen), ["lint", "slop"]);
     }
 
     #[test]
     fn a_named_gate_runs_even_when_the_config_leaves_it_off() {
         let config = Config::of(["lint"]);
         let chosen = select(&["mutest"], Some(&config)).unwrap();
-        assert_eq!(
-            chosen.iter().map(|g| g.name).collect::<Vec<_>>(),
-            vec!["mutest"]
-        );
+        assert_eq!(names(&chosen), ["mutest"]);
     }
 
     #[test]

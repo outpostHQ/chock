@@ -133,7 +133,12 @@ mod tests {
     #[test]
     fn a_git_dependency_with_no_query_at_all_is_reported() {
         let found = faults(&metadata(&dep("x", "^1", "git+https://example.com/x"))).unwrap();
-        assert_eq!(found.len(), 1);
+        let said = Finding::rendered(&found);
+        let why = "names no full commit revision, and a branch or tag can be force-pushed";
+        assert_eq!(
+            said,
+            [format!("Cargo.toml: demo: x: git dependency \"x\" {why}")]
+        );
     }
 
     #[test]
