@@ -122,15 +122,17 @@ pub fn dispatch(args: &[&str]) -> ExitCode {
     }
 }
 
+fn emit(text: &str) {
+    emit_to(&mut std::io::stdout().lock(), text);
+}
+
 /// Ignores a closed pipe, as in `chock gates --json | head`, where `println!` would panic, and
 /// says any other failure to write.
 #[expect(
     clippy::print_stderr,
     reason = "the output itself could not be written"
 )]
-fn emit(text: &str) {
-    use std::io::Write as _;
-    let mut out = std::io::stdout().lock();
+fn emit_to(out: &mut impl std::io::Write, text: &str) {
     if let Err(why) = out.write_all(text.as_bytes()).and_then(|()| out.flush())
         && why.kind() != std::io::ErrorKind::BrokenPipe
     {
@@ -1095,6 +1097,22 @@ mod tests {
 
     fn names(gates: &[&run::Gate]) -> Vec<&'static str> {
         gates.iter().map(|gate| gate.name).collect()
+    }
+
+    /// A closed pipe and any other refusal both end the output without a panic.
+    #[test]
+    fn output_the_reader_refuses_ends_quietly_or_is_said_but_never_panics() {
+        let mut kept = Vec::new();
+        emit_to(&mut kept, "all of it");
+        assert_eq!(kept, b"all of it");
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let mut out = crate::testdir::Refusing::with(kind);
+            emit_to(&mut out, "lost");
+            assert_eq!(out.asked, 1, "{kind:?}");
+        }
     }
 
     #[test]

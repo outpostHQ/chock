@@ -160,20 +160,27 @@ fn staged(path: &Path, contents: &str) -> std::io::Result<()> {
     // The pid keeps two chock runs in one tree from writing the same temporary file.
     let temp = beside.join(format!(".{name}.{}.tmp", std::process::id()));
     // outpost: ignore[fs-write-not-atomic] the temporary is synced, then renamed over the target.
-    std::fs::write(&temp, contents)?;
-    // Synced before the rename: after a power loss the target is the old file or the new one.
+    std::fs::write(&temp, contents).and_then(|()| synced(&temp))?;
+    std::fs::rename(&temp, path).map_err(|failed| cleared(&temp, failed))
+}
+
+/// Synced before the rename: after a power loss the target is the old file or the new one.
+fn synced(temp: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&temp)?
-        .sync_all()?;
-    // The caller never learns the temporary's name, so a failed rename removes it here.
-    std::fs::rename(&temp, path).map_err(|failed| match std::fs::remove_file(&temp) {
+        .open(temp)?
+        .sync_all()
+}
+
+/// The caller never learns the temporary's name, so a failed rename removes it, or says it stays.
+fn cleared(temp: &Path, failed: std::io::Error) -> std::io::Error {
+    match std::fs::remove_file(temp) {
         Ok(()) => failed,
         Err(left) => {
             let shown = temp.display();
             std::io::Error::new(failed.kind(), format!("{failed}; {shown} stays: {left}"))
         }
-    })
+    }
 }
 
 /// Pretty-printed with a trailing newline, since the documents are read in diffs.
@@ -306,6 +313,11 @@ mod tests {
         std::fs::create_dir(&occupied).unwrap();
         assert!(write(&occupied, "{}").is_err());
         assert_eq!(temporaries(&dir), Vec::<String>::new());
+        let stays = cleared(
+            &occupied.join("x.tmp"),
+            std::io::ErrorKind::PermissionDenied.into(),
+        );
+        assert!(stays.to_string().contains("x.tmp stays: "), "{stays}");
     }
 
     #[test]

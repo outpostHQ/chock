@@ -11,6 +11,39 @@ pub(crate) use scratch::Scratch;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// A reader and a writer that refuse each call with `kind` and the message `gone`, and count them.
+pub(crate) struct Refusing {
+    pub(crate) kind: std::io::ErrorKind,
+    pub(crate) asked: usize,
+}
+
+impl Refusing {
+    pub(crate) const fn with(kind: std::io::ErrorKind) -> Self {
+        Self { kind, asked: 0 }
+    }
+
+    fn refuse(&mut self) -> std::io::Error {
+        self.asked += 1;
+        std::io::Error::new(self.kind, "gone")
+    }
+}
+
+impl std::io::Read for Refusing {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(self.refuse())
+    }
+}
+
+impl std::io::Write for Refusing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.refuse())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A `Ctx` that owns the scratch directory it points at, so the directory lives as long as it does.
 #[derive(Debug)]
 pub struct Held {

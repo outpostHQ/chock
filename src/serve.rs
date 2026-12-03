@@ -97,31 +97,13 @@ mod tests {
         assert_eq!(line(&mut many(LARGEST - 1, b"")), Ok(Some(full)));
     }
 
-    /// A client that fails to read or to write.
-    struct Broken;
-
-    impl std::io::Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("gone"))
-        }
-    }
-
-    impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("gone"))
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn what_stops_the_input_or_the_output_is_said() {
-        let mut input = std::io::BufReader::new(Broken);
+        let broken = || crate::testdir::Refusing::with(std::io::ErrorKind::Other);
+        let mut input = std::io::BufReader::new(broken());
         assert_eq!(line(&mut input), Err("cannot read stdin: gone".to_string()));
         assert_eq!(
-            send(&mut Broken, "x"),
+            send(&mut broken(), "x"),
             Err("cannot write to stdout: gone".to_string())
         );
         let mut output = Vec::new();

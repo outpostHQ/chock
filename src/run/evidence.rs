@@ -12,17 +12,24 @@ const RECORDER: &str = "outpost";
 const TOOL: &str = "chock";
 const KIND: &str = "gate";
 
-/// Records a run's exit code through `outpost`. The verdict is already reported, so a recorder that
-/// refuses changes nothing, and one that cannot start is only told.
-#[expect(clippy::print_stderr, reason = "the run tells the user on stderr")]
+/// Records a run's exit code through `outpost`.
 pub fn record(root: &Path, command: &str, code: u8) {
+    recorded(RECORDER, root, command, code);
+}
+
+/// Whether `recorder` took the verdict. It is already reported, so a recorder that refuses changes
+/// nothing, and one that cannot start is only told.
+#[expect(clippy::print_stderr, reason = "the run tells the user on stderr")]
+fn recorded(recorder: &str, root: &Path, command: &str, code: u8) -> bool {
     let Some(argv) = argv(Tree::of(root), command, code) else {
-        return;
+        return false;
     };
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Err(why) = exec::run(RECORDER, &words, root) {
-        eprintln!("chock: {RECORDER} did not record the verdict: {why}");
+    let ran = exec::run(recorder, &words, root);
+    if let Err(why) = &ran {
+        eprintln!("chock: {recorder} did not record the verdict: {why}");
     }
+    ran.is_ok()
 }
 
 /// Whether a tree records verdicts: whether it holds the `REPOSITORY` directory.
@@ -74,8 +81,11 @@ mod tests {
     fn a_tree_records_only_while_it_holds_the_repository_directory() {
         let root = crate::testdir::make("evidence-tree");
         assert_eq!(Tree::of(&root), Tree::Plain);
+        assert!(!recorded("chock-no-such-recorder", &root, "chock run", 0));
         std::fs::create_dir_all(root.join(REPOSITORY)).unwrap();
         assert_eq!(Tree::of(&root), Tree::Recording);
+        // A recorder that cannot start is told on stderr, and the run goes on.
+        assert!(!recorded("chock-no-such-recorder", &root, "chock run", 0));
     }
 
     #[test]

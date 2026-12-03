@@ -199,7 +199,7 @@
       "src/oracle.rs": 147,
       "src/oracle/side.rs": 8,
       "src/project/config.rs": 253,
-      "src/project/document.rs": 104,
+      "src/project/document.rs": 103,
       "src/project/mod.rs": 216,
       "src/project/release.rs": 7,
       "src/project/vcs.rs": 584,
@@ -756,7 +756,7 @@
       "src/gates/metrics/admits.rs#read": 0,
       "src/gates/metrics/assertions.rs#counted": 0,
       "src/gates/metrics/assertions.rs#visit_item_mod": 6,
-      "src/gates/metrics/assertions.rs#visit_local": 13,
+      "src/gates/metrics/assertions.rs#visit_local": 9,
       "src/gates/metrics/blocking.rs#is_blocking_fs": 1,
       "src/gates/metrics/blocking.rs#measure": 1,
       "src/gates/metrics/complexity.rs#std::fmt::Debug for Body<'_>": 7,
@@ -827,7 +827,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 112207
+      "total": 112318
     },
     "manifest": {},
     "measures": {
@@ -1065,27 +1065,11 @@
     },
     "nesting": {},
     "owners": {},
-    "padding": {
-      "src/gates/cargo/profile.rs#free_wins": 1,
-      "src/setup/hooks.rs#stub": 2
-    },
+    "padding": {},
     "phrases": {},
     "pinned": {},
     "placement": {},
-    "scan": {
-      "src/cli.rs#discarded-result": 1,
-      "src/edited.rs#discarded-result": 1,
-      "src/edited.rs#fs-write-not-atomic": 1,
-      "src/exec/mod.rs#discarded-result": 1,
-      "src/gates/metrics/prodlines.rs#discarded-result": 1,
-      "src/gates/metrics/prodlines.rs#path-is-dir-follows-symlinks": 1,
-      "src/project/document.rs#discarded-result": 1,
-      "src/project/document.rs#fs-write-not-atomic": 1,
-      "src/run/evidence.rs#discarded-result": 1,
-      "src/run/evidence.rs#path-is-dir-follows-symlinks": 1,
-      "src/run/verdicts.rs#fs-write-not-atomic": 1,
-      "src/setup/version.rs#discarded-result": 1
-    },
+    "scan": {},
     "seams": {},
     "slop": {},
     "sort": {},
