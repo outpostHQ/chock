@@ -1975,10 +1975,15 @@ mod tests {
         assert!(stopped);
     }
 
+    /// Reaping looks again after each `POLL` until the limit, on every system: else the loop ran
+    /// only when a killed child exited late, and coverage moved between two runs.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_finished_owner_is_final_and_a_second_finish_is_refused() {
         let mut child = Process::spawn(Command::new("sleep").arg("600")).unwrap();
+        let started = std::time::Instant::now();
+        let late = reap_until(&mut child.child, POLL * 3).unwrap_err();
+        assert!(started.elapsed() >= POLL * 3, "{late}");
         let first = child.finish();
         assert!(first.is_ok(), "{first:?}");
         assert!(child.finalized);

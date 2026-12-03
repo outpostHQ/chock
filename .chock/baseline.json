@@ -760,16 +760,15 @@
       "syn": 2
     },
     "duplicates": {
-      "src/cli.rs#unknown_gate": 0,
+      "src/copies/find.rs#with": 0,
+      "src/copies/lex/reader.rs#Lines": 0,
       "src/exec/mod.rs#ExecError": 0,
       "src/exec/mod.rs#run_kept": 1,
       "src/exec/process.rs#drop": 0,
       "src/gates/cargo/features.rs#unreferenced": 0,
-      "src/gates/cargo/manifest.rs#faults": 0,
       "src/gates/cargo/modcheck.rs#assigned_path": 1,
       "src/gates/cargo/profile.rs#array": 3,
       "src/gates/cargo/profile.rs#strips": 0,
-      "src/gates/cargo/profile/floor.rs#clippy_file": 3,
       "src/gates/coverage/mod.rs#executed": 0,
       "src/gates/metrics/admits.rs#read": 0,
       "src/gates/metrics/assertions.rs#counted": 0,
@@ -777,11 +776,11 @@
       "src/gates/metrics/assertions.rs#visit_local": 13,
       "src/gates/metrics/blocking.rs#is_blocking_fs": 1,
       "src/gates/metrics/blocking.rs#measure": 1,
-      "src/gates/metrics/blocking.rs#path_of": 0,
       "src/gates/metrics/complexity.rs#std::fmt::Debug for Body<'_>": 7,
       "src/gates/metrics/duplication.rs#flatten": 0,
       "src/gates/metrics/duplication.rs#named": 0,
       "src/gates/metrics/duplication.rs#names_test": 0,
+      "src/gates/metrics/duplication.rs#small_runs": 0,
       "src/gates/metrics/lean.rs#visit_attribute": 0,
       "src/gates/metrics/lean.rs#visit_expr_call": 0,
       "src/gates/metrics/lean/repeats.rs#intervals": 0,
@@ -792,9 +791,9 @@
       "src/gates/metrics/prodlines.rs#path_attribute": 0,
       "src/gates/metrics/prodlines.rs#test_spans": 0,
       "src/gates/mutation/mutest.rs#unmeasured": 0,
+      "src/gates/mutation/results.rs#tested": 0,
       "src/gates/mutation/watch.rs#checked_executable": 0,
       "src/gates/outpost/boundaries.rs#measure": 0,
-      "src/gates/outpost/scan.rs#site": 0,
       "src/gates/rules/calls.rs#inspect": 0,
       "src/gates/rules/seams.rs#applying": 0,
       "src/gates/source/interpolation.rs#dynamic": 1,
@@ -806,10 +805,10 @@
       "src/gates/tools/codeslop/names.rs#visit_expr_closure": 0,
       "src/gates/tools/mod.rs#tests_the_promise": 1,
       "src/oracle.rs#steps": 0,
+      "src/project/config.rs#place": 0,
       "src/project/document.rs#fmt::Display for Error": 3,
       "src/project/document.rs#read": 0,
       "src/project/mod.rs#included_elsewhere": 0,
-      "src/project/mod.rs#metadata": 3,
       "src/project/vcs.rs#enclosing_git": 0,
       "src/project/vcs.rs#git_diff": 0,
       "src/project/vcs.rs#git_fork": 0,
@@ -845,7 +844,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 112194
+      "total": 112199
     },
     "manifest": {},
     "measures": {
