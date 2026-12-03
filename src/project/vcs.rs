@@ -896,12 +896,12 @@ fn since(log_json: &str, agent_json: &str, tip: &str) -> Result<Vec<(String, Str
         );
     }
     let mut found = Vec::new();
-    for commit in &commits {
+    for commit in commits {
         if commit.id == tip {
             return Ok(found);
         }
         if !written_by_agent.contains(&commit.id.as_str()) {
-            found.push((commit.id.clone(), commit.message.clone()));
+            found.push((commit.id, commit.message));
         }
     }
     Err(format!(

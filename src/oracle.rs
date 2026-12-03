@@ -222,6 +222,11 @@ impl Plan {
         if let Some(why) = rules.iter().find_map(refused) {
             return Err(format!("{}: {why}", asked.normalize.unwrap_or_default()));
         }
+        let tokens = rules
+            .iter()
+            .map(|rule| rule.token.as_str())
+            .chain([side::DIR]);
+        let hits = Mutex::new(tokens.map(|token| (token.to_string(), 0)).collect());
         let fixture = asked.fixture.map(PathBuf::from);
         // outpost: ignore[path-is-dir-follows-symlinks] a link the user names is its directory.
         if let Some(dir) = fixture.as_ref().filter(|dir| !dir.is_dir()) {
@@ -247,7 +252,7 @@ impl Plan {
             allowed,
             limit: Duration::from_secs(asked.timeout),
             scratch,
-            hits: Mutex::default(),
+            hits,
         })
     }
 
@@ -256,8 +261,10 @@ impl Plan {
         let mut text = text.to_string();
         for rule in own.iter().chain(&self.rules) {
             let (next, hits) = applied(rule, &text);
-            if let Ok(mut all) = self.hits.lock() {
-                *all.entry(rule.token.clone()).or_default() += hits;
+            // `Plan::of` counts every token from the start: the rules', and the directory's.
+            let mut all = self.hits.lock();
+            if let Some(counted) = (all.as_mut().ok()).and_then(|all| all.get_mut(&rule.token)) {
+                *counted += hits;
             }
             text = next;
         }

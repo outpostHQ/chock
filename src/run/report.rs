@@ -120,6 +120,16 @@ impl Grade {
 }
 
 impl Finding {
+    /// Its key in a count by file and rule: `file#item`, or the file alone. A line is no part of
+    /// it, so an edit above a finding does not make it new.
+    #[must_use]
+    pub fn key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.item {
+            Some(item) => format!("{}#{item}", self.file).into(),
+            None => self.file.as_str().into(),
+        }
+    }
+
     /// A finding in `file` that says `message`, with nothing else set.
     #[must_use]
     pub fn at(file: &str, message: &str) -> Self {

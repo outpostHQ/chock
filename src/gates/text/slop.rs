@@ -21,12 +21,12 @@ pub const GATE: Gate = Gate {
 
 /// Keyed by file, not block, so an edit above a block does not read as new debt.
 fn measure(ctx: &Ctx) -> Result<Series, String> {
-    let mut series = Series::new();
-    for block in slop::scan(&ctx.root)? {
-        let key = project::relative(&ctx.root, &block.file);
-        series.set(&key, series.get(&key).unwrap_or(0) + 1);
-    }
-    Ok(series)
+    let blocks = slop::scan(&ctx.root)?;
+    Ok(Series::counted(
+        blocks
+            .iter()
+            .map(|block| project::relative(&ctx.root, &block.file)),
+    ))
 }
 
 #[cfg(test)]

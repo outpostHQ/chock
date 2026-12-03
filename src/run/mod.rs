@@ -174,15 +174,7 @@ impl Inspection {
     }
 
     fn series(&self) -> Series {
-        let mut series = Series::new();
-        for finding in &self.debt {
-            let key = match &finding.item {
-                Some(item) => format!("{}#{item}", finding.file),
-                None => finding.file.clone(),
-            };
-            series.set(&key, series.get(&key).unwrap_or(0) + 1);
-        }
-        series
+        Series::counted(self.debt.iter().map(Finding::key))
     }
 
     pub(crate) fn outcome(self) -> Outcome {

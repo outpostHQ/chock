@@ -103,6 +103,21 @@ impl Series {
         self.0.insert(key.to_string(), value);
     }
 
+    /// Adds one to the row of `key`; a key with no row gets the row 1.
+    pub fn add_one(&mut self, key: &str) {
+        *self.0.entry(key.to_string()).or_default() += 1;
+    }
+
+    /// How many times each key comes in `keys`.
+    #[must_use]
+    pub fn counted<K: AsRef<str>>(keys: impl IntoIterator<Item = K>) -> Self {
+        let mut series = Self::new();
+        for key in keys {
+            series.add_one(key.as_ref());
+        }
+        series
+    }
+
     /// The row of `key`, if the series has one.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<u64> {
@@ -480,21 +495,36 @@ impl Baseline {
         let mut gates = self.gates.clone();
         let mut moved = 0;
         for (kept, series) in gates.iter_mut().filter(|(kept, _)| chosen(kept)) {
-            let mut was = std::mem::take(&mut series.0);
-            for (key, value) in was.clone() {
-                let Some(to) = renamed(&key) else { continue };
-                if was.contains_key(&to) {
-                    return Err(format!("the record of {kept} already holds {to}"));
-                }
-                was.remove(&key);
-                was.insert(to, value);
-                moved += 1;
-            }
-            series.0 = was;
+            moved += renamed_keys(series, &renamed)
+                .map_err(|to| format!("the record of {kept} already holds {to}"))?;
         }
         self.gates = gates;
         Ok(moved)
     }
+}
+
+/// Each key of `series` that `renamed` gives a new name, under that name: how many moved, or the
+/// new name that a key of the series already holds, which leaves the series in no known state.
+fn renamed_keys(
+    series: &mut Series,
+    renamed: &dyn Fn(&str) -> Option<String>,
+) -> Result<usize, String> {
+    let (mut now, mut to_move) = (BTreeMap::new(), Vec::new());
+    for (key, value) in std::mem::take(&mut series.0) {
+        match renamed(&key) {
+            Some(to) => to_move.push((to, value)),
+            None => drop(now.insert(key, value)),
+        }
+    }
+    let moved = to_move.len();
+    for (to, value) in to_move {
+        if now.contains_key(&to) {
+            return Err(to);
+        }
+        now.insert(to, value);
+    }
+    series.0 = now;
+    Ok(moved)
 }
 
 /// A JSON report with every path under `root` relative to it, `/` between its parts. cargo-crap
@@ -588,6 +618,19 @@ fn own_held(root: &Path, name: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_key_counts_once_for_each_time_it_comes() {
+        let series = Series::counted(["b", "a", "b"]);
+        assert_eq!(
+            series.0,
+            BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)])
+        );
+        assert!(Series::counted(Vec::<String>::new()).is_empty());
+        let mut more = series;
+        more.add_one("a");
+        assert_eq!(more.get("a"), Some(2));
+    }
 
     #[test]
     fn a_count_that_depends_on_the_system_is_kept_per_system_and_linux_keeps_the_plain_name() {

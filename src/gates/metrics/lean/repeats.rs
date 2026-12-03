@@ -517,19 +517,19 @@ impl Corpus {
 
     /// Each name's number, kept once for the whole corpus.
     fn ids(&mut self, names: Vec<String>) -> Vec<u32> {
-        let mut ids = Vec::with_capacity(names.len());
-        for name in names {
-            if let Some(id) = self.names.get(name.as_str()) {
-                ids.push(*id);
-                continue;
-            }
-            let next = u32::try_from(self.texts.len()).unwrap_or(u32::MAX);
-            let name: Rc<str> = name.into();
-            self.texts.push(Rc::clone(&name));
-            self.names.insert(name, next);
-            ids.push(next);
+        names.into_iter().map(|name| self.id(name)).collect()
+    }
+
+    /// The number of one name: the one it was given, or the next free one.
+    fn id(&mut self, name: String) -> u32 {
+        if let Some(id) = self.names.get(name.as_str()) {
+            return *id;
         }
-        ids
+        let next = u32::try_from(self.texts.len()).unwrap_or(u32::MAX);
+        let name: Rc<str> = name.into();
+        self.texts.push(Rc::clone(&name));
+        self.names.insert(name, next);
+        next
     }
 
     /// Adds a holder of `parts`: each one's span, what it binds and whether it leaves, and the

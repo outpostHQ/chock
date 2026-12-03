@@ -141,14 +141,18 @@ const LOCK: &str = "Cargo.lock";
 /// the file that names the same crate; to no line where the file has none, not to a wrong one.
 fn relocated(findings: &mut [Finding], said: &str, read: &dyn Fn(&str) -> Option<String>) {
     let drawn = drawn(said);
-    let mut locks = BTreeMap::new();
-    for found in findings.iter_mut().filter(|found| is_lock(&found.file)) {
-        let lock = locks
-            .entry(found.file.clone())
-            .or_insert_with(|| read(&found.file));
+    let mut locks: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    let on_lock = findings.iter().filter(|found| is_lock(&found.file));
+    let lines: Vec<Option<u32>> = (on_lock.map(|found| {
+        let lock = (locks.entry(found.file.as_str())).or_insert_with(|| read(&found.file));
         let entry = drawn.iter().find(|(line, ..)| Some(*line) == found.line);
         let line = |&(_, name, version): &(u32, &str, &str)| named(lock.as_deref()?, name, version);
-        found.line = entry.and_then(line);
+        entry.and_then(line)
+    }))
+    .collect();
+    let on_locks = findings.iter_mut().filter(|found| is_lock(&found.file));
+    for (found, line) in on_locks.zip(lines) {
+        found.line = line;
     }
 }
 

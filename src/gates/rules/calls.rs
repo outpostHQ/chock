@@ -29,9 +29,8 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let mut debt = Vec::new();
     for (shown, broken) in for_each_source(ctx, &|src| broken(src, &rules))? {
         for (function, rules_broken) in broken {
-            for (index, line) in rules_broken {
-                debt.push(finding(&shown, &ctx.calls[index], &function, line));
-            }
+            let found = |(index, line)| finding(&shown, &ctx.calls[index], &function, line);
+            debt.extend(rules_broken.into_iter().map(found));
         }
     }
     Ok(Inspection::debt(debt))

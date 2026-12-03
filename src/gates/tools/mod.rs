@@ -653,12 +653,9 @@ fn read_typos(out: &exec::Output) -> Result<Series, String> {
     if !matches!(out.code, Some(0 | FOUND)) {
         return Err(format!("typos could not run: {}", complaint(&out.stderr)));
     }
-    let mut series = Series::new();
-    for typo in misspellings(&out.stdout) {
-        let key = format!("{}#{}", typo.path.trim_start_matches("./"), typo.typo);
-        series.set(&key, series.get(&key).unwrap_or(0) + 1);
-    }
-    Ok(series)
+    let keys = (misspellings(&out.stdout).into_iter())
+        .map(|typo| format!("{}#{}", typo.path.trim_start_matches("./"), typo.typo));
+    Ok(Series::counted(keys))
 }
 
 /// One object per line. Objects of another shape are the tool's own errors and are skipped.

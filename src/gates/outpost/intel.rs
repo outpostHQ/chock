@@ -143,8 +143,7 @@ fn read_hazards(check: &super::Check) -> Result<Series, String> {
             .iter()
             .filter(|found| !found.advisory())
         {
-            let key = format!("{}#{}", found.file, lens.measure);
-            series.set(&key, series.get(&key).unwrap_or(0) + 1);
+            series.add_one(&format!("{}#{}", found.file, lens.measure));
         }
     }
     Ok(series)

@@ -67,13 +67,7 @@ fn read_tree(ctx: &Ctx) -> Result<(Defined, BTreeMap<String, u64>), String> {
     let mut defined = Defined::new();
     let mut named = BTreeMap::new();
     for (shown, found) in crate::gates::metrics::prodlines::for_each_source(ctx, &read)? {
-        let shown: Rc<str> = shown.into();
-        for (name, line) in found.defined {
-            defined
-                .entry(name)
-                .or_default()
-                .push((Rc::clone(&shown), line));
-        }
+        crate::gates::metrics::prodlines::filed(&mut defined, &shown, found.defined);
         tally(&mut named, found.named);
     }
     tally(&mut named, names_in_test_files(&ctx.root)?);

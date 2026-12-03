@@ -61,16 +61,7 @@ const COMMAND_NEW: &[&str] = &["std", "process", "Command", "new"];
 const SHELLS: [&str; 4] = ["bash", "dash", "sh", "zsh"];
 
 fn measure(ctx: &Ctx) -> Result<Series, String> {
-    let mut series = Series::new();
-    for finding in found_in(ctx)? {
-        // Keyed by file and rule, not line, so an edit above a suppression is not new debt.
-        let key = match &finding.item {
-            Some(rule) => format!("{}#{rule}", finding.file),
-            None => finding.file.clone(),
-        };
-        series.set(&key, series.get(&key).unwrap_or(0) + 1);
-    }
-    Ok(series)
+    Ok(Series::counted(found_in(ctx)?.iter().map(Finding::key)))
 }
 
 fn found_in(ctx: &Ctx) -> Result<Vec<Finding>, String> {
@@ -134,7 +125,7 @@ fn declared_beyond(
     crates: &[String],
     texts: &[(String, String)],
 ) -> Result<Vec<(String, String)>, String> {
-    let mut known: BTreeSet<String> = texts.iter().map(|(shown, _)| shown.clone()).collect();
+    let known: BTreeSet<&str> = texts.iter().map(|(shown, _)| shown.as_str()).collect();
     let mut pending: Vec<String> = texts
         .iter()
         .flat_map(|(shown, src)| declared(src, shown, crates))
@@ -144,7 +135,7 @@ fn declared_beyond(
         let Some(path) = project::in_tree(root, &module) else {
             continue;
         };
-        if !path.is_file() || !known.insert(module.clone()) {
+        if !is_new(&path, &module, &known, &found) {
             continue;
         }
         if let Some(src) = readable(&path, &module)? {
@@ -153,6 +144,11 @@ fn declared_beyond(
         }
     }
     Ok(found)
+}
+
+/// Whether `module` is a file at `path` that neither the `known` texts nor the `found` ones hold.
+fn is_new(path: &Path, module: &str, known: &BTreeSet<&str>, found: &[(String, String)]) -> bool {
+    path.is_file() && !known.contains(module) && !found.iter().any(|(it, _)| it == module)
 }
 
 /// The files every `mod x;` in the file `shown` may name, relative to the root.

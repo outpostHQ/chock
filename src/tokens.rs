@@ -1,6 +1,7 @@
 //! A Rust source file as a flat run of tokens, each with its place, and the two comparisons a
 //! refactor has to survive: nothing but comments changed, and nothing was lost in a move.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::str::FromStr;
@@ -219,7 +220,7 @@ pub fn lex(source: &str) -> Result<Vec<Tok>, String> {
 }
 
 /// The tokens without their `#[doc = "…"]` and `#![doc = "…"]` runs, and how many runs there were.
-pub(crate) fn without_docs(toks: &[Tok]) -> (Vec<Tok>, usize) {
+pub(crate) fn without_docs(toks: &[Tok]) -> (Vec<&Tok>, usize) {
     let (mut out, mut runs, mut i) = (Vec::with_capacity(toks.len()), 0, 0);
     while i < toks.len() {
         let open = i + 1 + usize::from(matches!(toks.get(i + 1), Some(Tok::Punct('!', _))));
@@ -236,7 +237,7 @@ pub(crate) fn without_docs(toks: &[Tok]) -> (Vec<Tok>, usize) {
                 i = open + close + 1;
             }
             _ => {
-                out.push(toks[i].clone());
+                out.push(&toks[i]);
                 i += 1;
             }
         }
@@ -283,8 +284,8 @@ pub fn classify(before: &[Tok], after: &[Tok]) -> Verdict {
     let at = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
     Verdict::CodeChanged {
         at,
-        before: b.get(at).cloned(),
-        after: a.get(at).cloned(),
+        before: b.get(at).map(|tok| (*tok).clone()),
+        after: a.get(at).map(|tok| (*tok).clone()),
     }
 }
 
@@ -295,19 +296,21 @@ pub type TokenCounts = Vec<(Tok, usize)>;
 /// punctuation are ignored: rustfmt turns `> >` into `>>`, which moves no content.
 #[must_use]
 pub fn multiset_delta(before: &[Tok], after: &[Tok]) -> (TokenCounts, TokenCounts) {
-    let mut counts: BTreeMap<Tok, isize> = BTreeMap::new();
+    let mut counts: BTreeMap<Cow<'_, Tok>, isize> = BTreeMap::new();
     for (toks, step) in [(before, -1), (after, 1)] {
         for tok in toks {
             let tok = match tok {
-                Tok::Punct(c, _) => Tok::Punct(*c, false),
-                other => other.clone(),
+                Tok::Punct(c, _) => Cow::Owned(Tok::Punct(*c, false)),
+                other => Cow::Borrowed(other),
             };
             *counts.entry(tok).or_default() += step;
         }
     }
     let side = |sign: isize| -> TokenCounts {
         let moved = counts.iter().filter(|(_, n)| **n * sign > 0);
-        moved.map(|(t, n)| (t.clone(), n.unsigned_abs())).collect()
+        moved
+            .map(|(t, n)| (Tok::clone(t), n.unsigned_abs()))
+            .collect()
     };
     (side(-1), side(1))
 }
@@ -581,15 +584,15 @@ mod tests {
     fn an_attribute_with_another_name_and_code_that_says_doc_are_no_doc_comment() {
         let src = "#[path = \"a.rs\"]\nmod a;\nfn f() { let s = [1]; m![doc = 1]; }";
         let toks = lex(src).unwrap();
-        assert_eq!(without_docs(&toks), (toks.clone(), 0));
+        assert_eq!(without_docs(&toks), (toks.iter().collect(), 0));
     }
 
     #[test]
     fn a_hash_at_the_end_of_the_tokens_is_kept_as_code() {
         let toks = [ident("a"), Tok::Punct('#', false)];
-        assert_eq!(without_docs(&toks), (toks.to_vec(), 0));
+        assert_eq!(without_docs(&toks), (toks.iter().collect(), 0));
         let bang = [Tok::Punct('#', false), Tok::Punct('!', false)];
-        assert_eq!(without_docs(&bang), (bang.to_vec(), 0));
+        assert_eq!(without_docs(&bang), (bang.iter().collect(), 0));
     }
 
     #[test]

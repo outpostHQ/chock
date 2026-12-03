@@ -4,7 +4,8 @@
 mod literals;
 mod names;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use serde::Deserialize;
 
@@ -94,7 +95,7 @@ pub struct Hit {
     /// The lint's name, such as `clippy::redundant_clone`.
     pub lint: String,
     /// Absent when the diagnostic has no primary span, which is how a crate-level lint arrives.
-    pub file: Option<String>,
+    pub file: Option<Rc<str>>,
     /// The line of the primary span, absent with the file.
     pub line: Option<u32>,
 }
@@ -146,7 +147,9 @@ fn hit(line: &str) -> Option<Hit> {
     let primary = message.spans.iter().find(|span| span.is_primary);
     Some(Hit {
         lint: code.code,
-        file: primary.and_then(|span| span.file_name.clone()),
+        file: primary
+            .and_then(|span| span.file_name.as_deref())
+            .map(Rc::from),
         line: primary.and_then(|span| span.line_start),
     })
 }
@@ -155,8 +158,7 @@ fn hit(line: &str) -> Option<Hit> {
 /// under `exec::MAX_CAPTURE`; `None` for a line `hits` passes over.
 fn kept(line: &str) -> Option<String> {
     let found = hit(line)?;
-    let span =
-        serde_json::json!({"file_name": found.file, "line_start": found.line, "is_primary": true});
+    let span = serde_json::json!({"file_name": found.file.as_deref(), "line_start": found.line, "is_primary": true});
     let code = serde_json::json!({"code": found.lint});
     Some(serde_json::json!({"message": {"code": code, "spans": [span]}}).to_string())
 }
@@ -164,24 +166,31 @@ fn kept(line: &str) -> Option<String> {
 /// One number per lint that fired; a lint that did not fire is absent, not zero.
 #[must_use]
 pub fn counts(hits: &[Hit]) -> Series {
-    let mut series = Series::new();
-    for hit in hits {
-        series.set(&hit.lint, series.get(&hit.lint).unwrap_or(0) + 1);
-    }
-    series
+    Series::counted(hits.iter().map(|hit| hit.lint.as_str()))
 }
 
 /// Every hit of each lint as a place. The record keeps no places to tell a new hit from an old one,
 /// so the hits in a file the change `touched` come first: a new hit lands in such a file.
 fn placed(hits: &[Hit], touched: &[String]) -> Details {
-    let mut details = Details::new();
+    let mut by_lint: BTreeMap<&str, Vec<Place>> = BTreeMap::new();
     for hit in hits {
         let (Some(file), Some(line)) = (&hit.file, hit.line) else {
             continue;
         };
-        let detail: &mut Detail = details.entry(hit.lint.clone()).or_default();
-        detail.places.push(Place::at("hit", file, line));
+        let places = by_lint.entry(hit.lint.as_str()).or_default();
+        places.push(Place::at("hit", file, line));
     }
+    let mut details: Details = (by_lint.into_iter())
+        .map(|(lint, places)| {
+            (
+                lint.to_string(),
+                Detail {
+                    places,
+                    ..Detail::default()
+                },
+            )
+        })
+        .collect();
     // Clippy names a file with the platform's separator, and the repository with `/`.
     let untouched = |place: &Place| !touched.contains(&place.file.replace('\\', "/"));
     for detail in details.values_mut() {
@@ -216,7 +225,7 @@ fn measured(found: &[Hit], touched: &[String]) -> Measurement {
 fn read_hits(ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let mut found = Vec::new();
     for path in prodlines::sources(ctx)? {
-        let shown = project::relative(&ctx.root, &path);
+        let shown: Rc<str> = project::relative(&ctx.root, &path).into();
         let source = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
         // Clippy already refused a crate file that does not parse; any other file is no code.
         let Ok(file) = syn::parse_file(&source) else {
@@ -224,7 +233,7 @@ fn read_hits(ctx: &Ctx) -> Result<Vec<Hit>, String> {
         };
         let hit = |lint: &str, line: u32| Hit {
             lint: lint.to_string(),
-            file: Some(shown.clone()),
+            file: Some(Rc::clone(&shown)),
             line: Some(line),
         };
         found.extend(
@@ -363,9 +372,9 @@ mod tests {
         assert_eq!(
             found
                 .iter()
-                .map(|h| (h.file.clone(), h.line))
+                .map(|h| (h.file.as_deref(), h.line))
                 .collect::<Vec<_>>(),
-            [(Some("src/real.rs".to_string()), Some(2))]
+            [(Some("src/real.rs"), Some(2))]
         );
     }
 
@@ -399,7 +408,7 @@ mod tests {
     fn at(name: &str, file: &str, line: u32) -> Hit {
         Hit {
             lint: name.to_string(),
-            file: Some(file.to_string()),
+            file: Some(file.into()),
             line: Some(line),
         }
     }
@@ -423,7 +432,7 @@ mod tests {
         let ctx = crate::testdir::Held::tree("codeslop-read-hits", &files);
         let hit = |lint: &str, line| Hit {
             lint: lint.to_string(),
-            file: Some("src/lib.rs".to_string()),
+            file: Some("src/lib.rs".into()),
             line: Some(line),
         };
         let found = all_hits(&ran(0, "", ""), &ctx).unwrap();

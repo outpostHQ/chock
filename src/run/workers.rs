@@ -16,7 +16,7 @@ pub(crate) fn on_workers<T: Sync, R: Send>(
     std::thread::scope(|scope| {
         for _ in 0..workers.min(lanes.len()) {
             scope.spawn(|| {
-                let _counted = crate::exec::peak::enter(peak.clone());
+                let _counted = crate::exec::peak::enter(peak.as_ref().map(std::sync::Arc::clone));
                 while let Some(lane) =
                     lanes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {

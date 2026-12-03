@@ -2,6 +2,7 @@
 //! again before its first test, so one to a test spent most of the run compiling.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::exec;
 
@@ -15,9 +16,9 @@ const LONGEST: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Group {
     /// nextest's name for the binary, which a rerun's filter names.
-    binary: String,
+    binary: Arc<str>,
     /// The cargo arguments that pick the binary.
-    target: Vec<String>,
+    target: Arc<[String]>,
     tests: Vec<String>,
 }
 
@@ -38,28 +39,42 @@ pub(super) fn listing(args: &[String]) -> Vec<String> {
 /// Each binary's kept tests, at most `PER_GROUP` to a group, each group every n-th test so slow
 /// neighbours part; `None` for an unreadable or empty list, which nextest then runs whole.
 pub(super) fn grouped(json: &str) -> Option<Vec<Group>> {
-    let list: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mut list: serde_json::Value = serde_json::from_str(json).ok()?;
+    let serde_json::Value::Object(suites) = list.get_mut("rust-suites")?.take() else {
+        return None;
+    };
     let mut groups = Vec::new();
-    for (binary, suite) in list.get("rust-suites")?.as_object()? {
-        let cases = suite
-            .get("testcases")
-            .and_then(serde_json::Value::as_object);
+    for (binary, mut suite) in suites {
+        // A kind cargo has no flag for ends the grouping only when the binary holds a test to run.
+        let target = picked(&suite);
+        let Some(serde_json::Value::Object(cases)) =
+            suite.get_mut("testcases").map(serde_json::Value::take)
+        else {
+            continue;
+        };
         let tests: Vec<String> = cases
             .into_iter()
-            .flatten()
             .filter(|(_, case)| {
                 case["ignored"] == false && case["filter-match"]["status"] == "matches"
             })
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| name)
             .collect();
         if tests.is_empty() {
             continue;
         }
-        let (target, count) = (picked(suite)?, tests.len().div_ceil(PER_GROUP));
-        groups.extend((0..count).map(|first| Group {
-            binary: binary.clone(),
-            target: target.clone(),
-            tests: tests.iter().skip(first).step_by(count).cloned().collect(),
+        let (target, count) = (
+            Arc::<[String]>::from(target?),
+            tests.len().div_ceil(PER_GROUP),
+        );
+        let binary = Arc::<str>::from(binary);
+        let mut dealt: Vec<Vec<String>> = vec![Vec::new(); count];
+        for (at, test) in tests.into_iter().enumerate() {
+            dealt[at % count].push(test);
+        }
+        groups.extend(dealt.into_iter().map(|tests| Group {
+            binary: Arc::clone(&binary),
+            target: Arc::clone(&target),
+            tests,
         }));
     }
     (!groups.is_empty()).then_some(groups)
@@ -168,13 +183,18 @@ fn stopped_on(group: &Group, stopped: &exec::ExecError) -> Option<String> {
 
 /// What nextest runs again: each group that did not pass, less the test chock stopped it in. With
 /// them, each such test under its binary's name. A group miri refused ends the suite instead.
-pub(super) fn left(grouped: &[Group], ended: &[Option<Ended>]) -> Result<Left, String> {
+pub(super) fn left(grouped: Vec<Group>, ended: &[Option<Ended>]) -> Result<Left, String> {
+    let refused = ended.iter().find_map(|ended| match ended {
+        Some(Err(Fault::Refused(why))) => Some(why),
+        _ => None,
+    });
+    if let Some(why) = refused {
+        return Err(why.clone());
+    }
     let mut left = (Vec::new(), Vec::new());
-    for (group, ended) in grouped.iter().zip(ended) {
-        let mut group = group.clone();
+    for (mut group, ended) in grouped.into_iter().zip(ended) {
         match ended {
             Some(Ok(_)) => continue,
-            Some(Err(Fault::Refused(why))) => return Err(why.clone()),
             Some(Err(Fault::Stopped(test))) => {
                 left.1.push(key(&group.binary, test));
                 group.tests.retain(|own| own != test);
@@ -205,7 +225,7 @@ pub(super) fn slowest_first(groups: &[Group], recorded: &BTreeMap<String, u64>) 
 }
 
 /// A nextest filter that picks the tests of `groups`, each in its own binary.
-fn filter(groups: &[&Group]) -> String {
+fn filter(groups: &[Group]) -> String {
     let each = groups.iter().map(|group| {
         let tests: Vec<String> = group
             .tests
@@ -219,7 +239,7 @@ fn filter(groups: &[&Group]) -> String {
 
 /// The nextest run of the failed groups, one test to a process, which names each test that fails.
 /// The filter holds only this part's tests, so the partition goes.
-pub(super) fn rerun(args: &[String], failed: &[&Group]) -> Vec<String> {
+pub(super) fn rerun(args: &[String], failed: &[Group]) -> Vec<String> {
     let filter = filter(failed);
     if filter.len() > LONGEST {
         return args.to_vec();
@@ -244,8 +264,8 @@ mod tests {
     /// Library tests of chock, named in `tests` with a space between them.
     fn group(binary: &str, tests: &str) -> Group {
         Group {
-            binary: binary.to_string(),
-            target: words("-p chock --lib"),
+            binary: binary.into(),
+            target: words("-p chock --lib").into(),
             tests: words(tests),
         }
     }
@@ -283,7 +303,7 @@ mod tests {
             suite("test", &cases)
         );
         let mut cli = group("chock::cli", "a");
-        cli.target = words("-p chock --test cli");
+        cli.target = words("-p chock --test cli").into();
         assert_eq!(grouped(&json).unwrap(), [cli]);
     }
 
@@ -299,7 +319,7 @@ mod tests {
         ] {
             let json = format!(r#"{{"rust-suites": {{"b": {}}}}}"#, suite(kind, &case("a")));
             let target = &grouped(&json).unwrap()[0].target;
-            assert_eq!(*target, words(&format!("-p chock {flags}")), "{kind}");
+            assert_eq!(**target, words(&format!("-p chock {flags}")), "{kind}");
         }
         let odd = format!(
             r#"{{"rust-suites": {{"b": {}}}}}"#,
@@ -479,9 +499,9 @@ mod tests {
         ];
         let again = vec![group("bin", "e"), group("doc", "f"), group("xtask", "g")];
         let named = vec!["cli c".to_string(), "bin d".to_string()];
-        assert_eq!(left(&grouped, &ended), Ok((again, named)));
+        assert_eq!(left(grouped.to_vec(), &ended), Ok((again, named)));
         ended[4] = Some(Err(Fault::Refused("miri cannot emulate it".to_string())));
-        let why = left(&grouped, &ended).unwrap_err();
+        let why = left(grouped.to_vec(), &ended).unwrap_err();
         assert_eq!(why, "miri cannot emulate it");
     }
 
@@ -511,7 +531,7 @@ mod tests {
             "(binary_id(=chock) & (test(=a) | test(=b))) | (binary_id(=chock::cli) & (test(=c)))";
         let mut kept = words("nextest run --features x -E");
         kept.push(picked.to_string());
-        assert_eq!(rerun(&args, &[&lib, &cli]), kept);
+        assert_eq!(rerun(&args, &[lib, cli]), kept);
     }
 
     #[test]
@@ -521,17 +541,13 @@ mod tests {
             tests: vec!["x".repeat(long)],
             ..group("b", "")
         };
-        let spare = LONGEST - filter(&[&named(0)]).len();
+        let spare = LONGEST - filter(&[named(0)]).len();
         let fits = named(spare);
         let mut kept = words("run -E");
-        kept.push(filter(&[&fits]));
+        kept.push(filter(std::slice::from_ref(&fits)));
+        assert_eq!(rerun(&args, &[fits]), kept, "a filter of `LONGEST` is used");
         assert_eq!(
-            rerun(&args, &[&fits]),
-            kept,
-            "a filter of `LONGEST` is used"
-        );
-        assert_eq!(
-            rerun(&args, &[&named(spare + 1)]),
+            rerun(&args, &[named(spare + 1)]),
             args,
             "past it the part runs whole"
         );

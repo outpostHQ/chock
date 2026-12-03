@@ -111,8 +111,7 @@ pub fn parse(text: &str) -> Result<Vec<Download>, ParseError> {
             key: key.to_string(),
             why: format!("uses ${{{name}}}, which no earlier line of the file sets"),
         })?;
-        set.insert(key, value.clone());
-        let value = value.as_str();
+        let value = set.entry(key).insert_entry(value).into_mut().as_str();
         if let Some(stem) = key.strip_suffix("_VERSION") {
             versions.push((stem.to_string(), value.to_string()));
         } else if let Some(stem) = key.strip_suffix("_SETUP") {

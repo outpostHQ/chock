@@ -299,6 +299,20 @@ pub(super) fn forgets(
     })
 }
 
+/// Each key of a `gone` file, out of the series of the gate kept as `name` when that gate keeps a
+/// number for each file: the totals before and after, or `None` when no key went.
+fn dropped(name: &str, series: &mut Series, gone: &dyn Fn(&str) -> bool) -> Option<(u64, u64)> {
+    let gate = name.split_once('@').map_or(name, |(gate, _)| gate);
+    if !crate::gates::holds_each_file(gate) {
+        return None;
+    }
+    let (before, total) = (series.0.len(), series.summed());
+    series
+        .0
+        .retain(|key, _| !gone(crate::run::baseline::file_of(key)));
+    (series.0.len() != before).then(|| (total, series.summed()))
+}
+
 /// `settled`, less each key of a `gone` file in every gate that keeps a number for each file, on
 /// every system; `None` when it has nothing to write or to say.
 pub(super) fn forgotten(
@@ -313,28 +327,26 @@ pub(super) fn forgotten(
         moved,
         ..
     } = &mut settled;
+    let mut unsaid = Vec::new();
     for (name, series) in &mut record.gates {
-        let gate = name.split_once('@').map_or(name.as_str(), |(gate, _)| gate);
-        let (before, total) = (series.0.len(), series.0.values().sum::<u64>());
-        if crate::gates::holds_each_file(gate) {
-            series
-                .0
-                .retain(|key, _| !gone(crate::run::baseline::file_of(key)));
-        }
-        if series.0.len() == before {
+        let Some((total, now)) = dropped(name, series, gone) else {
             continue;
-        }
-        let now = series.0.values().sum::<u64>();
+        };
         let said = lowered
             .iter()
             .find(|was| crate::run::baseline::kept_here(was) == *name);
-        if let Some(was) = said {
-            moved.entry(was.clone()).or_insert((total, now)).1 = now;
-        } else {
-            lowered.push(name.clone());
-            moved.insert(name.clone(), (total, now));
+        // A gate this run lowered has its totals from `take`; only the later one moves.
+        match said.and_then(|was| moved.get_mut(was)) {
+            Some(totals) => totals.1 = now,
+            None => unsaid.push((name.as_str(), (total, now))),
         }
     }
+    lowered.extend(unsaid.iter().map(|(name, _)| name.to_string()));
+    moved.extend(
+        unsaid
+            .into_iter()
+            .map(|(name, totals)| (name.to_string(), totals)),
+    );
     (!settled.said().is_empty()).then_some(settled)
 }
 

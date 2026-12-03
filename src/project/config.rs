@@ -466,13 +466,13 @@ impl Config {
     /// The target and profile in cargo's own spelling, for the tools that take cargo's flags.
     #[must_use]
     pub fn cargo_build(&self) -> Vec<String> {
-        let mut asked = Vec::new();
-        for (flag, value) in [("--target", &self.target), ("--profile", &self.profile)] {
-            if let Some(value) = value {
-                asked.extend([flag.to_string(), value.clone()]);
-            }
-        }
+        let set = [("--target", &self.target), ("--profile", &self.profile)];
+        let asked = set
+            .into_iter()
+            .filter_map(|(flag, value)| Some((flag, value.as_deref()?)));
         asked
+            .flat_map(|(flag, value)| [flag.to_string(), value.to_string()])
+            .collect()
     }
 
     /// `true` when this changed the set, so a caller can tell "switched on" from "already on".

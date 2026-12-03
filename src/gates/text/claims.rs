@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::gates::metrics::prodlines;
 use crate::gates::metrics::testlint::finding;
@@ -46,7 +47,7 @@ const NOT_A_NAME: [&str; 12] = [
 ];
 
 /// `(kind, file, line)` of each definition, under its name.
-type Defined = BTreeMap<String, Vec<(&'static str, String, usize)>>;
+type Defined = BTreeMap<String, Vec<(&'static str, Rc<str>, usize)>>;
 
 /// One `file:line` citation in a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,19 +137,35 @@ impl Tree {
     }
 }
 
-fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
+/// Every file of the tree that the walk keeps, as the repository names it.
+pub(super) fn files(ctx: &Ctx) -> Result<Vec<String>, String> {
     let seen = |name: &str| !project::SKIPPED.contains(&name);
     let paths = project::walked(&ctx.listing, &ctx.root, &seen, &|_, _| true)?;
-    let shown = paths.iter().map(|path| project::relative(&ctx.root, path));
-    let files: Vec<String> = shown.collect();
+    Ok(paths
+        .iter()
+        .map(|path| project::relative(&ctx.root, path))
+        .collect())
+}
+
+/// Each Markdown file of `files` with its text, or why it cannot be read.
+pub(super) fn markdown<'f>(
+    ctx: &Ctx,
+    files: &'f [String],
+) -> impl Iterator<Item = Result<(&'f str, String), String>> {
+    let is_doc = |file: &&String| Path::new(file).extension().is_some_and(|ext| ext == "md");
+    files.iter().filter(is_doc).map(|file| {
+        let text = std::fs::read_to_string(ctx.root.join(file));
+        Ok((file.as_str(), text.map_err(|e| format!("{file}: {e}"))?))
+    })
+}
+
+fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
+    let files = files(ctx)?;
     let mut tree = Tree::of(files.iter().map(String::as_str));
     let mut docs = Vec::new();
-    for file in files
-        .iter()
-        .filter(|file| Path::new(file).extension().is_some_and(|ext| ext == "md"))
-    {
-        let text = std::fs::read_to_string(ctx.root.join(file));
-        docs.push((file, read(&text.map_err(|e| format!("{file}: {e}"))?)));
+    for doc in markdown(ctx, &files) {
+        let (file, text) = doc?;
+        docs.push((file, read(&text)));
     }
     let names_a_symbol = |absent: &[Absent]| absent.iter().any(|item| !is_a_path(&item.name));
     if docs
@@ -351,9 +368,10 @@ fn definition(claim: &Absent, tree: &Tree) -> Option<String> {
 fn defined(ctx: &Ctx) -> Result<Defined, String> {
     let mut by_name = Defined::new();
     for (file, found) in prodlines::for_each_source(ctx, &|src| Ok(definitions(src)))? {
+        let file: Rc<str> = file.into();
         for (name, kind, line) in found {
             let same_name = by_name.entry(name).or_default();
-            same_name.push((kind, file.clone(), line));
+            same_name.push((kind, Rc::clone(&file), line));
         }
     }
     Ok(by_name)
@@ -635,7 +653,7 @@ mod tests {
     #[test]
     fn a_claim_of_absence_is_refuted_by_a_file_or_by_a_definition_of_the_kind_claimed() {
         let mut tree = Tree::of(["src/gone.rs", "docs/a/notes.md", "docs/b/notes.md"]);
-        let at = |kind, file: &str, line| (kind, file.to_string(), line);
+        let at = |kind, file: &str, line| (kind, Rc::from(file), line);
         let defs = vec![
             at("struct", "src/a.rs", 4),
             at("fn", "src/b.rs", 9),

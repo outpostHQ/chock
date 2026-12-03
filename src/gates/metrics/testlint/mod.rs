@@ -366,6 +366,11 @@ fn shell_harnesses(ctx: &Ctx) -> Result<Vec<Finding>, String> {
 mod tests {
     use super::*;
 
+    /// What the tests of one file break.
+    fn found(src: &str) -> Vec<String> {
+        found_in(&[("src/thing.rs", src)])
+    }
+
     /// What the tests of these files break, the rules that need every file included.
     fn found_in(files: &[(&str, &str)]) -> Vec<String> {
         let scan = |(file, src): &(&str, &str)| scan::scan_source(file, src);
@@ -373,10 +378,6 @@ mod tests {
         let mut all = assertionless(&scans);
         all.extend(scans.iter().flat_map(per_test::in_file));
         Finding::rendered(&all)
-    }
-
-    fn found(src: &str) -> Vec<String> {
-        found_in(&[("src/thing.rs", src)])
     }
 
     /// What the `early-return` rule finds in one file.
@@ -480,52 +481,42 @@ mod tests {
         assert_eq!(found_in(&apart), [""; 0]);
     }
 
+    /// A helper asserts for the test that calls it or hands it whole to a runner; `f::<T>(x)` and
+    /// `f(x)` are one call. Mutant: drop the turbofish case in `names_one`.
     #[test]
-    fn a_test_asserts_through_a_helper_it_hands_to_a_runner() {
+    fn a_helper_asserts_when_called_or_handed_on_whole_and_not_inside_a_larger_argument() {
         let says = "fn says(out: &str) { assert!(out.contains(\"x\")); }\n";
-        for body in ["run(says).await", "run(1, says, 2)", "run(says, 2)"] {
-            let src = format!("{says}#[test]\nfn reads_a_file() {{ {body} }}\n");
-            assert_eq!(found_in(&[("tests/it.rs", &src)]), [""; 0], "{body}");
-        }
-    }
-
-    /// `f::<T>(x)` and `f(x)` are the same call to `f`, and `run(f::<T>)` hands `f` on as `run(f)`
-    /// does. Mutant: drop the turbofish case in `names_one`.
-    #[test]
-    fn a_helper_called_with_a_turbofish_is_the_same_call() {
         let twin = "fn twin<M: Default + PartialEq>(x: M) { assert!(x == M::default()); }\n";
-        let read = |body: &str| {
-            let src = format!("{twin}#[test]\nfn reads_a_file() {{ {body}; }}\n");
+        let read = |helper: &str, body: &str| {
+            let src = format!("{helper}#[test]\nfn reads_a_file() {{ {body} }}\n");
             found_in(&[("tests/it.rs", &src)])
         };
-        for body in [
-            "twin(0_u8)",
-            "twin::<u8>(0)",
-            "twin::<Vec<Vec<u8>>>(Vec::new())",
-            "twin::<fn() -> u8>(f)",
-            "run(twin::<u8>)",
-            "run(1, twin::<u8>, 2)",
-        ] {
-            assert_eq!(read(body), [""; 0], "{body}");
+        let asserting = [
+            (says, "run(says).await"),
+            (says, "run(1, says, 2)"),
+            (says, "run(says, 2)"),
+            (twin, "twin(0_u8);"),
+            (twin, "twin::<u8>(0);"),
+            (twin, "twin::<Vec<Vec<u8>>>(Vec::new());"),
+            (twin, "twin::<fn() -> u8>(f);"),
+            (twin, "run(twin::<u8>);"),
+            (twin, "run(1, twin::<u8>, 2);"),
+        ];
+        for (helper, body) in asserting {
+            assert_eq!(read(helper, body), [""; 0], "{body}");
         }
         let expected = "tests/it.rs:2: no-assertion: `reads_a_file` asserts nothing";
-        for body in ["twin::<u8>", "run(twin::<u8>.x)", "twin::<(u8)"] {
-            assert_eq!(read(body), [expected], "{body}");
-        }
-    }
-
-    #[test]
-    fn a_name_of_a_helper_inside_a_larger_argument_hands_nothing_on() {
-        let says = "fn says(out: &str) { assert!(out.contains(\"x\")); }\n";
-        for body in [
-            "run(&says)",
-            "run(says.len())",
-            "run(1, says.len(), 2)",
-            "let says = 1;",
-        ] {
-            let src = format!("{says}#[test]\nfn reads_a_file() {{ {body} }}\n");
-            let expected = "tests/it.rs:2: no-assertion: `reads_a_file` asserts nothing";
-            assert_eq!(found_in(&[("tests/it.rs", &src)]), [expected], "{body}");
+        let silent = [
+            (says, "run(&says)"),
+            (says, "run(says.len())"),
+            (says, "run(1, says.len(), 2)"),
+            (says, "let says = 1;"),
+            (twin, "twin::<u8>;"),
+            (twin, "run(twin::<u8>.x);"),
+            (twin, "twin::<(u8);"),
+        ];
+        for (helper, body) in silent {
+            assert_eq!(read(helper, body), [expected], "{body}");
         }
     }
 

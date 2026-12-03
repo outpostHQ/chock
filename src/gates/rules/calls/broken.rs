@@ -32,33 +32,40 @@ pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<Broken>, String> {
     for item in production(&file.items) {
         found.visit_item(item);
     }
-    let mut broken = Vec::new();
-    for Function { name, made } in found.done {
-        let mut rules_broken = Vec::new();
-        for (index, rule) in rules.iter().enumerate() {
-            let Some(first) = made
-                .iter()
-                .filter(|call| rule.call.calls(&call.callee))
-                .min_by_key(|call| call.end)
-            else {
-                continue;
-            };
-            let before = |pattern: &Pattern| {
-                made.iter()
-                    .any(|call| call.end < first.end && pattern.calls(&call.callee))
-            };
-            let with = |pattern: &Pattern| made.iter().any(|call| pattern.calls(&call.callee));
-            if rule.after.as_ref().is_some_and(|after| !before(after))
-                || rule.with.as_ref().is_some_and(|other| !with(other))
-            {
-                rules_broken.push((index, first.line));
-            }
-        }
-        if !rules_broken.is_empty() {
-            broken.push((name, rules_broken));
+    let broken = found
+        .done
+        .into_iter()
+        .filter_map(|Function { name, made }| {
+            let rules_broken = broken_by(&made, rules);
+            (!rules_broken.is_empty()).then_some((name, rules_broken))
+        });
+    Ok(broken.collect())
+}
+
+/// Each rule that the calls a function `made` break, by its place in `rules`, with the line of
+/// the rule's first call.
+fn broken_by(made: &[Made], rules: &[Rule]) -> Vec<(usize, u32)> {
+    let mut rules_broken = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let Some(first) = made
+            .iter()
+            .filter(|call| rule.call.calls(&call.callee))
+            .min_by_key(|call| call.end)
+        else {
+            continue;
+        };
+        let before = |pattern: &Pattern| {
+            made.iter()
+                .any(|call| call.end < first.end && pattern.calls(&call.callee))
+        };
+        let with = |pattern: &Pattern| made.iter().any(|call| pattern.calls(&call.callee));
+        if rule.after.as_ref().is_some_and(|after| !before(after))
+            || rule.with.as_ref().is_some_and(|other| !with(other))
+        {
+            rules_broken.push((index, first.line));
         }
     }
-    Ok(broken)
+    rules_broken
 }
 
 /// A function by its name, with each rule it breaks: the rule's index and the line of the call.

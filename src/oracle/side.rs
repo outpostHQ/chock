@@ -35,7 +35,7 @@ const CLOSED: &str = "http://127.0.0.1:9";
 const INHERITED: [&str; 4] = ["PATH", "SystemRoot", "PATHEXT", "ComSpec"];
 
 /// The token that stands for a side's own directory.
-const DIR: &str = "<DIR>";
+pub(super) const DIR: &str = "<DIR>";
 
 /// One build in its own directories: `work` holds the fixture, `home` and `tmp` start empty.
 pub(super) struct Side<'a> {

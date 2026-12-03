@@ -89,7 +89,7 @@ pub(super) fn read_git_hook_declarations(out: &exec::Output) -> Result<Vec<GitHo
     if !out.stdout.ends_with('\0') {
         return Err("Git hook declarations have no complete record".to_string());
     }
-    let mut hooks = std::collections::BTreeMap::<String, GitHook>::new();
+    let mut hooks: Vec<GitHook> = Vec::new();
     for record in out.stdout.split_terminator('\0') {
         let (key, value) = record
             .split_once('\n')
@@ -99,17 +99,25 @@ pub(super) fn read_git_hook_declarations(out: &exec::Output) -> Result<Vec<GitHo
         };
         let (name, field) = rest.rsplit_once('.').ok_or("unreadable Git hook key")?;
         let name = format!("chock-{name}");
-        let hook = hooks.entry(name.clone()).or_insert_with(|| GitHook {
-            name,
-            ..GitHook::default()
-        });
+        let at = hooks
+            .iter()
+            .position(|hook| hook.name == name)
+            .unwrap_or_else(|| {
+                hooks.push(GitHook {
+                    name,
+                    ..GitHook::default()
+                });
+                hooks.len() - 1
+            });
+        let hook = &mut hooks[at];
         match field {
             "event" => hook.events.push(value.to_string()),
             "command" => hook.command = Some(value.to_string()),
             _ => return Err("unrecognized Git hook field".to_string()),
         }
     }
-    Ok(hooks.into_values().collect())
+    hooks.sort_by(|one, other| one.name.cmp(&other.name));
+    Ok(hooks)
 }
 
 /// The first git that runs hooks declared in config, alongside the hooks directory.

@@ -84,7 +84,7 @@ fn keyed<'a>(findings: impl Iterator<Item = &'a Found>) -> Measurement {
     let mut details = Details::new();
     for found in findings {
         let key = format!("{}#{}", found.file, found.rule);
-        series.set(&key, series.get(&key).unwrap_or(0) + 1);
+        series.add_one(&key);
         site(&mut details, key, found);
     }
     Measurement {

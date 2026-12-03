@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 use std::path::Path;
+use std::rc::Rc;
 
 use super::claims;
+use crate::gates::metrics::prodlines;
 use crate::gates::metrics::testlint::scan;
-use crate::project;
 use crate::run::Measurement;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
@@ -34,41 +35,38 @@ pub const GATE: Gate = Gate {
 const OPENS: &str = "test:";
 
 /// Each pin as its file and test name, with the document and line of each place that writes it.
-type Pinned = BTreeMap<(String, String), Vec<(String, usize)>>;
+type Pinned = BTreeMap<(String, String), Vec<(Rc<str>, usize)>>;
 
 /// What a pin into one file may name, `Ok(Err(why))` where no pin into it can hold, or `Err` for a
 /// file that is there and cannot be read.
 type Names = Result<Result<BTreeSet<String>, String>, String>;
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
-    let seen = |name: &str| !project::SKIPPED.contains(&name);
-    let paths = project::walked(&ctx.listing, &ctx.root, &seen, &|_, _| true)?;
-    let shown = paths.iter().map(|path| project::relative(&ctx.root, path));
+    let files = claims::files(ctx)?;
     let mut pinned = Pinned::new();
-    for doc in shown.filter(|file| Path::new(file).extension().is_some_and(|ext| ext == "md")) {
-        let text = std::fs::read_to_string(ctx.root.join(&doc));
-        for (key, line) in pins(&text.map_err(|e| format!("{doc}: {e}"))?) {
-            pinned.entry(key).or_default().push((doc.clone(), line));
-        }
+    for doc in claims::markdown(ctx, &files) {
+        let (doc, text) = doc?;
+        prodlines::filed(&mut pinned, doc, pins(&text));
     }
-    let place = |(doc, line): &(String, usize)| {
+    let place = |(doc, line): &(Rc<str>, usize)| {
         Place::at("pin", doc, u32::try_from(*line).unwrap_or(u32::MAX))
     };
     let mut measured = Measurement::of(Series::new(), Vec::new());
     let mut files: BTreeMap<&str, Names> = BTreeMap::new();
     for ((file, name), places) in &pinned {
         let key = format!("{file}#{name}");
-        let read = files
-            .entry(file.as_str())
-            .or_insert_with(|| names_in(&ctx.root, file));
-        let lost = match read {
-            Err(unread) => {
-                measured.unmeasured.push(unread.clone());
-                continue;
-            }
-            Ok(Err(why)) => Some(why.clone()),
+        let read = files.entry(file.as_str()).or_insert_with(|| {
+            let read = names_in(&ctx.root, file);
+            measured
+                .unmeasured
+                .extend(read.as_ref().err().map(String::to_string));
+            read
+        });
+        let lost: Option<std::borrow::Cow<'_, str>> = match read {
+            Err(_) => continue,
+            Ok(Err(why)) => Some(why.as_str().into()),
             Ok(Ok(names)) => (!names.contains(name))
-                .then(|| format!("`{file}` has no test and no table row named `{name}`")),
+                .then(|| format!("`{file}` has no test and no table row named `{name}`").into()),
         };
         measured.series.set(&key, u64::from(lost.is_some()));
         if let Some(why) = lost {

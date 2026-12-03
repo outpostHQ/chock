@@ -1,8 +1,10 @@
 //! Production lines: a Rust file's lines once its test code is taken out. Parsed rather than
 //! matched, so a module gated from its parent's file is found.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use proc_macro2::TokenTree;
 use syn::spanned::Spanned;
@@ -353,6 +355,18 @@ pub(crate) fn skip_dir(name: &str) -> bool {
         || name.starts_with('.')
 }
 
+/// Each thing `found` in `file`, under its key, beside the one name of the file that they share.
+pub(crate) fn filed<K: Ord, T>(
+    map: &mut BTreeMap<K, Vec<(Rc<str>, T)>>,
+    file: &str,
+    found: impl IntoIterator<Item = (K, T)>,
+) {
+    let file: Rc<str> = file.into();
+    for (key, at) in found {
+        map.entry(key).or_default().push((Rc::clone(&file), at));
+    }
+}
+
 /// Runs `of` over every source the walk keeps, including files gated test-only from a parent. An
 /// error is fatal only for a file some crate compiles.
 /// # Errors
@@ -488,7 +502,7 @@ where
     for (shown, hits) in read {
         for (sub, line) in hits {
             let key = format!("{shown}#{sub}");
-            series.set(&key, series.get(&key).unwrap_or(0) + 1);
+            series.add_one(&key);
             let detail: &mut Detail = details.entry(key).or_default();
             if detail.line.is_none() {
                 detail.line = Some(line);
@@ -554,6 +568,21 @@ mod tests {
     use super::*;
     use crate::run::report::Place;
     use crate::testdir::tree;
+
+    #[test]
+    fn what_a_file_holds_is_filed_under_each_key_with_the_name_of_its_file() {
+        let mut map = BTreeMap::new();
+        filed(&mut map, "a.rs", [("f", 1), ("g", 2)]);
+        filed(&mut map, "b.rs", [("f", 7)]);
+        let said = |key| -> Vec<(&str, u32)> {
+            map[key]
+                .iter()
+                .map(|(file, at): &(Rc<str>, u32)| (&**file, *at))
+                .collect()
+        };
+        assert_eq!(said("f"), [("a.rs", 1), ("b.rs", 7)]);
+        assert_eq!(said("g"), [("a.rs", 2)]);
+    }
 
     fn count(src: &str) -> Result<usize, String> {
         Ok(scan(src)?.0)

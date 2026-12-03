@@ -60,17 +60,15 @@ pub fn reached(metadata: &str, not_shipped: &[String]) -> Result<Reached, String
 /// Everything the seeds reach through the package's own feature table. An entry naming another
 /// crate (`dep:x`, `x/y`) leaves this package, so only bare names continue the walk.
 fn closure(seeds: &BTreeSet<String>, table: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
-    let mut found: BTreeSet<String> = BTreeSet::new();
-    let mut rest: Vec<String> = seeds.iter().cloned().collect();
+    let mut found = BTreeSet::new();
+    let mut rest: Vec<&str> = seeds.iter().map(String::as_str).collect();
     while let Some(name) = rest.pop() {
-        if !found.insert(name.clone()) {
+        if found.contains(name) {
             continue;
         }
-        for entry in table.get(&name).into_iter().flatten() {
-            if !entry.contains('/') && !entry.starts_with("dep:") {
-                rest.push(entry.clone());
-            }
-        }
+        found.insert(name.to_string());
+        let entries = table.get(name).into_iter().flatten().map(String::as_str);
+        rest.extend(entries.filter(|entry| !entry.contains('/') && !entry.starts_with("dep:")));
     }
     found
 }

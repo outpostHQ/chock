@@ -106,8 +106,8 @@ fn suite(
         )
     });
     // nextest would meet the same refusal, so the suite ends here rather than paying for it twice.
-    let (failed, stopped) = groups::left(&grouped, &ended)?;
-    let failed: Vec<&groups::Group> = failed.iter().collect();
+    let ran = grouped.len();
+    let (failed, stopped) = groups::left(grouped, &ended)?;
     let mut tests_ms = std::collections::BTreeMap::new();
     tests_ms.extend(ended.into_iter().flatten().filter_map(Result::ok).flatten());
     // Where the time went, so a slow run shows whether the build, the cores or the tests cost it.
@@ -115,7 +115,7 @@ fn suite(
         "chock: miri built and listed in {} s, then ran {} groups, {at_once} at once, through {} s \
          of tests",
         built.as_secs(),
-        grouped.len(),
+        ran,
         tests_ms.values().sum::<u64>() / 1000
     );
     let outcome = if failed.is_empty() {
@@ -300,18 +300,16 @@ fn advice(failed: &exec::ExecError) -> String {
 /// The package arguments: named packages win over exclusions; with neither, the whole workspace.
 fn scoped(scope: &crate::project::config::Scope) -> Vec<String> {
     let named = scope.packages.as_deref().unwrap_or_default();
-    if !named.is_empty() {
-        return named
-            .iter()
-            .flat_map(|package| ["-p".to_string(), package.clone()])
-            .collect();
-    }
-    let mut args = vec!["--workspace".to_string()];
-    for package in scope.exclude.as_deref().unwrap_or_default() {
-        args.push("--exclude".to_string());
-        args.push(package.clone());
-    }
-    args
+    let args: Vec<&str> = if named.is_empty() {
+        let left_out = scope.exclude.as_deref().unwrap_or_default().iter();
+        let left_out = left_out.flat_map(|package| ["--exclude", package.as_str()]);
+        std::iter::once("--workspace").chain(left_out).collect()
+    } else {
+        (named.iter())
+            .flat_map(|package| ["-p", package.as_str()])
+            .collect()
+    };
+    args.into_iter().map(str::to_string).collect()
 }
 
 /// The reason for a nightly with no Miri, or no nightly at all; `fixes::repair` reads it back.

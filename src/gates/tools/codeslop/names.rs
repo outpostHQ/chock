@@ -70,10 +70,13 @@ impl Names {
     fn bind(&mut self, pat: &syn::Pat, site: Site) {
         let mut idents = Vec::new();
         bound(pat, &mut idents);
-        let mut seen: Vec<String> = Vec::new();
+        let first = self.bindings.len();
         for ident in idents {
             let name = unraw(ident);
-            if !short(&name) || seen.contains(&name) {
+            let seen = self.bindings[first..]
+                .iter()
+                .any(|bound| bound.name == name);
+            if !short(&name) || seen {
                 continue;
             }
             let known = KNOWN.contains(&name.as_str())
@@ -81,7 +84,7 @@ impl Names {
             let line = line_of(ident.span());
             let index = self.bindings.len();
             self.bindings.push(Binding {
-                name: name.clone(),
+                name,
                 line,
                 last: line,
                 counts: !known,
@@ -89,7 +92,6 @@ impl Names {
             if let Some(scope) = self.scopes.last_mut() {
                 scope.push(index);
             }
-            seen.push(name);
         }
     }
 

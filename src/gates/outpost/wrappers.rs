@@ -1,8 +1,9 @@
 //! The wrapper gate: a shipped Rust function whose body is one call and that one function calls,
 //! read from Outpost's call graph. docs/gates.md holds the rule whole.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 
 use serde::Deserialize;
 use syn::visit::{self, Visit};
@@ -78,32 +79,39 @@ fn wrappers_in(ctx: &Ctx, graph: &Graph) -> Result<Measurement, String> {
     let mut files = Files::default();
     let mut read = Measurement::of(Series::new(), Vec::new());
     for (node, caller) in called_once(graph) {
-        if files.read(&ctx.root, &node.file)?.wrapper(node).is_none()
-            || prodlines::is_test_path(&caller.file)
-        {
-            continue;
-        }
-        files.read(&ctx.root, &caller.file)?;
-        let (Some(shape), Some(at)) = (files.held(&node.file, node), files.0.get(&caller.file))
-        else {
+        let file = files.read(&ctx.root, &node.file)?;
+        let Some(shape) = file.wrapper(node) else {
             continue;
         };
+        if prodlines::is_test_path(&caller.file) {
+            continue;
+        }
+        let at = files.read(&ctx.root, &caller.file)?;
         if at.in_tests(caller.line) || !at.calls(&node.name, caller) {
             continue;
         }
-        let (public, callee) = (shape.public, &shape.callee);
-        let why = if named.get(&node.name) != Some(&2) {
-            Some("the tree names it beyond that call")
-        } else if caller.file != node.file {
-            Some("its caller is in another file, which may not see what it uses")
-        } else if public {
-            Some("it is `pub`, so code outside this tree may call it")
-        } else {
-            None
-        };
-        record(&mut read, (node, &caller.name, callee), why);
+        let why = unsettled(&named, (node, shape), caller);
+        record(&mut read, (node, &caller.name, &shape.callee), why);
     }
     Ok(read)
+}
+
+/// Why a wrapper its one caller calls is not settled, or `None` when it is. `named` holds how
+/// many times the tree names each name.
+fn unsettled(
+    named: &BTreeMap<String, u64>,
+    (node, shape): (&Node, &Shape),
+    caller: &Node,
+) -> Option<&'static str> {
+    if named.get(&node.name) != Some(&2) {
+        Some("the tree names it beyond that call")
+    } else if caller.file != node.file {
+        Some("its caller is in another file, which may not see what it uses")
+    } else if shape.public {
+        Some("it is `pub`, so code outside this tree may call it")
+    } else {
+        None
+    }
 }
 
 /// Where `outpost` writes the call graph in the project; the gate removes the file once read.
@@ -205,22 +213,18 @@ fn record(read: &mut Measurement, (node, caller, inner): (&Node, &str, &str), wh
 
 /// Each file the gate reads, parsed once.
 #[derive(Default)]
-struct Files(HashMap<String, Parsed>);
+struct Files(HashMap<String, Rc<Parsed>>);
 
 impl Files {
-    fn read(&mut self, root: &Path, file: &str) -> Result<&Parsed, String> {
-        if !self.0.contains_key(file) {
-            let src = std::fs::read_to_string(root.join(file))
-                .map_err(|e| format!("outpost indexed {file}, which chock cannot read: {e}"))?;
-            let parsed = Parsed::of(&src).map_err(|why| format!("{file}: {why}"))?;
-            self.0.insert(file.to_string(), parsed);
+    fn read(&mut self, root: &Path, file: &str) -> Result<Rc<Parsed>, String> {
+        if let Some(parsed) = self.0.get(file) {
+            return Ok(Rc::clone(parsed));
         }
-        Ok(&self.0[file])
-    }
-
-    /// The wrapper shape of `node` in a file already read.
-    fn held(&self, file: &str, node: &Node) -> Option<&Shape> {
-        self.0.get(file)?.wrapper(node)
+        let src = std::fs::read_to_string(root.join(file))
+            .map_err(|e| format!("outpost indexed {file}, which chock cannot read: {e}"))?;
+        let parsed = Rc::new(Parsed::of(&src).map_err(|why| format!("{file}: {why}"))?);
+        self.0.insert(file.to_string(), Rc::clone(&parsed));
+        Ok(parsed)
     }
 }
 
