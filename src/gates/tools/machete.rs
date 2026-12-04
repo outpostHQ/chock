@@ -219,15 +219,9 @@ fn is_ident_char(c: char) -> bool {
 
 /// The sources of the crate behind `manifest`, found by cargo's layout.
 fn crate_sources(ctx: &Ctx, manifest: &str) -> Result<Vec<String>, String> {
-    let found = project::walked(
-        &ctx.listing,
-        &ctx.root,
-        &|name| !project::SKIPPED.contains(&name),
-        &|name, _| Path::new(name).extension().is_some_and(|ext| ext == "rs"),
-    )?;
     let mut out = Vec::new();
-    for path in &found {
-        if owns(manifest, &project::relative(&ctx.root, path)) {
+    for (shown, path) in crate::gates::metrics::prodlines::rust_files(ctx)? {
+        if owns(manifest, &shown) {
             out.extend(std::fs::read_to_string(path).ok());
         }
     }
@@ -244,10 +238,7 @@ fn owns(manifest: &str, shown: &str) -> bool {
     let Some(rest) = project::under(shown, dir) else {
         return false;
     };
-    rest == "build.rs"
-        || HOLDERS
-            .iter()
-            .any(|holder| project::under(rest, holder).is_some())
+    rest == "build.rs" || crate::gates::metrics::prodlines::under_any(rest, HOLDERS)
 }
 
 #[cfg(test)]
@@ -364,29 +355,36 @@ mod tests {
         assert!(err.contains("without naming a dependency"), "{err}");
     }
 
+    /// Each objection beside its crate's one source: a name in a macro argument forgives it, and a
+    /// source that never names it keeps it. An empty name would match every source, so it keeps it.
     #[test]
     fn a_dependency_named_only_as_a_macro_argument_is_not_reported_as_unused() {
-        let mut objected = Series::new();
-        objected.set("crates/language/Cargo.toml#tree-sitter-yaml", 1);
-        let sources = BTreeMap::from([(
-            "crates/language/Cargo.toml".to_string(),
-            vec!["conditional_lang!(tree_sitter_yaml, \"tree-sitter-yaml\")\n".to_string()],
-        )]);
-        assert_eq!(unnamed_anywhere(&objected, &sources), Series::new());
-    }
-
-    #[test]
-    fn a_dependency_the_crates_source_never_names_is_left_exactly_as_the_tool_reported_it() {
-        let mut objected = Series::new();
-        objected.set("Cargo.toml#regex", 1);
-        let sources = BTreeMap::from([(
-            "Cargo.toml".to_string(),
-            vec!["fn f() { serde_json::from_str(\"{}\"); }\n".to_string()],
-        )]);
-        assert_eq!(
-            unnamed_anywhere(&objected, &sources).get("Cargo.toml#regex"),
-            Some(1)
-        );
+        assert!(!names_crate(&["fn f() {}\n".to_string()], ""));
+        let argument = "conditional_lang!(tree_sitter_yaml, \"tree-sitter-yaml\")\n";
+        for (key, source, forgiven) in [
+            (
+                "crates/language/Cargo.toml#tree-sitter-yaml",
+                argument,
+                true,
+            ),
+            (
+                "Cargo.toml#regex",
+                "fn f() { serde_json::from_str(\"{}\"); }\n",
+                false,
+            ),
+            ("Cargo.toml", "fn f() {}\n", false),
+        ] {
+            let mut objected = Series::new();
+            objected.set(key, 1);
+            let manifest = key.split('#').next().unwrap().to_string();
+            let sources = BTreeMap::from([(manifest, vec![source.to_string()])]);
+            let kept = if forgiven {
+                Series::new()
+            } else {
+                objected.clone()
+            };
+            assert_eq!(unnamed_anywhere(&objected, &sources), kept, "{key}");
+        }
     }
 
     #[test]
@@ -409,19 +407,6 @@ mod tests {
         assert!(!owns("crates/a/Cargo.toml", "crates/b/src/lib.rs"));
         // Beside the manifest but in none of cargo's source directories.
         assert!(!owns("crates/a/Cargo.toml", "crates/a/notes.rs"));
-    }
-
-    /// An empty name would match every source and so forgive the finding.
-    #[test]
-    fn a_finding_naming_no_dependency_is_never_forgiven() {
-        assert!(!names_crate(&["fn f() {}\n".to_string()], ""));
-        let mut objected = Series::new();
-        objected.set("Cargo.toml", 1);
-        let sources = BTreeMap::from([("Cargo.toml".to_string(), vec!["fn f() {}\n".to_string()])]);
-        assert_eq!(
-            unnamed_anywhere(&objected, &sources).get("Cargo.toml"),
-            Some(1)
-        );
     }
 
     #[test]
@@ -510,16 +495,13 @@ mod tests {
     /// unifies the features. One with no features stays unused. Mutant: drop the features test.
     #[test]
     fn an_entry_that_only_turns_on_features_of_a_package_another_dependency_pulls_in_is_used() {
-        let used = unified(&graph(r#""span-locations""#, "null"), root()).unwrap();
+        let used = |name: &str| Ok(BTreeSet::from([format!("crates/app/Cargo.toml#{name}")]));
+        let features = r#""span-locations""#;
         assert_eq!(
-            used,
-            BTreeSet::from(["crates/app/Cargo.toml#proc-macro2".to_string()])
+            unified(&graph(features, "null"), root()),
+            used("proc-macro2")
         );
-        let renamed = unified(&graph(r#""span-locations""#, r#""pm2""#), root()).unwrap();
-        assert_eq!(
-            renamed,
-            BTreeSet::from(["crates/app/Cargo.toml#pm2".to_string()])
-        );
+        assert_eq!(unified(&graph(features, r#""pm2""#), root()), used("pm2"));
         // No features: the entry adds nothing, and `memchr` has features but nothing else reaches it.
         assert!(unified(&graph("", "null"), root()).unwrap().is_empty());
         assert!(unified("{}", root()).is_err());

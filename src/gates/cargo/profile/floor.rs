@@ -298,7 +298,16 @@ mod tests {
         clippy::todo clippy::print_stdout clippy::print_stderr clippy::panic_in_result_fn \
         clippy::as_conversions clippy::redundant_clone clippy::rc_buffer";
 
-    /// One crate whose manifest is `manifest`, with a clippy config at zero, held as `floor` says.
+    /// A workspace with no member yet, whose root holds the floor as `[workspace.lints]` but for
+    /// the line `dropped`.
+    fn workspace_without(dropped: &str) -> Sources {
+        let inherited = FLOOR.replace("[lints.", "[workspace.lints.");
+        let held = inherited.replace(dropped, "");
+        let mut sources = crate_of(&format!("[workspace]\n{held}"), Floor::Enforced);
+        sources.members.clear();
+        sources
+    }
+
     fn crate_of(manifest: &str, floor: Floor) -> Sources {
         let mut sources = Sources {
             root: manifest.to_string(),
@@ -488,11 +497,7 @@ mod tests {
 
     #[test]
     fn members_inheriting_the_workspace_lints_are_held_to_the_floor_once_at_the_root() {
-        let inherited = FLOOR
-            .replace("[lints.", "[workspace.lints.")
-            .replace("todo = \"deny\"\n", "");
-        let mut sources = crate_of(&format!("[workspace]\n{inherited}"), Floor::Enforced);
-        sources.members.clear();
+        let mut sources = workspace_without("todo = \"deny\"\n");
         inheriting(&mut sources);
         assert_eq!(
             failures(&sources),
@@ -523,11 +528,7 @@ mod tests {
 
     #[test]
     fn the_workspace_table_takes_the_lowest_promise_among_the_members_that_inherit_it() {
-        let inherited = FLOOR
-            .replace("[lints.", "[workspace.lints.")
-            .replace("allow_attributes_without_reason = \"deny\"\n", "");
-        let mut sources = crate_of(&format!("[workspace]\n{inherited}"), Floor::Enforced);
-        sources.members.clear();
+        let mut sources = workspace_without("allow_attributes_without_reason = \"deny\"\n");
         for (dir, promise) in [
             ("one", Some("1.80")),
             ("two", Some("1.60")),

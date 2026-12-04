@@ -1,33 +1,27 @@
 //! Blocking `std::fs`, `std::thread::sleep` and `std::net` calls inside an `async fn`, which stall
 //! the executor's thread; skipped inside a wrapper such as `spawn_blocking` that offloads it.
 
+use super::prodlines::shipped_hits;
+use crate::gates::rules::{Aliases, deeper, is_test, line_of, visit_each, walk_production};
+use crate::run::Gate;
+use crate::run::Group;
+use crate::run::Kind;
+use crate::run::baseline::Keys;
 use syn::Expr;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-
-use crate::gates::rules::{Aliases, is_test, line_of, walk_production};
-use crate::run::baseline::Keys;
-use crate::run::{Ctx, Gate, Group, Kind, Measurement};
-
-use super::prodlines::{for_each_shipped, tallied};
 
 /// The `blocking-async` gate: a blocking filesystem, sleep or network call inside an async fn.
 pub const GATE: Gate = Gate::new(
     "blocking-async",
     Group::Quality,
     Kind::AnnotatedRatchet {
-        measure,
+        measure: |ctx| shipped_hits(ctx, &hits, "call"),
         keys: Keys::Items,
         unit: "call(s)",
     },
     "a blocking `std::fs`, `std::thread::sleep` or `std::net` call inside an `async fn`",
 );
-
-fn measure(ctx: &Ctx) -> Result<Measurement, String> {
-    let read = for_each_shipped(ctx, &|src| hits(src))?;
-    let (series, details) = tallied(read, "call");
-    Ok(Measurement::detailed(series, details))
-}
 
 const BLOCKING_FS_FUNCTIONS: [&str; 14] = [
     "read_to_string",
@@ -75,18 +69,6 @@ struct Blocking {
 }
 
 impl Blocking {
-    fn within_async(&mut self, body: impl FnOnce(&mut Self)) {
-        self.asyncs = self.asyncs.saturating_add(1);
-        body(self);
-        self.asyncs = self.asyncs.saturating_sub(1);
-    }
-
-    fn within_wrapper(&mut self, body: impl FnOnce(&mut Self)) {
-        self.wrappers = self.wrappers.saturating_add(1);
-        body(self);
-        self.wrappers = self.wrappers.saturating_sub(1);
-    }
-
     fn fn_item(
         &mut self,
         attrs: &[syn::Attribute],
@@ -97,7 +79,7 @@ impl Blocking {
             return;
         }
         if asyncness.is_some() {
-            self.within_async(body);
+            deeper(self, |it| &mut it.asyncs, body);
         } else {
             body(self);
         }
@@ -105,17 +87,11 @@ impl Blocking {
 }
 
 impl<'ast> Visit<'ast> for Blocking {
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.fn_item(&node.attrs, node.sig.asyncness.as_ref(), |me| {
-            syn::visit::visit_item_fn(me, node);
+    visit_each!(|me, node, walk| {
+        me.fn_item(&node.attrs, node.sig.asyncness.as_ref(), |me| {
+            walk(me, node);
         });
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.fn_item(&node.attrs, node.sig.asyncness.as_ref(), |me| {
-            syn::visit::visit_impl_item_fn(me, node);
-        });
-    }
+    });
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         if node.default.is_some() {
@@ -127,7 +103,11 @@ impl<'ast> Visit<'ast> for Blocking {
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         if is_wrapper_call(node) {
-            self.within_wrapper(|me| syn::visit::visit_expr_call(me, node));
+            deeper(
+                self,
+                |it| &mut it.wrappers,
+                |me| syn::visit::visit_expr_call(me, node),
+            );
             return;
         }
         if self.asyncs > 0

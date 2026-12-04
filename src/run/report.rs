@@ -1815,13 +1815,7 @@ mod tests {
     /// A key of a gone file goes in each gate that keys by file, on each system; a crate stays.
     #[test]
     fn a_commit_forgets_the_records_of_a_file_that_is_gone() {
-        let series = |pairs: &[(&str, u64)]| {
-            let mut series = Series::new();
-            for (key, count) in pairs {
-                series.set(key, *count);
-            }
-            series
-        };
+        let series = Series::of;
         let mut held = Baseline::empty("0.1.0");
         held.set("slop", series(&[("src/a.rs", 3), ("src/gone.rs", 2)]));
         held.set("dupdeps", series(&[("serde", 2)]));

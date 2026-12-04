@@ -144,8 +144,9 @@ fn moved(names: Names, value: &Node) -> Option<(u32, String)> {
 mod tests {
     use super::*;
 
-    const SHA: &str = "8e5e7e5ab8b370d6c329ec480221332ada57f0ab";
-    const DIGEST: &str = "sha256:2b5e7e5ab8b370d6c329ec480221332ada57f0ab8e5e7e5ab8b370d6c329ec48";
+    pub(super) const SHA: &str = "8e5e7e5ab8b370d6c329ec480221332ada57f0ab";
+    pub(super) const DIGEST: &str =
+        "sha256:2b5e7e5ab8b370d6c329ec480221332ada57f0ab8e5e7e5ab8b370d6c329ec48";
 
     /// Each finding in a workflow as `line: message start`, the message cut before its fix.
     fn shown(text: &str) -> Vec<String> {

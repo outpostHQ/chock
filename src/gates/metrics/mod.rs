@@ -26,8 +26,7 @@ type TreeCase<'a> = (
 );
 
 /// What a rule's `hits` gives for one source: each pattern it found, at its line.
-#[cfg(test)]
-type Hits = Result<Vec<(&'static str, u32)>, String>;
+pub(crate) type Hits = Result<Vec<(&'static str, u32)>, String>;
 
 /// Checks that `measure` reads each case's tree as the rows it expects, and that the tree the
 /// parser rejects stops it with a reason that starts with `failure`.

@@ -333,6 +333,7 @@ fn keyed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::assert_rendered;
     use crate::run::baseline::Keep;
     use crate::testdir::Held;
 
@@ -631,10 +632,7 @@ mod tests {
     /// The `note` beside the warning is neither counted nor named.
     #[test]
     fn a_lens_past_its_record_names_where_its_findings_sit() {
-        let ctx = Ctx::for_root(
-            std::path::PathBuf::from("/nowhere"),
-            crate::run::baseline::Baseline::default(),
-        );
+        let ctx = Ctx::at(std::path::Path::new("/nowhere"));
         let check = checked_from(
             r#"{"contract": 1, "measures": [
               {"measure": "hazard_expensive_call_in_loop", "verdict": "passed", "findings": [
@@ -647,10 +645,9 @@ mod tests {
             measured.series.get("hazard_expensive_call_in_loop"),
             Some(1)
         );
-        let told: Vec<String> = Finding::rendered(&measured.findings);
-        assert_eq!(
-            told,
-            ["src/a.rs:4: hazard_expensive_call_in_loop: sync_all per item"]
+        assert_rendered(
+            &measured.findings,
+            &["src/a.rs:4: hazard_expensive_call_in_loop: sync_all per item"],
         );
     }
 

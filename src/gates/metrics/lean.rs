@@ -23,7 +23,8 @@ use syn::{
 use crate::gates::metrics::prodlines::Code;
 use crate::gates::metrics::{prodlines, splits};
 use crate::project;
-use crate::run::baseline::{Keys, Series};
+use crate::run::baseline::Keys;
+use crate::run::baseline::Series;
 use crate::run::report::{Detail, Finding, Place};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};

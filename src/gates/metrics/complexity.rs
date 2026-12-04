@@ -1,17 +1,17 @@
 //! Cognitive complexity per function, by Campbell's rules: how hard code is to follow, not how many
 //! paths run through it.
 
-use std::path::{Path, PathBuf};
-
-use syn::spanned::Spanned;
-use syn::visit::Visit;
-use syn::{Attribute, BinOp, Block, Expr, ExprBinary, ExprIf, Signature, Stmt};
-
+use crate::gates::rules::line_number;
 use crate::project;
-use crate::run::baseline::{Keys, Series};
+use crate::run::baseline::Keys;
+use crate::run::baseline::Series;
 use crate::run::report::{Detail, Place};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
+use std::path::{Path, PathBuf};
+use syn::spanned::Spanned;
+use syn::visit::Visit;
+use syn::{Attribute, BinOp, Block, Expr, ExprBinary, ExprIf, Signature, Stmt};
 
 /// Score past which a function is hard to follow; splitting it into helpers only hides the number.
 pub const HARD_TO_FOLLOW: u32 = 15;
@@ -165,8 +165,8 @@ fn walked(ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<String>), String> {
 /// # Errors
 /// When `source` does not parse as Rust.
 pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
-    let parsed =
-        syn::parse_file(source).map_err(|e| format!("{}: {e}", line_of(e.span().start().line)))?;
+    let parsed = syn::parse_file(source)
+        .map_err(|e| format!("{}: {e}", line_number(e.span().start().line)))?;
     Ok(bodies(&parsed, &|_| false)
         .into_iter()
         .map(|found| Function {
@@ -218,10 +218,6 @@ pub fn bodies<'ast>(file: &'ast syn::File, skip: &dyn Fn(&[Attribute]) -> bool) 
     collector.found
 }
 
-fn line_of(line: usize) -> u32 {
-    u32::try_from(line).unwrap_or(u32::MAX)
-}
-
 /// Whether a body is a free function or a method, which recurse in different ways.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
@@ -246,7 +242,7 @@ impl<'ast> Collector<'ast, '_> {
     ) {
         self.found.push(Body {
             name: sig.ident.to_string(),
-            line: line_of(sig.ident.span().start().line),
+            line: line_number(sig.ident.span().start().line),
             body,
             method: form == Form::Method,
             sig,
@@ -300,8 +296,8 @@ fn costliest(found: &Body<'_>) -> Option<Costliest> {
         if scorer.score > best.as_ref().map_or(0, |held| held.score) {
             let span = stmt.span();
             best = Some(Costliest {
-                line: line_of(span.start().line),
-                last: line_of(span.end().line),
+                line: line_number(span.start().line),
+                last: line_number(span.end().line),
                 score: scorer.score,
                 what: what(stmt),
             });
@@ -440,12 +436,7 @@ impl<'ast> Visit<'ast> for Scorer {
     /// through `Self::` or `self.`, since a bare name inside a method is another function.
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         if let Expr::Path(called) = &*node.func {
-            let names: Vec<String> = called
-                .path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
+            let names = crate::gates::rules::names(&called.path);
             self.recursive |= match names.as_slice() {
                 [only] => !self.method && *only == self.name,
                 [owner, own] => self.method && owner == "Self" && *own == self.name,
@@ -466,13 +457,7 @@ impl<'ast> Visit<'ast> for Scorer {
         self.nested(|s| s.visit_expr(&node.body));
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.nested(|s| s.visit_block(&node.block));
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.nested(|s| s.visit_block(&node.block));
-    }
+    crate::gates::rules::visit_each!(|me, node, _| me.nested(|s| s.visit_block(&node.block)));
 }
 
 /// The two operators cognitive complexity counts. `&` and `|` are arithmetic, not control flow.
@@ -497,6 +482,7 @@ fn runs(ops: &[Logic]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::baseline::Keys;
     use crate::testdir::tree;
 
     fn scored(source: &str) -> u32 {

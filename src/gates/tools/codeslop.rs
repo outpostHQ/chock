@@ -284,6 +284,7 @@ fn all_hits(ran: &exec::Output, ctx: &Ctx) -> Result<Vec<Hit>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::said;
     use std::fmt::Write as _;
 
     /// What one clippy run measured, or why it measured nothing: the measure without the run.
@@ -353,7 +354,7 @@ mod tests {
             details.get("clippy::d").unwrap().places,
             [Place::at("hit", "src/d.rs", 7)]
         );
-        let measured = from_run(&ran(0, &real_run(), "")).unwrap();
+        let measured = from_run(&said(0, &real_run(), "")).unwrap();
         assert_eq!(measured.details, placed(&hits(&real_run()), &[]));
         let names: Vec<&str> = measured.details.keys().map(String::as_str).collect();
         assert_eq!(names, ["clippy::let_and_return", "clippy::redundant_clone"]);
@@ -458,12 +459,8 @@ mod tests {
             file: Some("src/lib.rs".into()),
             line: Some(line),
         };
-        let found = all_hits(&ran(0, "", ""), &ctx).unwrap();
+        let found = all_hits(&said(0, "", ""), &ctx).unwrap();
         assert_eq!(found, [hit(LONG_LITERAL, 1), hit(SHORT_NAME, 3)]);
-    }
-
-    fn ran(code: i32, stdout: &str, stderr: &str) -> exec::Output {
-        exec::Output::of(Some(code), stdout, stderr)
     }
 
     fn real_run() -> String {
@@ -649,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_run_that_finished_is_one_count_per_lint_that_fired() {
-        let series = from_run(&ran(0, &real_run(), "")).unwrap().series;
+        let series = from_run(&said(0, &real_run(), "")).unwrap().series;
         assert_eq!(series.get("clippy::let_and_return"), Some(1));
         assert_eq!(series.get("clippy::redundant_clone"), Some(1));
         assert_eq!(
@@ -667,7 +664,7 @@ mod tests {
                       --> src/lib.rs:2:5\n\
                       error: could not compile `f` (lib) due to 1 previous error\n";
         assert_eq!(
-            from_run(&ran(101, "", stderr)),
+            from_run(&said(101, "", stderr)),
             Err("cargo clippy did not finish, so nothing was measured: \
                  error[E0425]: cannot find value `x` in this scope; \
                  error: could not compile `f` (lib) due to 1 previous error"
@@ -677,7 +674,7 @@ mod tests {
 
     #[test]
     fn a_build_failure_with_diagnostics_already_on_stdout_still_measures_nothing() {
-        let out = ran(101, &real_run(), "error: could not compile `f`\n");
+        let out = said(101, &real_run(), "error: could not compile `f`\n");
         assert_eq!(
             from_run(&out),
             Err("cargo clippy did not finish, so nothing was measured: \
@@ -690,7 +687,7 @@ mod tests {
     fn a_failure_cargo_did_not_label_falls_back_to_the_tail_of_what_it_said() {
         let stderr = "linking with `cc` failed\nld: cannot find -lfoo\n";
         assert_eq!(
-            from_run(&ran(101, "", stderr)),
+            from_run(&said(101, "", stderr)),
             Err("cargo clippy did not finish, so nothing was measured: \
                  linking with `cc` failed; ld: cannot find -lfoo"
                 .to_string())
@@ -700,7 +697,7 @@ mod tests {
     #[test]
     fn a_failure_with_nothing_on_stderr_still_says_which_step_gave_up() {
         assert_eq!(
-            from_run(&ran(101, "", "")),
+            from_run(&said(101, "", "")),
             Err("cargo clippy did not finish and said nothing about why".to_string())
         );
     }
@@ -709,7 +706,7 @@ mod tests {
     fn a_build_failed_warning_is_carried_like_an_error_line() {
         let stderr = "note: some detail\nwarning: build failed, waiting for other jobs\n";
         assert_eq!(
-            from_run(&ran(101, "", stderr)),
+            from_run(&said(101, "", stderr)),
             Err("cargo clippy did not finish, so nothing was measured: \
                  warning: build failed, waiting for other jobs"
                 .to_string())
@@ -724,7 +721,7 @@ mod tests {
         });
         let carried: Vec<String> = (3..=12).map(|n| format!("error: e{n}")).collect();
         assert_eq!(
-            from_run(&ran(101, "", &stderr)),
+            from_run(&said(101, "", &stderr)),
             Err(format!(
                 "cargo clippy did not finish, so nothing was measured: {}",
                 carried.join("; ")
@@ -763,7 +760,7 @@ mod tests {
     #[test]
     fn truncated_output_is_refused_rather_than_counted_from_its_prefix() {
         assert_eq!(
-            from_run(&ran(0, &real_run(), "").cut_off()),
+            from_run(&said(0, &real_run(), "").cut_off()),
             Err(
                 "clippy's findings came to over 16777216 bytes, cut to the fields chock counts; a \
                  count from the prefix chock kept would be wrong"

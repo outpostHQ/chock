@@ -1,21 +1,21 @@
 //! Parts of a file that only one private item uses. Such a part can move to a child module where
 //! only its owner and what the file uses of it need `pub(super)`: the file holds two concerns.
 
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-
-use proc_macro2::{TokenStream, TokenTree};
-use syn::spanned::Spanned;
-use syn::visit::Visit;
-use syn::{Attribute, Ident, ImplItem, Item, ItemImpl, Meta, TraitItem, Type, Visibility};
-
 use crate::gates::metrics::{bigfiles, prodlines};
+use crate::gates::rules::line_number;
 use crate::project;
-use crate::run::baseline::{Keys, Series};
+use crate::run::baseline::Keys;
+use crate::run::baseline::Series;
 use crate::run::report::{Detail, Place};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
+use proc_macro2::{TokenStream, TokenTree};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use syn::spanned::Spanned;
+use syn::visit::Visit;
+use syn::{Attribute, Ident, ImplItem, Item, ItemImpl, Meta, TraitItem, Type, Visibility};
 
 /// Lines a part must hold, and lines the file must keep without it, before a move is worth a file.
 pub const PART: usize = 100;
@@ -634,15 +634,11 @@ fn part(owner: &Node, (items, lines): (usize, usize)) -> Part {
     let (first, last) = owner.spans.first().copied().unwrap_or_default();
     Part {
         owner: owner.names.first().cloned().unwrap_or_default(),
-        line: line_of(first),
-        last: line_of(last),
+        line: line_number(first),
+        last: line_number(last),
         items,
         lines,
     }
-}
-
-fn line_of(line: usize) -> u32 {
-    u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -650,6 +646,8 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::run::baseline::Keys;
+    use crate::run::{Group, Kind};
     use crate::testdir::Held;
 
     /// A private function of `lines` lines that calls each of `calls`. Blank lines fill it, since a

@@ -344,6 +344,7 @@ fn record_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::said;
 
     fn package_names(metadata: &str, excluded: &[String]) -> Vec<String> {
         shipped(metadata, excluded)
@@ -507,12 +508,7 @@ mod tests {
             read_build(&failed, &tool_package(), &|_| Some(9)).unwrap_err(),
             "the release build of cli failed, so there is nothing to size: no method `f`"
         );
-        let cut = exec::Output {
-            code: Some(0),
-            stdout: BUILT.to_string(),
-            stderr: String::new(),
-            truncated: true,
-        };
+        let cut = said(0, BUILT, "").cut_off();
         assert_eq!(
             read_build(&cut, &tool_package(), &|_| Some(9)).unwrap_err(),
             "cargo printed more about cli than chock keeps; the sizes would be partial"
@@ -771,10 +767,8 @@ mod tests {
     fn a_successful_instrument_with_empty_or_truncated_output_measured_nothing() {
         for (stdout, truncated) in [("", false), ("partial", true)] {
             let out = exec::Output {
-                code: Some(0),
-                stdout: stdout.to_string(),
-                stderr: String::new(),
                 truncated,
+                ..said(0, stdout, "")
             };
             assert_eq!(
                 reported("app", &out),

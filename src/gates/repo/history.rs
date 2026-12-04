@@ -274,18 +274,19 @@ fn finding(leak: &Leak) -> Finding {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn said(stdout: &str) -> exec::Output {
-        exec::Output::of(Some(0), stdout, "")
-    }
+    use crate::gates::testing::said;
 
     /// The commit count `scanned` reports walking, so passing it means the scan covered everything.
     const WHOLE: u64 = 3;
 
     fn scanned(findings: &str) -> exec::Output {
-        said(&format!(
-            r#"{{"mode":"history","findings":[{findings}],"commits_walked":3,"versions_scanned":4}}"#
-        ))
+        said(
+            0,
+            &format!(
+                r#"{{"mode":"history","findings":[{findings}],"commits_walked":3,"versions_scanned":4}}"#
+            ),
+            "",
+        )
     }
 
     #[test]
@@ -344,7 +345,7 @@ mod tests {
     fn a_scan_of_the_working_tree_is_not_the_history_this_gate_asked_for() {
         let json = r#"{"mode":"working_tree","findings":[],"files_read":79}"#;
         assert_eq!(
-            leaks(&said(json), WHOLE, &[]),
+            leaks(&said(0, json, ""), WHOLE, &[]),
             Err("outpost scanned working_tree, not the history chock asked for".to_string())
         );
     }
@@ -353,7 +354,7 @@ mod tests {
     fn a_scan_that_walked_no_commits_could_not_run() {
         let json = r#"{"mode":"history","findings":[],"commits_walked":0,"versions_scanned":0}"#;
         assert_eq!(
-            leaks(&said(json), 0, &[]),
+            leaks(&said(0, json, ""), 0, &[]),
             Err("outpost walked no commits, so no history was scanned".to_string())
         );
     }
@@ -361,7 +362,7 @@ mod tests {
     #[test]
     fn empty_output_is_a_gate_that_could_not_run() {
         assert_eq!(
-            leaks(&said("  \n"), WHOLE, &[]),
+            leaks(&said(0, "  \n", ""), WHOLE, &[]),
             Err("outpost printed nothing, so no commit was scanned".to_string())
         );
     }
@@ -369,37 +370,34 @@ mod tests {
     #[test]
     fn a_scan_in_a_shape_chock_does_not_know_stops_the_history_gate() {
         assert!(
-            leaks(&said("not json"), WHOLE, &[])
+            leaks(&said(0, "not json", ""), WHOLE, &[])
                 .unwrap_err()
                 .starts_with("outpost printed a scan chock cannot read")
         );
     }
 
+    /// A leak still in the tree is reported at its line, and one only a commit holds says that
+    /// removing it did not unpublish it.
     #[test]
     fn a_leak_still_in_the_tree_is_reported_at_its_line() {
-        let json = scanned(
-            r#"{"rule":"aws-key","description":"an AWS access key","path":"src/a.rs",
+        for (leak, rendered) in [
+            (
+                r#"{"rule":"aws-key","description":"an AWS access key","path":"src/a.rs",
                 "line":12,"redacted":"AKIA…(20 chars)","commit":"abc1234",
                 "only_in_history":false}"#,
-        );
-        assert_eq!(
-            leaks(&json, WHOLE, &[]).unwrap().first().unwrap().render(),
-            "src/a.rs:12: aws-key: an AWS access key: AKIA…(20 chars) — since abc1234"
-        );
-    }
-
-    #[test]
-    fn a_leak_only_a_commit_holds_says_that_removing_it_did_not_unpublish_it() {
-        let json = scanned(
-            r#"{"rule":"private-key-block","description":"a PEM private key",
+                "src/a.rs:12: aws-key: an AWS access key: AKIA…(20 chars) — since abc1234",
+            ),
+            (
+                r#"{"rule":"private-key-block","description":"a PEM private key",
                 "path":"deploy/id_rsa","line":1,"redacted":"----…(31 chars)",
                 "commit":"def5678","only_in_history":true}"#,
-        );
-        assert_eq!(
-            leaks(&json, WHOLE, &[]).unwrap().first().unwrap().render(),
-            "deploy/id_rsa:1: private-key-block: a PEM private key: ----…(31 chars) — in def5678 \
-             and no longer in the tree, so it is still published"
-        );
+                "deploy/id_rsa:1: private-key-block: a PEM private key: ----…(31 chars) — in \
+                 def5678 and no longer in the tree, so it is still published",
+            ),
+        ] {
+            let found = leaks(&scanned(leak), WHOLE, &[]).unwrap();
+            assert_eq!(found.first().unwrap().render(), rendered, "{leak}");
+        }
     }
 
     /// A fixture token and a real key, both added in a commit the scanner names in full.
@@ -501,7 +499,7 @@ mod tests {
     fn each_line_a_commit_added_holding_a_declared_secret_is_a_leak() {
         let secrets = acme();
         let shape = hygiene::declared(&secrets).unwrap().pop().unwrap();
-        let out = said(&logged());
+        let out = said(0, &logged(), "");
         let found = added(&out, &shape, &|path| path == "kept.toml").unwrap();
         let places: Vec<(Option<&str>, &str, Option<u32>, bool)> = found
             .iter()
@@ -541,7 +539,7 @@ mod tests {
             added(&failed, &shape, &|_| true).err(),
             Some("git could not walk this history: fatal: bad revision".to_string())
         );
-        let mut cut = said(&logged());
+        let mut cut = said(0, &logged(), "");
         cut.truncated = true;
         assert_eq!(
             added(&cut, &shape, &|_| true).err(),

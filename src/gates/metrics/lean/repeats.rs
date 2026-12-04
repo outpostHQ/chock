@@ -9,8 +9,8 @@ use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Expr, ExprBreak, ExprContinue, ExprMatch, Ident, ImplItemFn, Item, ItemFn,
-    ItemImpl, ItemMod, Macro, PatIdent, Stmt, TraitItemFn,
+    Attribute, Block, Expr, ExprBreak, ExprContinue, ExprMatch, Ident, Item, Macro, PatIdent, Stmt,
+    TraitItemFn,
 };
 
 use crate::gates::metrics::prodlines::{self, Code};
@@ -800,21 +800,14 @@ impl Walk<'_> {
 }
 
 impl<'ast> Visit<'ast> for Walk<'_> {
-    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        self.within(&node.attrs, |walk| visit::visit_item_mod(walk, node));
-    }
+    crate::gates::rules::visit_each!(
+        [visit_item_mod(ItemMod), visit_item_impl(ItemImpl)],
+        |me, node, walk| me.within(&node.attrs, |it| walk(it, node))
+    );
 
-    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        self.within(&node.attrs, |walk| visit::visit_item_impl(walk, node));
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
-        self.function(&node.attrs, &node.sig.ident, &node.block);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
-        self.function(&node.attrs, &node.sig.ident, &node.block);
-    }
+    crate::gates::rules::visit_each!(|me, node, _| {
+        me.function(&node.attrs, &node.sig.ident, &node.block);
+    });
 
     fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
         if let Some(block) = &node.default {

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::gates::metrics::{bigfiles, complexity, nesting, prodlines};
+use crate::gates::rules::line_number;
 use crate::gates::{source, tools};
 use crate::project::release::Release;
 use crate::run::report::Finding;
@@ -278,7 +279,7 @@ fn comments(path: &str, src: &str) -> Vec<Finding> {
                     crate::slop::MAX_BLOCK
                 ),
             )
-            .line(line_of(line))
+            .line(line_number(line))
         })
         .collect()
 }
@@ -480,16 +481,11 @@ fn occurrences(gate: &str, path: &str, src: &str, exists: &dyn Fn(&str) -> bool)
                     path,
                     &format!("names `{cited}`, which is not in the repository"),
                 )
-                .line(line_of(line))
+                .line(line_number(line))
             })
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// A counted line number as a finding's `u32`, saturating.
-fn line_of(line: usize) -> u32 {
-    u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

@@ -1,16 +1,14 @@
 //! Values one file should own, listed under `owners` by the call that reads them: a setting read
 //! through `std::env::var` in two files drifts apart when one of them changes.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
-
-use syn::visit::Visit;
-
 use crate::gates::metrics::prodlines::for_each_source;
 use crate::gates::rules::{Aliases, Callee, Pattern, line_of, walk_production};
 use crate::project::config::Owner;
 use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use syn::visit::Visit;
 
 /// The `owners` gate: values that only one file may read.
 pub const GATE: Gate = Gate::new(

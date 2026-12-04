@@ -1,22 +1,22 @@
 //! Functions whose bodies are copies, exact or near. Names, literal values, attributes and
 //! formatting are erased before bodies are compared.
 
+use crate::gates::metrics::{complexity, prodlines};
+use crate::gates::rules::line_number;
+use crate::project;
+use crate::run::baseline::Keys;
+use crate::run::baseline::Series;
+use crate::run::report::{Detail, Finding, Place};
+use crate::run::verdicts::Reads;
+use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
+use proc_macro2::{TokenStream, TokenTree};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 use std::ops::Range;
-
-use proc_macro2::{TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, Block, Meta, Path, Signature};
-
-use crate::gates::metrics::{complexity, prodlines};
-use crate::project;
-use crate::run::baseline::{Keys, Series};
-use crate::run::report::{Detail, Finding, Place};
-use crate::run::verdicts::Reads;
-use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// The `duplication` gate: function bodies that copy one another, exactly or nearly.
 pub const GATE: Gate = Gate::new(
@@ -196,8 +196,8 @@ impl<'ast> Visit<'ast> for Runs<'_> {
                 file: self.file.to_string(),
                 name,
                 shape: run,
-                line: line_of(node.impl_token.span.start().line),
-                last: line_of(braces.close().end().line),
+                line: line_number(node.impl_token.span.start().line),
+                last: line_number(braces.close().end().line),
                 bytes: braces.join().byte_range(),
             },
         ));
@@ -513,8 +513,8 @@ pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
                 file: file.to_string(),
                 name: found.name,
                 shape: shape(found.sig, found.body),
-                line: line_of(found.sig.fn_token.span.start().line),
-                last: line_of(braces.close().end().line),
+                line: line_number(found.sig.fn_token.span.start().line),
+                last: line_number(braces.close().end().line),
                 bytes: braces.join().byte_range(),
             }
         })
@@ -522,11 +522,7 @@ pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
 }
 
 fn parsed(source: &str) -> Result<syn::File, String> {
-    syn::parse_file(source).map_err(|e| format!("{}: {e}", line_of(e.span().start().line)))
-}
-
-fn line_of(line: usize) -> u32 {
-    u32::try_from(line).unwrap_or(u32::MAX)
+    syn::parse_file(source).map_err(|e| format!("{}: {e}", line_number(e.span().start().line)))
 }
 
 /// Attributes, matched by last path segment, that mark a test, bench or proof harness.
@@ -677,16 +673,17 @@ impl<'ast> Visit<'ast> for Form {
         ));
     }
 
-    /// `&mut` is not `&`, in an expression or in a type, and neither is a node of its own.
-    fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
-        self.note(flags(&[node.mutability.is_some()]));
-        syn::visit::visit_expr_reference(self, node);
-    }
-
-    fn visit_type_reference(&mut self, node: &'ast syn::TypeReference) {
-        self.note(flags(&[node.mutability.is_some()]));
-        syn::visit::visit_type_reference(self, node);
-    }
+    // `&mut` is not `&`, in an expression or in a type, and neither is a node of its own.
+    crate::gates::rules::visit_each!(
+        [
+            visit_expr_reference(ExprReference),
+            visit_type_reference(TypeReference)
+        ],
+        |me, node, walk| {
+            me.note(flags(&[node.mutability.is_some()]));
+            walk(me, node);
+        }
+    );
 
     fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
         self.note(flags(&[node.by_ref.is_some(), node.mutability.is_some()]));
@@ -779,6 +776,7 @@ mod tests {
 
     use super::*;
     use crate::gates::testing::borrowed;
+    use crate::run::baseline::Keys;
     use crate::run::report::Grade;
     use crate::testdir::tree;
 

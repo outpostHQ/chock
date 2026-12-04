@@ -52,23 +52,16 @@ fn secret_file(path: &str, held: Option<crate::project::vcs::Kind>) -> Option<Fi
     if non_production(path) || !(is_secret_name(file_name(path)) || is_cargo_credentials(path)) {
         return None;
     }
+    // `outpost rm` deletes the file, unlike `git rm --cached`, so the secret is copied out first.
+    let untrack = ("copy it out, then `outpost rm` it", "`git rm --cached` it");
     Some(Finding::at(
         path,
         &format!(
             "tracked, and the name marks it as secret-bearing: {}, \
              rotate what it holds, and ignore the name",
-            untrack_secret(held)
+            holder_says(held, untrack)
         ),
     ))
-}
-
-/// The untrack step for the system holding the tree. `outpost rm` deletes the file, unlike
-/// `git rm --cached`, so the secret is copied out first.
-fn untrack_secret(held: Option<crate::project::vcs::Kind>) -> &'static str {
-    match held {
-        Some(crate::project::vcs::Kind::Outpost) => "copy it out, then `outpost rm` it",
-        _ => "`git rm --cached` it",
-    }
 }
 
 /// Whether a file name is on a closed list of secret-bearing names; there is no heuristic.
@@ -170,26 +163,22 @@ fn build_output(
             BUILD_DIR,
             &format!(
                 "{} tracks {count} file(s) under the directory cargo builds into: \
-                 `{}` and ignore it",
-                named(held),
-                untracks(held)
+                 `{} {BUILD_DIR}` and ignore it",
+                holder_says(held, ("outpost", "git")),
+                holder_says(held, ("outpost rm -r", "git rm -r --cached"))
             ),
         )
     })
 }
 
-/// The system holding the tree, so a finding does not name git in a repository git does not hold.
-fn named(held: Option<crate::project::vcs::Kind>) -> &'static str {
+/// The words of `(outpost, git)` for the system holding the tree, so a finding does not name git
+/// in a repository git does not hold.
+fn holder_says(
+    held: Option<crate::project::vcs::Kind>,
+    (outpost, git): (&'static str, &'static str),
+) -> &'static str {
     match held {
-        Some(crate::project::vcs::Kind::Outpost) => "outpost",
-        _ => "git",
-    }
-}
-
-/// The command that removes build output, for the system holding the tree.
-fn untracks(held: Option<crate::project::vcs::Kind>) -> String {
-    match held {
-        Some(crate::project::vcs::Kind::Outpost) => format!("outpost rm -r {BUILD_DIR}"),
-        _ => format!("git rm -r --cached {BUILD_DIR}"),
+        Some(crate::project::vcs::Kind::Outpost) => outpost,
+        _ => git,
     }
 }

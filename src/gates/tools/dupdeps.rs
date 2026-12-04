@@ -69,27 +69,15 @@ fn read(out: &exec::Output) -> Result<Series, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-
-    fn said(stdout: &str) -> exec::Output {
-        exec::Output::of(Some(0), stdout, "")
-    }
-
-    fn counts(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
-        pairs
-            .iter()
-            .map(|(name, count)| ((*name).to_string(), *count))
-            .collect()
-    }
+    use crate::gates::testing::ran;
 
     #[test]
     fn one_version_built_twice_counts_once_per_build() {
         let listed = "proc-macro2 v1.0.107\n\nproc-macro2 v1.0.107\n\nsyn v3.0.6\n\nsyn v3.0.6\n";
         assert_eq!(
-            read(&said(listed)).unwrap().0,
-            counts(&[("proc-macro2", 2), ("syn", 2)])
+            read(&ran(listed, Some(0))).unwrap(),
+            Series::of(&[("proc-macro2", 2), ("syn", 2)])
         );
     }
 
@@ -98,14 +86,14 @@ mod tests {
         let listed = "windows-sys v0.52.0\nwindows-sys v0.59.0\n\n\
                       serde_derive v1.0.200 (proc-macro)\nserde_derive v1.0.210 (proc-macro)\n";
         assert_eq!(
-            read(&said(listed)).unwrap().0,
-            counts(&[("serde_derive", 2), ("windows-sys", 2)])
+            read(&ran(listed, Some(0))).unwrap(),
+            Series::of(&[("serde_derive", 2), ("windows-sys", 2)])
         );
     }
 
     #[test]
     fn a_graph_with_no_duplicates_measures_nothing() {
-        assert_eq!(read(&said("\n")).unwrap().0, counts(&[]));
+        assert_eq!(read(&ran("\n", Some(0))).unwrap(), Series::of(&[]));
     }
 
     #[test]
@@ -117,12 +105,12 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("--locked was passed"), "{error}");
-        let mut cut = said("syn v3.0.6\n");
+        let mut cut = ran("syn v3.0.6\n", Some(0));
         cut.truncated = true;
         let partial = "cargo tree's listing was cut short, so any count would be partial";
         assert_eq!(read(&cut).unwrap_err(), partial);
         for line in ["warning: something else", "lonely"] {
-            let error = read(&said(&format!("{line}\n"))).unwrap_err();
+            let error = read(&ran(&format!("{line}\n"), Some(0))).unwrap_err();
             assert_eq!(error, format!("unreadable cargo tree line: {line}"));
         }
     }

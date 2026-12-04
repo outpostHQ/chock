@@ -1,44 +1,33 @@
 //! `.clone()` abuse: one chained on another, or made on every pass through a loop. A clone whose
 //! source goes unused after it, clippy's own `redundant_clone` already catches more precisely.
 
-use syn::visit::Visit;
-use syn::{Expr, ExprForLoop, ExprLoop, ExprMethodCall, ExprWhile};
-
-use crate::gates::rules::{is_test, line_of};
+use super::prodlines::shipped_hits;
+use crate::gates::rules::{deeper, is_test, line_of, visit_each, walk_production};
+use crate::run::Gate;
+use crate::run::Group;
+use crate::run::Kind;
 use crate::run::baseline::Keys;
-use crate::run::{Ctx, Gate, Group, Kind, Measurement};
-
-use super::prodlines::{IntoHits, for_each_shipped, tallied, visited};
+use syn::visit::Visit;
+use syn::{Expr, ExprForLoop, ExprMethodCall};
 
 /// The `clone-abuse` gate: a `.clone()` chained on another, or inside a loop.
 pub const GATE: Gate = Gate::new(
     "clone-abuse",
     Group::Quality,
     Kind::AnnotatedRatchet {
-        measure,
+        measure: |ctx| shipped_hits(ctx, &hits, "clone"),
         keys: Keys::Items,
         unit: "clone(s)",
     },
     "a `.clone()` chained on another clone, or made on every pass through a loop",
 );
 
-fn measure(ctx: &Ctx) -> Result<Measurement, String> {
-    let read = for_each_shipped(ctx, &|src| hits(src))?;
-    let (series, details) = tallied(read, "clone");
-    Ok(Measurement::detailed(series, details))
-}
-
 /// Every abusive `.clone()` in a file's production code, by pattern and line.
 fn hits(src: &str) -> Result<Vec<(&'static str, u32)>, String> {
-    visited(
-        src,
-        Clones {
-            depth: 0,
-            hits: Vec::new(),
-        },
-    )
+    walk_production(src, |_| Clones::default()).map(|found| found.hits)
 }
 
+#[derive(Default)]
 struct Clones {
     /// How many loops this point in the walk sits inside; a closure or a nested function defined
     /// in a loop does not leave it, since calling the clone still costs one pass.
@@ -46,32 +35,10 @@ struct Clones {
     hits: Vec<(&'static str, u32)>,
 }
 
-impl IntoHits for Clones {
-    fn into_hits(self) -> Vec<(&'static str, u32)> {
-        self.hits
-    }
-}
-
-impl Clones {
-    fn within_loop(&mut self, body: impl FnOnce(&mut Self)) {
-        self.depth = self.depth.saturating_add(1);
-        body(self);
-        self.depth = self.depth.saturating_sub(1);
-    }
-}
-
 impl<'ast> Visit<'ast> for Clones {
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if !is_test(&node.attrs) {
-            syn::visit::visit_item_fn(self, node);
-        }
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if !is_test(&node.attrs) {
-            syn::visit::visit_impl_item_fn(self, node);
-        }
-    }
+    visit_each!(|me, node, walk| if !is_test(&node.attrs) {
+        walk(me, node);
+    });
 
     /// What a `for` iterates is worked out once, before the first pass; its pattern and its body
     /// run on every pass.
@@ -80,19 +47,20 @@ impl<'ast> Visit<'ast> for Clones {
             .iter()
             .for_each(|attr| self.visit_attribute(attr));
         self.visit_expr(&node.expr);
-        self.within_loop(|me| {
-            me.visit_pat(&node.pat);
-            me.visit_block(&node.body);
-        });
+        deeper(
+            self,
+            |it| &mut it.depth,
+            |me| {
+                me.visit_pat(&node.pat);
+                me.visit_block(&node.body);
+            },
+        );
     }
 
-    fn visit_expr_while(&mut self, node: &'ast ExprWhile) {
-        self.within_loop(|me| syn::visit::visit_expr_while(me, node));
-    }
-
-    fn visit_expr_loop(&mut self, node: &'ast ExprLoop) {
-        self.within_loop(|me| syn::visit::visit_expr_loop(me, node));
-    }
+    visit_each!(
+        [visit_expr_while(ExprWhile), visit_expr_loop(ExprLoop)],
+        |me, node, walk| deeper(me, |it| &mut it.depth, |me| walk(me, node))
+    );
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         if node.method == "clone" {

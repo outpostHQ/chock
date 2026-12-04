@@ -35,6 +35,17 @@ pub(crate) fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
     exec::Output::of(code, stdout, "it broke")
 }
 
+/// Asserts that the findings, each rendered as one line, are `want`, in order.
+#[track_caller]
+pub(crate) fn assert_rendered(found: &[Finding], want: &[&str]) {
+    assert_eq!(Finding::rendered(found), want);
+}
+
+/// A tool's run that printed `stdout` and `stderr` and exited with `code`.
+pub(crate) fn said(code: i32, stdout: &str, stderr: &str) -> exec::Output {
+    exec::Output::of(Some(code), stdout, stderr)
+}
+
 /// The debt an inspection found, each finding rendered, where nothing blocks.
 pub(crate) fn debt(inspected: Result<Inspection, String>) -> Vec<String> {
     let inspection = inspected.unwrap();

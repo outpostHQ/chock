@@ -1,7 +1,7 @@
 //! Production lines: a Rust file's lines once its test code is taken out. Parsed rather than
 //! matched, so a module gated from its parent's file is found.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,7 +11,6 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{AttrStyle, Attribute, ItemMod, Meta};
 
-use crate::gates::rules::production;
 use crate::project;
 use crate::run::baseline::Series;
 
@@ -66,23 +65,6 @@ pub fn is_test_path(path: &str) -> bool {
 /// The parsed file, or `line N: reason` for the caller to prefix with the path.
 pub(crate) fn parse_rust(src: &str) -> Result<syn::File, String> {
     syn::parse_file(src).map_err(|e| format!("line {}: {e}", e.span().start().line))
-}
-
-/// A visitor that collects pattern/line hits, so [`visited`] can hand its own back out.
-pub(crate) trait IntoHits {
-    fn into_hits(self) -> Vec<(&'static str, u32)>;
-}
-
-/// Parses `src`, visits its production items with `visitor`, and returns what it collected.
-pub(crate) fn visited<V>(src: &str, mut visitor: V) -> Result<Vec<(&'static str, u32)>, String>
-where
-    V: for<'ast> Visit<'ast> + IntoHits,
-{
-    let file = parse_rust(src)?;
-    for item in production(&file.items) {
-        visitor.visit_item(item);
-    }
-    Ok(visitor.into_hits())
 }
 
 /// Each production file with its line count.
@@ -483,22 +465,40 @@ where
     K: std::fmt::Display,
 {
     use crate::run::Details;
-    use crate::run::report::{Detail, Place};
     let mut series = Series::new();
     let mut details = Details::new();
     for (shown, hits) in read {
         for (sub, line) in hits {
             let key = format!("{shown}#{sub}");
             series.add_one(&key);
-            let detail: &mut Detail = details.entry(key).or_default();
-            if detail.line.is_none() {
-                detail.line = Some(line);
-            } else {
-                detail.places.push(Place::at(role, &shown, line));
-            }
+            hit(details.entry(key).or_default(), role, &shown, line);
         }
     }
     (series, details)
+}
+
+/// What a gate of hits measures: each hit that `hits` finds in shipped code, counted under its
+/// file and kind, as [`tallied`] keeps it.
+/// # Errors
+/// When a file cannot be read or parsed.
+pub(crate) fn shipped_hits(
+    ctx: &crate::run::Ctx,
+    hits: &dyn Fn(&str) -> super::Hits,
+    role: &str,
+) -> Result<crate::run::Measurement, String> {
+    let (series, details) = tallied(for_each_shipped(ctx, hits)?, role);
+    Ok(crate::run::Measurement::detailed(series, details))
+}
+
+/// Notes a hit at `line` under a key: the first stands for the key's `line`, and each further one
+/// becomes a `role` place.
+pub(crate) fn hit(detail: &mut crate::run::report::Detail, role: &str, shown: &str, line: u32) {
+    if detail.line.is_none() {
+        detail.line = Some(line);
+    } else {
+        let place = crate::run::report::Place::at(role, shown, line);
+        detail.places.push(place);
+    }
 }
 
 /// Every Rust source, test files and `tests` directories too; fixture crates are left out.
@@ -512,10 +512,8 @@ pub fn sources(ctx: &crate::run::Ctx) -> Result<Vec<PathBuf>, String> {
 /// out.
 fn walked(ctx: &crate::run::Ctx, kept: Kept) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let tests = kept == Kept::Every;
-    let root = &ctx.root;
-    let found = project::walked(
-        &ctx.listing,
-        root,
+    let (sources, dirs, fixtures) = rust_sources(
+        ctx,
         &|name| !skip_dir(name) || (tests && name == "tests"),
         &|name, path| {
             name == "Cargo.toml"
@@ -523,7 +521,30 @@ fn walked(ctx: &crate::run::Ctx, kept: Kept) -> Result<(Vec<PathBuf>, Vec<String
                     && (tests || !is_test_file(name))
                     && !project::is_compile_fail_fixture(path))
         },
+        &|_, _| true,
     )?;
+    let crates = dirs
+        .into_iter()
+        .filter(|dir| !under_any(dir, &fixtures))
+        .collect();
+    Ok((sources, crates))
+}
+
+/// What one walk finds: the `.rs` files kept, every crate directory, and the fixture crates.
+pub(crate) type Sources = (Vec<PathBuf>, Vec<String>, BTreeSet<String>);
+
+/// One walk: the `.rs` files outside fixture crates that `kept` takes, given a file's path and
+/// every crate directory.
+/// # Errors
+/// When the tree cannot be walked.
+pub(crate) fn rust_sources(
+    ctx: &crate::run::Ctx,
+    entered: project::EnterDir<'_>,
+    named: project::KeepFile<'_>,
+    kept: &dyn Fn(&str, &[String]) -> bool,
+) -> Result<Sources, String> {
+    let root = &ctx.root;
+    let found = project::walked(&ctx.listing, root, entered, named)?;
     let shown: Vec<String> = found
         .iter()
         .map(|path| project::relative(root, path))
@@ -533,21 +554,34 @@ fn walked(ctx: &crate::run::Ctx, kept: Kept) -> Result<(Vec<PathBuf>, Vec<String
         .filter_map(|path| project::crate_dir(path))
         .collect();
     let fixtures = project::fixture_crates(&dirs);
-    let outside = |path: &str| {
-        !fixtures
-            .iter()
-            .any(|dir| project::under(path, dir).is_some())
-    };
     let sources = found
         .into_iter()
         .zip(&shown)
         .filter(|(_, shown)| {
-            Path::new(shown).extension().is_some_and(|ext| ext == "rs") && outside(shown)
+            Path::new(shown).extension().is_some_and(|ext| ext == "rs")
+                && !under_any(shown, &fixtures)
+                && kept(shown, &dirs)
         })
         .map(|(path, _)| path)
         .collect();
-    let crates = dirs.into_iter().filter(|dir| outside(dir)).collect();
-    Ok((sources, crates))
+    Ok((sources, dirs, fixtures))
+}
+
+/// Every `.rs` file outside the directories chock skips, by its path from the root and on disk.
+/// # Errors
+/// When the tree cannot be walked.
+pub(crate) fn rust_files(ctx: &crate::run::Ctx) -> Result<Vec<(String, PathBuf)>, String> {
+    let entered = |name: &str| !project::SKIPPED.contains(&name);
+    let rust = |name: &str, _: &Path| Path::new(name).extension().is_some_and(|ext| ext == "rs");
+    let found = project::walked(&ctx.listing, &ctx.root, &entered, &rust)?;
+    let shown = |path: PathBuf| (project::relative(&ctx.root, &path), path);
+    Ok(found.into_iter().map(shown).collect())
+}
+
+/// Whether a path lies under any of `dirs`.
+pub(crate) fn under_any<D: AsRef<str>>(path: &str, dirs: impl IntoIterator<Item = D>) -> bool {
+    dirs.into_iter()
+        .any(|dir| project::under(path, dir.as_ref()).is_some())
 }
 
 #[cfg(test)]

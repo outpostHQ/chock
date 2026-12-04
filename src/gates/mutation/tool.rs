@@ -76,10 +76,7 @@ pub fn refusal(tool: Tool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn said(code: i32, stdout: &str, stderr: &str) -> exec::Output {
-        exec::Output::of(Some(code), stdout, stderr)
-    }
+    use crate::gates::testing::said;
 
     #[test]
     fn the_flag_in_the_help_of_run_tells_the_fork_from_any_other_build() {

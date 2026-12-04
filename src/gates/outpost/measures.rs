@@ -161,10 +161,7 @@ mod tests {
 
     #[test]
     fn the_gate_counts_the_check_the_run_already_holds() {
-        let ctx = crate::run::Ctx::for_root(
-            std::path::PathBuf::from("/nowhere"),
-            crate::run::baseline::Baseline::default(),
-        );
+        let ctx = crate::run::Ctx::at(std::path::Path::new("/nowhere"));
         let check = checked_from(
             r#"{"contract": 1, "measures": [{"measure": "sparse", "verdict": "passed", "measured": 9}]}"#,
         );

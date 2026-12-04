@@ -378,6 +378,7 @@ fn literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::Files;
 
     const ROOT: &str = "/w";
 
@@ -420,12 +421,53 @@ mod tests {
             .collect()
     }
 
+    /// Each case declares a feature that nothing reaches: a name in a string, in a plain source
+    /// file's variable or in a file cargo compiles nowhere is no reach.
     #[test]
     fn a_feature_no_cfg_names_and_nothing_activates_is_reported() {
-        assert_eq!(
-            rendered(r#""stale":[]"#, "", &[("src/lib.rs", "fn f() {}\n")]),
-            [format!("Cargo.toml: demo: stale: {DECLARED}")]
-        );
+        let variable = "fn f() -> &'static str {\n    \"CARGO_FEATURE_STALE\"\n}\n";
+        let quoted = "const S: &str = \"#[cfg(feature = \\\"stale\\\")]\";\n";
+        let nowhere = ("docs/sample.rs", "#[cfg(feature = \"stale\")]\nfn f() {}\n");
+        let (stale, full) = (r#""stale":[]"#, r#""serde":[],"full":["dep:serde"]"#);
+        let cases = [
+            (stale, ("src/lib.rs", "fn f() {}\n"), "stale"),
+            (stale, ("src/lib.rs", variable), "stale"),
+            (stale, ("src/lib.rs", quoted), "stale"),
+            (stale, nowhere, "stale"),
+            (full, ("src/lib.rs", ""), "serde"),
+        ];
+        for (features, file, name) in cases {
+            let want = format!("Cargo.toml: demo: {name}: {DECLARED}");
+            assert_eq!(
+                rendered(features, "", &[file]),
+                [want],
+                "{features} {file:?}"
+            );
+        }
+    }
+
+    /// Each case reads one feature no entry declares, once at line 1 of `src/lib.rs`: past a
+    /// second read, and past a file cargo compiles nowhere or that does not parse.
+    #[test]
+    fn a_cfg_naming_a_feature_the_manifest_never_declares_is_reported() {
+        let lib = |src| ("src/lib.rs", src);
+        let ghost = lib("#[cfg(feature = \"ghost\")]\nfn g() {}\n");
+        let twice =
+            "#[cfg(feature = \"ghost\")]\nfn a() {}\n#[cfg(feature = \"ghost\")]\nfn b() {}\n";
+        let fixed = r#","dependencies":[{"name":"serde","optional":false}]"#;
+        let nightly = lib("#[cfg(feature = \"nightly\")]\nfn f() {}\n");
+        let serde = lib("#[cfg(feature = \"serde\")]\nfn f() {}\n");
+        let cases: [(&str, Files<'_>, &str); 5] = [
+            ("", &[nightly], "nightly"),
+            (fixed, &[serde], "serde"),
+            ("", &[lib(twice)], "ghost"),
+            ("", &[("docs/sample.rs", "fn f() {}\n"), ghost], "ghost"),
+            ("", &[("benches/input.rs", "fn f( {\n"), ghost], "ghost"),
+        ];
+        for (extra, files, name) in cases {
+            let want = format!("src/lib.rs:1: {name}: {UNDECLARED}");
+            assert_eq!(rendered("", extra, files), [want], "{extra} {files:?}");
+        }
     }
 
     /// Each case declares a feature that a cfg, cargo, a dependency, another feature, a target or a
@@ -461,52 +503,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dependency_that_is_not_optional_declares_no_feature_of_its_name() {
-        let extra = r#","dependencies":[{"name":"serde","optional":false}]"#;
-        assert_eq!(
-            rendered(
-                "",
-                extra,
-                &[("src/lib.rs", "#[cfg(feature = \"serde\")]\nfn f() {}\n")]
-            ),
-            [format!("src/lib.rs:1: serde: {UNDECLARED}")]
-        );
-    }
-
-    #[test]
-    fn a_dep_entry_in_another_features_list_does_not_vouch_for_a_feature_of_that_name() {
-        assert_eq!(
-            rendered(
-                r#""serde":[],"full":["dep:serde"]"#,
-                "",
-                &[("src/lib.rs", "")]
-            ),
-            [format!("Cargo.toml: demo: serde: {DECLARED}")]
-        );
-    }
-
-    #[test]
-    fn that_variable_in_an_ordinary_source_file_is_not_a_build_script_reading_it() {
-        let src = "fn f() -> &'static str {\n    \"CARGO_FEATURE_STALE\"\n}\n";
-        assert_eq!(
-            rendered(r#""stale":[]"#, "", &[("src/lib.rs", src)]),
-            [format!("Cargo.toml: demo: stale: {DECLARED}")]
-        );
-    }
-
-    #[test]
-    fn a_cfg_naming_a_feature_the_manifest_never_declares_is_reported() {
-        assert_eq!(
-            rendered(
-                "",
-                "",
-                &[("src/lib.rs", "#[cfg(feature = \"nightly\")]\nfn f() {}\n")]
-            ),
-            [format!("src/lib.rs:1: nightly: {UNDECLARED}")]
-        );
-    }
-
-    #[test]
     fn both_directions_of_a_feature_fault_are_reported_in_one_run() {
         assert_eq!(
             rendered(
@@ -518,16 +514,6 @@ mod tests {
                 format!("Cargo.toml: demo: stale: {DECLARED}"),
                 format!("src/lib.rs:1: ghost: {UNDECLARED}"),
             ]
-        );
-    }
-
-    #[test]
-    fn one_undeclared_feature_read_twice_in_a_file_is_one_finding_at_the_first_site() {
-        let src =
-            "#[cfg(feature = \"ghost\")]\nfn a() {}\n#[cfg(feature = \"ghost\")]\nfn b() {}\n";
-        assert_eq!(
-            rendered("", "", &[("src/lib.rs", src)]),
-            [format!("src/lib.rs:1: ghost: {UNDECLARED}")]
         );
     }
 
@@ -563,15 +549,6 @@ mod tests {
     fn a_cfg_inside_a_comment_or_a_string_literal_names_nothing() {
         let src = "// #[cfg(feature = \"commented\")]\nconst S: &str = \"cfg(feature = \\\"quoted\\\")\";\n";
         assert_eq!(features_of(src), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_feature_named_only_inside_a_string_is_still_reported_as_unreferenced() {
-        let src = "const S: &str = \"#[cfg(feature = \\\"stale\\\")]\";\n";
-        assert_eq!(
-            rendered(r#""stale":[]"#, "", &[("src/lib.rs", src)]),
-            [format!("Cargo.toml: demo: stale: {DECLARED}")]
-        );
     }
 
     #[test]
@@ -678,41 +655,6 @@ mod tests {
     #[test]
     fn feature_metadata_that_is_not_json_is_refused_rather_than_read_as_clean() {
         assert!(faults(root(), "not json", &tree(&[])).is_err());
-    }
-
-    #[test]
-    fn a_rust_file_cargo_compiles_nowhere_is_neither_evidence_nor_a_finding() {
-        assert_eq!(
-            rendered(
-                r#""stale":[]"#,
-                "",
-                &[("docs/sample.rs", "#[cfg(feature = \"stale\")]\nfn f() {}\n")]
-            ),
-            [format!("Cargo.toml: demo: stale: {DECLARED}")]
-        );
-    }
-
-    #[test]
-    fn a_file_cargo_compiles_nowhere_does_not_stop_the_read_at_the_one_behind_it() {
-        assert_eq!(
-            rendered(
-                "",
-                "",
-                &[
-                    ("docs/sample.rs", "fn f() {}\n"),
-                    ("src/lib.rs", "#[cfg(feature = \"ghost\")]\nfn g() {}\n"),
-                ]
-            ),
-            [format!("src/lib.rs:1: ghost: {UNDECLARED}")]
-        );
-    }
-
-    #[test]
-    fn a_file_outside_src_that_does_not_parse_is_skipped_and_the_read_goes_on() {
-        let broken = ("benches/input.rs", "fn f( {\n");
-        let ghost = ("src/lib.rs", "#[cfg(feature = \"ghost\")]\nfn g() {}\n");
-        let found = rendered("", "", &[broken, ghost]);
-        assert_eq!(found, [format!("src/lib.rs:1: ghost: {UNDECLARED}")]);
     }
 
     #[test]

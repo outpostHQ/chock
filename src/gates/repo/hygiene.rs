@@ -226,6 +226,11 @@ mod tests {
         move |_| Some(text.to_string())
     }
 
+    /// The file each finding names, in order.
+    fn files(found: &[Finding]) -> Vec<&str> {
+        found.iter().map(|f| f.file.as_str()).collect()
+    }
+
     /// The context of a tree whose files git lists.
     fn listed_by_git(root: &Path) -> Ctx {
         Ctx {
@@ -272,65 +277,50 @@ mod tests {
                      src/server.pem .git-credentials .cargo/credentials .cargo/credentials.toml";
         for name in names.split_whitespace() {
             let found = faults(&tracked_paths(&[name]), &|_| None);
-            let files: Vec<&str> = found.iter().map(|f| f.file.as_str()).collect();
-            assert_eq!(files, [name]);
+            assert_eq!(files(&found), [name]);
         }
     }
 
+    /// A placeholder, a name that only reads like a secret, a key under a test directory (the
+    /// fixture, not the leak) and an unreadable file hold no leak; nor do Rust source or templates.
     #[test]
-    fn a_committed_placeholder_is_not_a_leak() {
-        for name in [
-            ".env.example",
-            ".env.template",
-            ".env.sample",
-            "server.example.pem",
-        ] {
-            assert_eq!(faults(&tracked_paths(&[name]), &|_| None), vec![], "{name}");
-        }
-    }
-
-    #[test]
-    fn a_name_that_merely_reads_like_a_secret_is_left_alone() {
-        for name in [
-            "src/environment.rs",
-            "src/keyboard.rs",
-            "src/monkey.rs",
-            "docs/credentials.json.md",
-            "src/env",
-        ] {
-            assert_eq!(faults(&tracked_paths(&[name]), &|_| None), vec![], "{name}");
-        }
-    }
-
-    #[test]
-    fn a_certificate_under_a_test_directory_is_the_fixture_not_the_leak() {
-        for path in [
-            "tests/fixtures/server.pem",
-            "crates/api/testdata/ca.pem",
-            "examples/demo.key",
-            "benches/keys/id_rsa",
-        ] {
-            assert_eq!(faults(&tracked_paths(&[path]), &|_| None), vec![], "{path}");
+    fn a_placeholder_a_lookalike_or_a_file_never_scanned_is_not_a_leak() {
+        let unread = ".env.example .env.template .env.sample server.example.pem \
+                      src/environment.rs src/keyboard.rs src/monkey.rs docs/credentials.json.md \
+                      src/env tests/fixtures/server.pem crates/api/testdata/ca.pem \
+                      examples/demo.key benches/keys/id_rsa deploy/aws.toml";
+        let key = Some(format!("key = \"{}\"\n", aws_key()));
+        let rust = (
+            "src/deploy.rs",
+            Some(format!("const KEY: &str = \"{}\";\n", aws_key())),
+        );
+        let material = [
+            "tests/data/aws.toml",
+            "deploy/aws.example.toml",
+            "examples/aws.toml",
+        ];
+        let cases = unread.split_whitespace().map(|path| (path, None));
+        let keyed = material.into_iter().map(|path| (path, key.clone()));
+        for (path, text) in cases.chain(keyed).chain([rust]) {
+            assert_eq!(
+                faults(&tracked_paths(&[path]), &|_| text.clone()),
+                vec![],
+                "{path}"
+            );
         }
     }
 
     #[test]
     fn the_same_certificate_outside_a_test_directory_is_reported() {
         let found = faults(&tracked_paths(&["crates/api/src/ca.pem"]), &|_| None);
-        assert_eq!(
-            found.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(),
-            ["crates/api/src/ca.pem"]
-        );
+        assert_eq!(files(&found), ["crates/api/src/ca.pem"]);
     }
 
     #[test]
     fn a_file_reported_by_its_name_is_never_quoted_back() {
         let text = format!("AWS_ACCESS_KEY_ID={}\n", aws_key());
         let found = faults(&tracked_paths(&[".env"]), &reads(&text));
-        assert_eq!(
-            found.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(),
-            [".env"]
-        );
+        assert_eq!(files(&found), [".env"]);
         let message = &found.first().unwrap().message;
         assert!(!message.contains(&aws_key()), "{found:?}");
     }
@@ -440,45 +430,12 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_shaped_literal_in_rust_source_is_not_this_gates_business() {
-        let text = format!("const KEY: &str = \"{}\";\n", aws_key());
-        assert_eq!(
-            faults(&tracked_paths(&["src/deploy.rs"]), &reads(&text)),
-            vec![]
-        );
-    }
-
-    #[test]
-    fn a_config_file_that_is_test_material_or_a_template_is_not_scanned() {
-        let text = format!("key = \"{}\"\n", aws_key());
-        for path in [
-            "tests/data/aws.toml",
-            "deploy/aws.example.toml",
-            "examples/aws.toml",
-        ] {
-            assert_eq!(
-                faults(&tracked_paths(&[path]), &reads(&text)),
-                vec![],
-                "{path}"
-            );
-        }
-    }
-
-    #[test]
     fn every_line_that_holds_one_is_reported_not_only_the_first() {
         let text = format!("a = \"{0}\"\nb = \"ok\"\nc = \"{0}\"\n", aws_key());
         let found = faults(&tracked_paths(&["deploy/aws.toml"]), &reads(&text));
         assert_eq!(
             found.iter().filter_map(|f| f.line).collect::<Vec<_>>(),
             vec![1, 3]
-        );
-    }
-
-    #[test]
-    fn a_file_the_reader_cannot_return_is_skipped_rather_than_failing_the_gate() {
-        assert_eq!(
-            faults(&tracked_paths(&["deploy/aws.toml"]), &|_| None),
-            vec![]
         );
     }
 
@@ -656,14 +613,7 @@ mod tests {
         let ctx = listed_by_git(&root);
         let outcome = check(&ctx).unwrap();
         assert!(!outcome.passed);
-        assert_eq!(
-            outcome
-                .findings
-                .iter()
-                .map(|f| f.file.as_str())
-                .collect::<Vec<_>>(),
-            ["server.pem"]
-        );
+        assert_eq!(files(&outcome.findings), ["server.pem"]);
     }
 
     /// `git ls-files` reads the index, so the test writes the entries into it, not to disk.

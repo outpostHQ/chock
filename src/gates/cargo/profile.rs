@@ -120,7 +120,9 @@ fn release_profile(doc: &Doc, sources: &Sources, review: &mut Review) {
         free_wins(doc, review);
         unchecked_overflow(doc, review);
     }
-    if doc.get(&under(RELEASE, "debug")).is_some_and(is_full_debug) && !strips(doc) {
+    if doc.get(&under(RELEASE, "debug")).is_some_and(is_full_debug)
+        && !turned_on(doc, "strip", STRIP)
+    {
         review.fail(about(
             doc,
             "debug",
@@ -149,7 +151,8 @@ const FREE_WINS: [(&str, &str); 3] = [
 /// Advises each of `FREE_WINS` that the profile lacks. Advisory, since most projects would trip it.
 fn free_wins(doc: &Doc, review: &mut Review) {
     let one_unit = doc.get(&under(RELEASE, "codegen-units")) == Some(&Value::Int(1));
-    let held = [strips(doc), linked_whole(doc), one_unit];
+    let linked_whole = turned_on(doc, "lto", &["fat", "thin", "true"]);
+    let held = [turned_on(doc, "strip", STRIP), linked_whole, one_unit];
     for (held, (key, why)) in held.into_iter().zip(FREE_WINS) {
         if !held {
             review.note(about(doc, key, why));
@@ -248,19 +251,14 @@ fn about_in(doc: &Doc, table: &str, setting: &str, message: &str) -> Finding {
     }
 }
 
-/// Whether release strips the symbol table; `strip = "debuginfo"` keeps the symbols.
-fn strips(doc: &Doc) -> bool {
-    match doc.get(&under(RELEASE, "strip")) {
-        Some(Value::Bool(on)) => *on,
-        Some(Value::Text(mode)) => matches!(mode.as_str(), "symbols" | "true"),
-        _ => false,
-    }
-}
+/// The `strip` modes that drop the symbol table; `strip = "debuginfo"` keeps the symbols.
+const STRIP: &[&str] = &["symbols", "true"];
 
-fn linked_whole(doc: &Doc) -> bool {
-    match doc.get(&under(RELEASE, "lto")) {
+/// Whether release sets `key` to `true` or to one of `modes`.
+fn turned_on(doc: &Doc, key: &str, modes: &[&str]) -> bool {
+    match doc.get(&under(RELEASE, key)) {
         Some(Value::Bool(on)) => *on,
-        Some(Value::Text(mode)) => matches!(mode.as_str(), "fat" | "thin" | "true"),
+        Some(Value::Text(mode)) => modes.contains(&mode.as_str()),
         _ => false,
     }
 }
@@ -352,32 +350,27 @@ fn lint_tables(sources: &Sources, root: &Doc, review: &mut Review) -> Result<(),
             inheriting.push(promise);
             continue;
         }
-        permissive(&doc, "lints", path, review);
-        let table = floor::Table {
-            doc: &doc,
-            key: "lints",
-            file: path,
-        };
-        floor::hold(&table, sources.floor, promise, review);
+        permissive(&doc, ("lints", path), (sources.floor, promise), review);
     }
     if !inheriting.is_empty() {
         // A member with no promise builds on the newest Rust, so only the others can lower it.
         let lowest = inheriting.into_iter().flatten().min();
-        permissive(root, "workspace.lints", MANIFEST, review);
-        let table = floor::Table {
-            doc: root,
-            key: "workspace.lints",
-            file: MANIFEST,
-        };
-        floor::hold(&table, sources.floor, lowest, review);
+        let held = (sources.floor, lowest);
+        permissive(root, ("workspace.lints", MANIFEST), held, review);
     }
     Ok(())
 }
 
-/// Fails each catalogued lint a table sets to `allow`; `deny` and `warn` silence nothing.
-fn permissive(doc: &Doc, table: &str, file: &str, review: &mut Review) {
+/// Fails each catalogued lint the table `key` of `file` sets to `allow`, then holds the table to
+/// the floor for `promise`; `deny` and `warn` silence nothing.
+fn permissive(
+    doc: &Doc,
+    (key, file): (&str, &str),
+    (least, promise): (Floor, Option<Release>),
+    review: &mut Review,
+) {
     for tool in [CLIPPY, RUST] {
-        for (rule, level, line) in levels(doc, table, tool.name) {
+        for (rule, level, line) in levels(doc, key, tool.name) {
             let cost = if level == "allow" {
                 tool.cost(rule)
             } else {
@@ -392,6 +385,7 @@ fn permissive(doc: &Doc, table: &str, file: &str, review: &mut Review) {
             }
         }
     }
+    floor::hold(&floor::Table { doc, key, file }, least, promise, review);
 }
 
 /// Every level one lint table sets, however the table spells it: a bare level, or the detailed
@@ -1015,12 +1009,10 @@ mod tests {
 
     #[test]
     fn stripping_only_debug_info_does_not_satisfy_the_strip_rule() {
-        let doc = parse("[profile.release]\nstrip = \"debuginfo\"\n").unwrap();
-        assert!(!strips(&doc));
-        assert!(strips(
-            &parse("[profile.release]\nstrip = \"symbols\"\n").unwrap()
-        ));
-        assert!(strips(&parse("[profile.release]\nstrip = true\n").unwrap()));
+        let strips = |text: &str| turned_on(&parse(text).unwrap(), "strip", STRIP);
+        assert!(!strips("[profile.release]\nstrip = \"debuginfo\"\n"));
+        assert!(strips("[profile.release]\nstrip = \"symbols\"\n"));
+        assert!(strips("[profile.release]\nstrip = true\n"));
     }
 
     /// A release profile with nothing to advise: it takes every free win and keeps overflow checks.
@@ -1639,10 +1631,19 @@ mod tests {
         assert!(doc.get("package.description").is_some());
     }
 
+    /// A dotted key reaches the setting a table header would, and a `[patch."https://…"]` table,
+    /// which a manifest that overrides a git dependency carries, does not stop the read.
     #[test]
     fn a_dotted_key_reaches_the_same_setting_as_a_table_header_would() {
-        let doc = parse("profile.release.lto = true\n").unwrap();
-        assert_eq!(doc.get("profile.release.lto"), Some(&Value::Bool(true)));
+        let patched = "[patch.\"https://github.com/o/p\"]\n\
+                       thing = { path = \"src/thing\" }\n\
+                       [profile.release]\n\
+                       lto = true\n";
+        for manifest in ["profile.release.lto = true\n", patched] {
+            let doc = parse(manifest).unwrap();
+            let lto = doc.get("profile.release.lto");
+            assert_eq!(lto, Some(&Value::Bool(true)), "{manifest}");
+        }
     }
 
     #[test]
@@ -1667,17 +1668,6 @@ mod tests {
         let doc = parse("[target.\"a.b\"]\nrustflags = []\n").unwrap();
         assert_eq!(doc.get("target.a.b.rustflags"), None);
         assert_eq!(doc.tables.get("target.a.b"), None);
-    }
-
-    /// A manifest that overrides a git dependency carries a `[patch."https://…"]` table.
-    #[test]
-    fn a_table_this_gate_cannot_address_does_not_stop_it_reading_the_rest() {
-        let manifest = "[patch.\"https://github.com/o/p\"]\n\
-                        thing = { path = \"src/thing\" }\n\
-                        [profile.release]\n\
-                        lto = true\n";
-        let doc = parse(manifest).unwrap();
-        assert_eq!(doc.get("profile.release.lto"), Some(&Value::Bool(true)));
     }
 
     #[test]

@@ -204,13 +204,7 @@ mod tests {
             dep("b", "^1", "git+https://e.com/b?branch=main")
         ));
         let found = faults(&text).unwrap();
-        assert_eq!(
-            found
-                .iter()
-                .filter_map(|f| f.item.clone())
-                .collect::<Vec<_>>(),
-            vec!["demo: a".to_string(), "demo: b".to_string()]
-        );
+        assert_eq!(crate::gates::testing::items(&found), ["demo: a", "demo: b"]);
     }
 
     #[test]

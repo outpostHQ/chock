@@ -38,13 +38,9 @@ struct ProcessStart {
     ticks: u64,
 }
 
+/// A progress row: the fields it was read from, and the event they make.
 struct Row {
-    schema: String,
-    version: u32,
-    nonce: String,
-    instance_id: String,
-    seq: u64,
-    elapsed_ms: u64,
+    wire: WireRow,
     event: Event,
 }
 
@@ -60,15 +56,7 @@ impl Row {
         if let Some(field) = wire.unused_field() {
             return Err(format!("unknown field `{field}`"));
         }
-        Ok(Self {
-            schema: wire.schema,
-            version: wire.version,
-            nonce: wire.nonce,
-            instance_id: wire.instance_id,
-            seq: wire.seq,
-            elapsed_ms: wire.elapsed_ms,
-            event,
-        })
+        Ok(Self { wire, event })
     }
 }
 
@@ -396,20 +384,24 @@ impl Progress {
         require(!self.terminal, "event after terminal")?;
         let row = Row::parse(line).map_err(|error| format!("invalid progress row: {error}"))?;
         self.validate_row(&row)?;
-        self.refine_anchor(observed, row.elapsed_ms)?;
+        self.refine_anchor(observed, row.wire.elapsed_ms)?;
         match row.event {
-            Event::Header(header) => self.bind_header(header, row.instance_id, observed)?,
+            Event::Header(header) => self.bind_header(header, row.wire.instance_id, observed)?,
             Event::Phase { phase } => self.change_phase(phase)?,
-            Event::TestStart(start) => self.begin(start, row.elapsed_ms)?,
+            Event::TestStart(start) => self.begin(start, row.wire.elapsed_ms)?,
             Event::TestEnd {
                 invocation_id,
                 result,
                 cleanup,
-            } => self.finish(invocation_id, &result, &cleanup, row.elapsed_ms)?,
+            } => self.finish(invocation_id, &result, &cleanup, row.wire.elapsed_ms)?,
             Event::Terminal { status, exit_code } => self.terminate(&status, exit_code)?,
         }
-        self.next_seq = row.seq.checked_add(1).ok_or("progress sequence overflow")?;
-        self.elapsed_ms = row.elapsed_ms;
+        self.next_seq = row
+            .wire
+            .seq
+            .checked_add(1)
+            .ok_or("progress sequence overflow")?;
+        self.elapsed_ms = row.wire.elapsed_ms;
         self.observed = observed;
         Ok(())
     }
@@ -433,26 +425,27 @@ impl Progress {
     }
 
     fn validate_row(&self, row: &Row) -> Result<(), String> {
+        let wire = &row.wire;
         require(
-            row.schema == "mutest-progress" && row.version == 1,
+            wire.schema == "mutest-progress" && wire.version == 1,
             "unsupported progress schema or version",
         )?;
         require(
-            hex_id(&row.nonce) && row.nonce == self.nonce && hex_id(&row.instance_id),
+            hex_id(&wire.nonce) && wire.nonce == self.nonce && hex_id(&wire.instance_id),
             "invalid progress nonce or instance identity",
         )?;
         require(
-            row.seq == self.next_seq && row.elapsed_ms >= self.elapsed_ms,
+            wire.seq == self.next_seq && wire.elapsed_ms >= self.elapsed_ms,
             "nonmonotonic progress sequence or elapsed time",
         )?;
         if let Some(header) = &self.header {
             require(
-                row.instance_id == header.instance_id,
+                wire.instance_id == header.instance_id,
                 "progress instance identity changed",
             )
         } else {
             require(
-                matches!(row.event, Event::Header(_)) && row.elapsed_ms == 0,
+                matches!(row.event, Event::Header(_)) && wire.elapsed_ms == 0,
                 "first progress row must be a zero-time header",
             )
         }
@@ -850,22 +843,29 @@ mod tests {
         );
     }
 
+    /// A field twice is refused, at the top, in a nested process field or in a flattened payload,
+    /// and so is a field no event has.
     #[test]
     fn duplicate_fields_are_rejected_including_nested_process_fields() {
         let original = header().to_string();
-        for duplicate in [
-            original.replacen("\"seq\":0", "\"seq\":0,\"seq\":0", 1),
-            original.replacen("\"ticks\":123", "\"ticks\":123,\"ticks\":123", 1),
-            original.replacen(
-                "\"event\":\"header\"",
-                "\"event\":\"header\",\"event\":\"header\"",
-                1,
-            ),
+        let doubled = |field: &str| original.replacen(field, &format!("{field},{field}"), 1);
+        let extra = |field: &str| original.replacen(field, &format!("\"extra\":1,{field}"), 1);
+        let (duplicate, either) = (
+            &["duplicate field"][..],
+            &["duplicate field", "unknown field"][..],
+        );
+        for (text, said) in [
+            (doubled("\"seq\":0"), duplicate),
+            (doubled("\"ticks\":123"), duplicate),
+            (doubled("\"event\":\"header\""), duplicate),
+            (doubled("\"pid\":42"), either),
+            (extra("\"ticks\":123"), either),
+            (extra("\"pid\":42"), either),
         ] {
             let error = Progress::new(NONCE.into())
-                .ingest(&duplicate, Duration::ZERO)
+                .ingest(&text, Duration::ZERO)
                 .unwrap_err();
-            assert!(error.contains("duplicate field"), "{error}");
+            assert!(said.iter().any(|it| error.contains(it)), "{text}: {error}");
         }
     }
 
@@ -999,11 +999,44 @@ mod tests {
         assert_eq!(progress.complete(), Ok(()));
     }
 
+    /// A header off the wire contract is refused for the reason beside it: its schema or version,
+    /// its process identity, a path that does not look canonical, or its size limits.
     #[test]
     fn schemas_and_versions_must_match_the_wire_contract() {
-        for (field, value) in [("schema", json!("other")), ("version", json!(2))] {
-            let why = "unsupported progress schema or version";
-            assert_eq!(opened_with(field, value), Err(why.into()));
+        let schema = "unsupported progress schema or version";
+        let identity = "invalid progress process identity";
+        let limits = "invalid progress size limits";
+        let cases = [
+            ("schema", json!("other"), schema),
+            ("version", json!(2), schema),
+            ("pid", json!(0), identity),
+            (
+                "process_start",
+                json!({"kind":"unknown","ticks":123}),
+                identity,
+            ),
+            ("record_limit_bytes", json!(1), limits),
+            ("file_limit_bytes", json!(1), limits),
+        ];
+        let exe = [
+            "relative",
+            "/",
+            "/tmp//harness",
+            "/tmp/./harness",
+            "/tmp/../harness",
+            "/tmp/harness/",
+            "/tmp/ha\0rness",
+        ]
+        .map(|path| {
+            (
+                "exe",
+                json!(path),
+                "executable path is not canonical-looking",
+            )
+        });
+        for (field, value, why) in cases.into_iter().chain(exe) {
+            let said = opened_with(field, value.clone());
+            assert_eq!(said, Err(why.into()), "{field}: {value}");
         }
     }
 
@@ -1016,38 +1049,8 @@ mod tests {
     }
 
     #[test]
-    fn headers_require_positive_process_ids_and_linux_start_times() {
-        for (field, value) in [
-            ("pid", json!(0)),
-            ("process_start", json!({"kind":"unknown","ticks":123})),
-        ] {
-            let why = "invalid progress process identity";
-            assert_eq!(opened_with(field, value), Err(why.into()));
-        }
-    }
-
-    #[test]
-    fn executable_paths_must_look_canonical() {
-        for path in [
-            "relative",
-            "/",
-            "/tmp//harness",
-            "/tmp/./harness",
-            "/tmp/../harness",
-            "/tmp/harness/",
-            "/tmp/ha\0rness",
-        ] {
-            let why = "executable path is not canonical-looking";
-            assert_eq!(opened_with("exe", json!(path)), Err(why.into()));
-        }
-    }
-
-    #[test]
     fn size_limits_must_match_the_protocol_limits() {
         let why = "invalid progress size limits";
-        for field in ["record_limit_bytes", "file_limit_bytes"] {
-            assert_eq!(opened_with(field, json!(1)), Err(why.into()));
-        }
         // A journal may declare 64 MiB, as mutest did first, up to 1 GiB, and nothing outside.
         for (bound, opened) in [
             (FIRST_FILE_LIMIT - 1, Err(why.into())),
@@ -1107,21 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn flattened_events_reject_duplicate_payload_fields_and_unknown_fields() {
-        let original = header().to_string();
-        for text in [
-            original.replacen("\"pid\":42", "\"pid\":42,\"pid\":42", 1),
-            original.replacen("\"ticks\":123", "\"extra\":1,\"ticks\":123", 1),
-            original.replacen("\"pid\":42", "\"extra\":1,\"pid\":42", 1),
-        ] {
-            let error = Progress::new(NONCE.into())
-                .ingest(&text, Duration::ZERO)
-                .unwrap_err();
-            assert!(
-                error.contains("duplicate field") || error.contains("unknown field"),
-                "{error}"
-            );
-        }
+    fn each_flattened_event_rejects_an_unknown_or_duplicate_payload_field() {
         for next in [
             start(2, 0, 1, "evaluation", None),
             end(2, 0, 1, "ok", "complete"),

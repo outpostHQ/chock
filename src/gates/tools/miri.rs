@@ -428,6 +428,7 @@ fn miriflags(scope: &crate::project::config::Scope) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::said;
 
     #[test]
     fn a_target_reaches_the_interpreter_and_a_profile_is_refused() {
@@ -590,10 +591,6 @@ mod tests {
             assert!(!outcome.passed, "{stderr}");
             assert_eq!(Finding::rendered(&outcome.findings), [want], "{stderr}");
         }
-    }
-
-    fn said(code: i32, stdout: &str, stderr: &str) -> exec::Output {
-        exec::Output::of(Some(code), stdout, stderr)
     }
 
     /// cargo as chock failed to run it at `stage`, with what the failure quotes.

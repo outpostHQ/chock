@@ -231,23 +231,16 @@ impl<'ast> Visit<'ast> for Reader<'_> {
         visit::visit_item_mod(self, node);
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if !gated_to_a_harness(&node.attrs) {
-            visit::visit_item_fn(self, node);
+    crate::gates::rules::visit_each!(
+        [
+            visit_item_fn(ItemFn),
+            visit_item_impl(ItemImpl),
+            visit_impl_item_fn(ImplItemFn)
+        ],
+        |me, node, walk| if !gated_to_a_harness(&node.attrs) {
+            walk(me, node);
         }
-    }
-
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if !gated_to_a_harness(&node.attrs) {
-            visit::visit_item_impl(self, node);
-        }
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if !gated_to_a_harness(&node.attrs) {
-            visit::visit_impl_item_fn(self, node);
-        }
-    }
+    );
 
     // A declaration is the one place that should write its value.
     fn visit_item_const(&mut self, _node: &'ast syn::ItemConst) {}

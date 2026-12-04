@@ -429,38 +429,15 @@ impl Imports {
 /// Every `.rs` file cargo compiles outside fixture crates, in a stable order, and the crate
 /// directories found on the same walk.
 fn sources(ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<String>), String> {
-    let root = &ctx.root;
-    let found = project::walked(
-        &ctx.listing,
-        root,
+    let (kept, dirs, _) = crate::gates::metrics::prodlines::rust_sources(
+        ctx,
         &|name| !project::SKIPPED.contains(&name),
         &|name, path| {
             (name == "Cargo.toml" || Path::new(name).extension().is_some_and(|ext| ext == "rs"))
                 && !project::is_compile_fail_fixture(path)
         },
+        &compiled,
     )?;
-    let shown: Vec<String> = found
-        .iter()
-        .map(|path| project::relative(root, path))
-        .collect();
-    let dirs: Vec<String> = shown
-        .iter()
-        .filter_map(|path| project::crate_dir(path))
-        .collect();
-    let fixtures = project::fixture_crates(&dirs);
-    let kept = found
-        .into_iter()
-        .zip(shown)
-        .filter(|(_, shown)| {
-            Path::new(shown).extension().is_some_and(|ext| ext == "rs") && compiled(shown, &dirs)
-        })
-        .filter(|(_, shown)| {
-            !fixtures
-                .iter()
-                .any(|dir| project::under(shown, dir).is_some())
-        })
-        .map(|(path, _)| path)
-        .collect();
     Ok((kept, dirs))
 }
 
@@ -492,9 +469,7 @@ pub(crate) fn unread(root: &Path, shown: &str) -> bool {
         .collect();
     let fixtures = project::fixture_crates(&crates);
     (!compiled(shown, &crates) && !targets::declared_by_a_target(root, shown, &crates))
-        || fixtures
-            .iter()
-            .any(|dir| project::under(shown, dir).is_some())
+        || crate::gates::metrics::prodlines::under_any(shown, &fixtures)
 }
 
 /// Whether cargo builds this crate-relative path: anything under `src/`, the build script, a target
@@ -1276,25 +1251,16 @@ mod tests {
         let parent = "#[cfg(any(test, feature = \"test-utils\"))]\npub mod helpers;\n";
         let named = test_modules(parent, "src/lib.rs", &|f| f == "test-utils");
         assert_eq!(named, vec!["src/helpers.rs", "src/helpers/mod.rs"]);
-        // A module the parent did not gate names nothing.
-        assert_eq!(
-            test_modules("pub mod helpers;\n", "src/lib.rs", &|_| true),
-            Vec::<String>::new()
-        );
-        // A module with a body names no file.
-        assert_eq!(
-            test_modules(
-                "#[cfg(test)]\nmod helpers { fn f() {} }\n",
-                "src/lib.rs",
-                &|_| true
-            ),
-            Vec::<String>::new()
-        );
-        // A source that will not parse names nothing; the file's own judgement reports that.
-        assert_eq!(
-            test_modules("mod helpers", "src/lib.rs", &|_| true),
-            Vec::<String>::new()
-        );
+        // An ungated module, a module with a body, and a source that will not parse name nothing;
+        // the file's own judgement reports the last.
+        for src in [
+            "pub mod helpers;\n",
+            "#[cfg(test)]\nmod helpers { fn f() {} }\n",
+            "mod helpers",
+        ] {
+            let named = test_modules(src, "src/lib.rs", &|_| true);
+            assert_eq!(named, Vec::<String>::new(), "{src}");
+        }
     }
 
     #[test]

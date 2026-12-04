@@ -387,12 +387,7 @@ impl Calls<'_> {
             self.other = true;
             return;
         };
-        let names: Vec<String> = path
-            .path
-            .segments
-            .iter()
-            .map(|it| it.ident.to_string())
-            .collect();
+        let names = crate::gates::rules::names(&path.path);
         let last = names.last().map_or("", String::as_str);
         self.other |= *self.own == last;
         if !last.starts_with(char::is_uppercase) {

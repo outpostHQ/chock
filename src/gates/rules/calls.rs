@@ -3,14 +3,13 @@
 
 mod broken;
 
-use broken::broken;
-
 use crate::gates::metrics::prodlines::for_each_source;
 use crate::gates::rules::Pattern;
 use crate::project::config::Paired;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
+use broken::broken;
 
 /// The `calls` gate: calls that the project lists as a pair, out of order or alone.
 pub const GATE: Gate = Gate::new(

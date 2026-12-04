@@ -29,11 +29,7 @@ impl Aliases {
     /// The full path a written path stands for, as segments. A path whose first name no `use`
     /// brings in, such as one under `crate` or a crate's own name, stands for itself.
     pub(crate) fn full(&self, path: &syn::Path) -> Vec<String> {
-        let written: Vec<String> = path
-            .segments
-            .iter()
-            .map(|segment| segment.ident.to_string())
-            .collect();
+        let written = names(path);
         if path.leading_colon.is_some() {
             return written;
         }
@@ -214,6 +210,12 @@ impl Pattern {
     }
 }
 
+/// The names of a parsed path's segments: `std::env::var` is `std`, `env` and `var`.
+pub(crate) fn names(path: &syn::Path) -> Vec<String> {
+    let segments = path.segments.iter();
+    segments.map(|segment| segment.ident.to_string()).collect()
+}
+
 /// A path such as `std::env::var` as its segments; a leading `::` is dropped.
 pub(crate) fn segments(path: &str) -> Vec<String> {
     path.split("::")
@@ -223,9 +225,23 @@ pub(crate) fn segments(path: &str) -> Vec<String> {
         .collect()
 }
 
+/// Runs `body` with the counter that `depth` picks out of `me` one higher, then lowers it again.
+pub(crate) fn deeper<T>(me: &mut T, depth: fn(&mut T) -> &mut u32, body: impl FnOnce(&mut T)) {
+    let level = depth(me);
+    *level = level.saturating_add(1);
+    body(me);
+    let level = depth(me);
+    *level = level.saturating_sub(1);
+}
+
 /// The line a span starts on, as a finding gives it.
 pub(crate) fn line_of(span: proc_macro2::Span) -> u32 {
     u32::try_from(span.start().line).unwrap_or(u32::MAX)
+}
+
+/// A counted line number as a finding's `u32`, saturating.
+pub(crate) fn line_number(line: usize) -> u32 {
+    u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 /// Whether an item is test code: gated on `test`, or a test function such as `#[test]` or
@@ -237,6 +253,26 @@ pub(crate) fn is_test(attrs: &[syn::Attribute]) -> bool {
     };
     crate::gates::metrics::prodlines::is_test_gated(attrs) || attrs.iter().any(marks_a_test)
 }
+
+/// Writes the `Visit` methods of the listed `syn` node kinds, or of functions and methods, with one
+/// body: `$me` is the visitor, `$node` the node, and `$walk` the `syn` walk into its children.
+macro_rules! visit_each {
+    (|$me:ident, $node:ident, $walk:pat_param| $body:expr $(,)?) => {
+        $crate::gates::rules::visit_each!(
+            [visit_item_fn(ItemFn), visit_impl_item_fn(ImplItemFn)],
+            |$me, $node, $walk| $body
+        );
+    };
+    ([$($visit:ident($kind:ident)),+ $(,)?], |$me:ident, $node:ident, $walk:pat_param| $body:expr $(,)?) => {
+        $(
+            fn $visit(&mut self, $node: &'ast syn::$kind) {
+                let ($me, $walk) = (self, syn::visit::$visit::<Self>);
+                $body
+            }
+        )+
+    };
+}
+pub(crate) use visit_each;
 
 #[cfg(test)]
 mod tests {

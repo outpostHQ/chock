@@ -3,8 +3,7 @@
 use syn::visit::Visit;
 
 use super::Rule;
-use crate::gates::metrics::prodlines::parse_rust;
-use crate::gates::rules::{Aliases, Callee, Pattern, is_test, line_of, production};
+use crate::gates::rules::{Aliases, Callee, Pattern, is_test, line_of, walk_production};
 
 /// One call in a function: what it calls, the line it is made on, and where it ends.
 struct Made {
@@ -22,23 +21,20 @@ struct Function {
 /// Each rule a function breaks (nothing it needs ends before its first listed call or comes with
 /// it), by its place in `calls`, with the function and that call's line. Tests are not read.
 pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<Broken>, String> {
-    let file = parse_rust(src)?;
-    let mut found = Functions {
-        aliases: Aliases::of(&file),
+    let with = |aliases| Functions {
+        aliases,
         impls: Vec::new(),
         open: Vec::new(),
         done: Vec::new(),
     };
-    for item in production(&file.items) {
-        found.visit_item(item);
-    }
-    let broken = found
-        .done
-        .into_iter()
-        .filter_map(|Function { name, made }| {
-            let rules_broken = broken_by(&made, rules);
-            (!rules_broken.is_empty()).then_some((name, rules_broken))
-        });
+    let broken =
+        walk_production(src, with)?
+            .done
+            .into_iter()
+            .filter_map(|Function { name, made }| {
+                let rules_broken = broken_by(&made, rules);
+                (!rules_broken.is_empty()).then_some((name, rules_broken))
+            });
     Ok(broken.collect())
 }
 

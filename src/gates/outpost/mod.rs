@@ -462,13 +462,7 @@ mod tests {
             0,
         ))
         .unwrap();
-        let series = |rows: &[(&str, u64)]| {
-            let mut series = crate::run::baseline::Series::new();
-            for (key, count) in rows {
-                series.set(key, *count);
-            }
-            series
-        };
+        let series = crate::run::baseline::Series::of;
         let now = series(&[("hazard_loop", 1), ("mixed", 9), ("held", 1)]);
         let was = series(&[("mixed", 7), ("held", 1)]);
         let told: Vec<String> = check

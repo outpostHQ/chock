@@ -100,19 +100,10 @@ impl<'ast> Visit<'ast> for Named<'_> {
         });
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.take(node.span(), &node.sig, &node.block);
-        self.under(node.sig.ident.to_string(), |it| {
-            syn::visit::visit_item_fn(it, node);
-        });
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.take(node.span(), &node.sig, &node.block);
-        self.under(node.sig.ident.to_string(), |it| {
-            syn::visit::visit_impl_item_fn(it, node);
-        });
-    }
+    crate::gates::rules::visit_each!(|me, node, walk| {
+        me.take(node.span(), &node.sig, &node.block);
+        me.under(node.sig.ident.to_string(), |it| walk(it, node));
+    });
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         if let Some(block) = &node.default {

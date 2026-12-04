@@ -54,58 +54,46 @@ fn hex(digits: &[u8], count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{DIGEST, SHA};
     use super::*;
-
-    const SHA: &str = "8e5e7e5ab8b370d6c329ec480221332ada57f0ab";
-    const DIGEST: &str = "sha256:2b5e7e5ab8b370d6c329ec480221332ada57f0ab8e5e7e5ab8b370d6c329ec48";
 
     fn pin(uses: &str) -> Pin {
         action(uses.as_bytes())
     }
 
+    /// A full commit sha pins an action or a reusable workflow, and only a digest pins a docker
+    /// action; a path in the same repository is local, and a tag, branch or short sha can move.
     #[test]
     fn a_full_commit_sha_pins_an_action_and_a_reusable_workflow() {
-        assert_eq!(pin(&format!("actions/checkout@{SHA}")), Pin::Commit);
-        assert_eq!(
-            pin(&format!("org/repo/.github/workflows/build.yml@{SHA}")),
-            Pin::Commit
-        );
-        assert_eq!(
-            pin(&format!("org/repo/sub/dir@{}", SHA.to_uppercase())),
-            Pin::Commit
-        );
-    }
-
-    #[test]
-    fn a_tag_a_branch_or_a_short_sha_can_move() {
-        assert_eq!(pin("actions/checkout@v4"), Pin::Movable);
-        assert_eq!(pin("cargo-bins/cargo-binstall@main"), Pin::Movable);
-        assert_eq!(
-            pin(&format!("actions/checkout@{}", SHA.get(..7).unwrap())),
-            Pin::Movable
-        );
-        assert_eq!(pin(&format!("actions/checkout@{SHA}0")), Pin::Movable);
-        assert_eq!(
-            pin(&format!("actions/checkout@{}g", SHA.get(..39).unwrap())),
-            Pin::Movable
-        );
-        assert_eq!(pin("actions/checkout"), Pin::Movable);
-        assert_eq!(pin(&format!("@{SHA}")), Pin::Movable);
-    }
-
-    #[test]
-    fn a_path_in_the_same_repository_is_local() {
-        assert_eq!(pin("./.github/actions/setup"), Pin::Local);
-        assert_eq!(pin("$/.github/actions/setup"), Pin::Local);
-        assert_eq!(pin("$/.github/workflows/build.yml"), Pin::Local);
-        assert_eq!(pin("$.github/actions/setup@v1"), Pin::Movable);
-    }
-
-    #[test]
-    fn a_docker_action_pins_only_by_digest() {
-        assert_eq!(pin(&format!("docker://alpine@{DIGEST}")), Pin::Digest);
-        assert_eq!(pin("docker://alpine:3.20"), Pin::Movable);
-        assert_eq!(pin(&format!("docker://alpine:3.20@{DIGEST}")), Pin::Digest);
+        let (short, near) = (SHA.get(..7).unwrap(), SHA.get(..39).unwrap());
+        let cases = [
+            (format!("actions/checkout@{SHA}"), Pin::Commit),
+            (
+                format!("org/repo/.github/workflows/build.yml@{SHA}"),
+                Pin::Commit,
+            ),
+            (
+                format!("org/repo/sub/dir@{}", SHA.to_uppercase()),
+                Pin::Commit,
+            ),
+            ("actions/checkout@v4".into(), Pin::Movable),
+            ("cargo-bins/cargo-binstall@main".into(), Pin::Movable),
+            (format!("actions/checkout@{short}"), Pin::Movable),
+            (format!("actions/checkout@{SHA}0"), Pin::Movable),
+            (format!("actions/checkout@{near}g"), Pin::Movable),
+            ("actions/checkout".into(), Pin::Movable),
+            (format!("@{SHA}"), Pin::Movable),
+            ("./.github/actions/setup".into(), Pin::Local),
+            ("$/.github/actions/setup".into(), Pin::Local),
+            ("$/.github/workflows/build.yml".into(), Pin::Local),
+            ("$.github/actions/setup@v1".into(), Pin::Movable),
+            (format!("docker://alpine@{DIGEST}"), Pin::Digest),
+            ("docker://alpine:3.20".into(), Pin::Movable),
+            (format!("docker://alpine:3.20@{DIGEST}"), Pin::Digest),
+        ];
+        for (uses, want) in cases {
+            assert_eq!(pin(&uses), want, "{uses}");
+        }
     }
 
     #[test]

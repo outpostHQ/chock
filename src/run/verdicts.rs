@@ -664,6 +664,7 @@ pub fn kept_passes(gates: &[&Gate], ctx: &Ctx) -> Vec<committed::Carried> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::said;
 
     #[test]
     fn a_verdict_is_kept_only_where_it_measured_and_left_no_record_to_write() {
@@ -1084,20 +1085,16 @@ mod tests {
         assert!(key(Reads::tree_and(&["cargo"]), "probe", &run).is_some());
     }
 
-    fn said(code: i32, stdout: &str) -> crate::exec::Output {
-        crate::exec::Output::of(Some(code), stdout, "")
-    }
-
     /// An empty answer would key every version of the tool alike.
     #[test]
     fn a_tool_that_answers_with_silence_is_read_as_no_version_at_all() {
-        assert_eq!(version_in(&said(0, "")), None);
-        assert_eq!(version_in(&said(0, "  \n ")), None);
+        assert_eq!(version_in(&said(0, "", "")), None);
+        assert_eq!(version_in(&said(0, "  \n ", "")), None);
         assert_eq!(
-            version_in(&said(0, "kani 0.68.0\n")),
+            version_in(&said(0, "kani 0.68.0\n", "")),
             Some("kani 0.68.0".to_string())
         );
-        assert_eq!(version_in(&said(1, "kani 0.68.0")), None);
+        assert_eq!(version_in(&said(1, "kani 0.68.0", "")), None);
     }
 
     /// A ratchet's verdict is a comparison against its record.

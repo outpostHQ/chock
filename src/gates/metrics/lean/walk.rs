@@ -13,6 +13,7 @@ use syn::{
 use super::repeats::Facts;
 use super::{Forwarder, Read, Uses};
 use crate::gates::metrics::prodlines;
+use crate::gates::rules::line_number;
 use crate::run::report::{Finding, Place};
 
 /// The most lines past its first that a one-caller function may span and still read as well
@@ -51,14 +52,14 @@ impl Shape {
         };
         let first = start.checked_sub(1).and_then(|at| widths.get(at));
         Self {
-            line: line_of(start),
+            line: line_number(start),
             body,
             width: width.map(|text| text.chars().count()),
-            stacked: line_of(
+            stacked: line_number(
                 alternatives.max(pat.end().line.saturating_sub(start).saturating_add(1)),
             ),
-            lines: line_of(end.saturating_sub(start).saturating_add(1)),
-            tail: line_of(end.saturating_sub(pat.end().line).saturating_add(1)),
+            lines: line_number(end.saturating_sub(start).saturating_add(1)),
+            tail: line_number(end.saturating_sub(pat.end().line).saturating_add(1)),
             first: first.copied().unwrap_or(WIDTH),
         }
     }
@@ -151,8 +152,8 @@ impl Lean<'_> {
 
     fn function(&mut self, fun @ &Fun(_, vis, sig, block): &Fun<'_>) {
         let name = sig.ident.to_string();
-        let line = line_of(sig.ident.span().start().line);
-        let last = line_of(block.brace_token.span.close().end().line);
+        let line = line_number(sig.ident.span().start().line);
+        let last = line_number(block.brace_token.span.close().end().line);
         let Some(callee) = forwarded(sig, block) else {
             if self.one_caller(fun, last.saturating_sub(line)) {
                 let message = format!("`{name}` has one statement and one caller");
@@ -264,7 +265,7 @@ impl Lean<'_> {
             && self.uses.types.contains(only)
         {
             let message = format!("only `{only}` implements `{name}`");
-            let line = line_of(node.ident.span().start().line);
+            let line = line_number(node.ident.span().start().line);
             let fix = format!("move the methods of `{name}` into an inherent `impl {only}`");
             self.candidate(Finding::at(self.shown, &message).line(line), fix);
         }
@@ -332,10 +333,6 @@ fn is_doc(attr: &Attribute) -> bool {
 
 fn count(map: &HashMap<String, usize>, word: &str) -> usize {
     map.get(word).copied().unwrap_or(0)
-}
-
-fn line_of(line: usize) -> u32 {
-    u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

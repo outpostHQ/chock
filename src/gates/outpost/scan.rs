@@ -6,7 +6,7 @@ use crate::exec;
 use crate::gates::metrics::prodlines;
 use crate::gates::outpost::Tested;
 use crate::run::baseline::{Keys, Series};
-use crate::run::report::{Detail, Place};
+
 use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
@@ -79,7 +79,7 @@ fn read_scan(out: &exec::Output, tested: Tested<'_>) -> Result<Measurement, Stri
 }
 
 /// Keyed by file and rule, not line, so an edit above a finding does not read as a new one. The
-/// first line stands for the key; each further one past it becomes a place `chock explain` shows.
+/// first line stands for the key; each further one becomes a place; a finding with no line, none.
 fn keyed<'a>(findings: impl Iterator<Item = &'a Found>) -> Measurement {
     let mut series = Series::new();
     let mut details = Details::new();
@@ -88,31 +88,20 @@ fn keyed<'a>(findings: impl Iterator<Item = &'a Found>) -> Measurement {
         series.add_one(&key);
         site(&mut details, key, found);
     }
-    Measurement {
-        series,
-        findings: Vec::new(),
-        details,
-        unmeasured: Vec::new(),
-        faults: Vec::new(),
-    }
+    Measurement::detailed(series, details)
 }
 
-/// A finding with no line leaves no detail. The first line under a key becomes its `line`; each
-/// further one becomes a place, so `chock explain` names the line of every hit.
+/// Notes where `found` is under `key`, if it names a line.
 fn site(details: &mut Details, key: String, found: &Found) {
     let Some(line) = found.line else { return };
-    let detail: &mut Detail = details.entry(key).or_default();
-    if detail.line.is_none() {
-        detail.line = Some(line);
-    } else {
-        detail.places.push(Place::at("hit", &found.file, line));
-    }
+    prodlines::hit(details.entry(key).or_default(), "hit", &found.file, line);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gates::outpost::untested;
+    use crate::run::report::Place;
 
     fn scanned(files: u64, findings: &str) -> exec::Output {
         flowed(files, findings, "")

@@ -119,17 +119,11 @@ fn left_out(named: &[Unmutated], file: &str) -> bool {
 
 /// Every Rust source mutest can mutate, from the root.
 fn sources(ctx: &Ctx) -> Result<Vec<String>, String> {
-    let entered = |dir: &str| !crate::project::SKIPPED.contains(&dir);
-    let named = |name: &str, _: &std::path::Path| {
-        std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext == "rs")
-    };
-    let files = crate::project::walked(&ctx.listing, &ctx.root, &entered, &named)?;
-    let shown = files
-        .iter()
-        .map(|path| crate::project::relative(&ctx.root, path));
-    Ok(shown.filter(|shown| mutable(shown)).collect())
+    let files = crate::gates::metrics::prodlines::rust_files(ctx)?.into_iter();
+    Ok(files
+        .map(|(shown, _)| shown)
+        .filter(|shown| mutable(shown))
+        .collect())
 }
 
 /// A `.rs` file under a `src` directory and in no `tests` one.
@@ -238,6 +232,7 @@ fn local(text: &str) -> Finding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::assert_rendered;
 
     fn paths(all: &[&str]) -> Vec<String> {
         all.iter().map(ToString::to_string).collect()
@@ -480,13 +475,12 @@ mod tests {
         let all = || Ok(measuring("src/z.rs#eq_op_invert"));
         let whole = widened(None, &was, &files, all).unwrap();
         assert_eq!(whole.series, Series::of(&[("src/z.rs#eq_op_invert", 1)]));
-        let said: Vec<String> = Finding::rendered(&whole.findings);
-        assert_eq!(
-            said,
-            [
+        assert_rendered(
+            &whole.findings,
+            &[
                 "local run: mutated the whole crate, as CI does: the 2 Rust file(s) alone gave \
-                 more timeouts than the limit allows"
-            ]
+               more timeouts than the limit allows",
+            ],
         );
         let refused = widened(None, &was, &files, || Err("mutest gave up".to_string()));
         assert_eq!(

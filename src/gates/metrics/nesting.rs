@@ -1,5 +1,6 @@
 //! How deep blocks nest inside each function, ratcheted apart from the complexity score.
 
+use super::prodlines::for_each_source;
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
@@ -22,7 +23,7 @@ pub const GATE: Gate = Gate::new(
 
 fn measure(ctx: &Ctx) -> Result<Series, String> {
     let mut series = Series::new();
-    for (shown, found) in crate::gates::metrics::prodlines::for_each_source(ctx, &depths)? {
+    for (shown, found) in for_each_source(ctx, &depths)? {
         for (name, depth) in found {
             if let Some(over) = depth.checked_sub(SHALLOW).filter(|over| *over > 0) {
                 series.set(&format!("{shown}#{name}"), u64::from(over));

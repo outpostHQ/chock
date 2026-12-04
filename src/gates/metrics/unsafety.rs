@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use syn::visit::Visit;
 
-use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust};
+use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust, under_any};
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
@@ -35,11 +35,7 @@ fn members_only<T>(
     let excluded = excluded(root)?;
     Ok(read
         .into_iter()
-        .filter(|(shown, _)| {
-            !excluded
-                .iter()
-                .any(|dir| crate::project::under(shown, dir).is_some())
-        })
+        .filter(|(shown, _)| !under_any(shown, &excluded))
         .collect())
 }
 

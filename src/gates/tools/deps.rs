@@ -232,6 +232,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::gates::testing::assert_rendered;
 
     /// Real cargo-deny 0.20.2 output for a crate with no `license` field.
     const UNLICENSED: &str = concat!(
@@ -382,26 +383,29 @@ mod tests {
         Outcome::failed(vec![Finding::at("Cargo.lock", "zip 8.6.0").item("A-1")])
     }
 
+    /// What one check alone answers: an advisory, a crash in `bans`, or a pass.
+    fn answered(checks: &[&str]) -> Outcome {
+        match checks {
+            ["advisories"] => advisory(),
+            ["bans"] => crashed(),
+            _ => Outcome::passed(),
+        }
+    }
+
     /// The run scm saw: `bans` overflows its stack, and an advisory went unreported with it.
     #[test]
     fn a_check_that_crashes_alone_hides_no_finding_of_the_others() {
         let asked = ["advisories", "bans", "sources"];
-        let deny = |checks: &[&str]| -> Result<Outcome, String> {
-            Ok(match checks {
-                ["advisories"] => advisory(),
-                ["bans"] => crashed(),
-                _ => Outcome::passed(),
-            })
-        };
+        let deny = |checks: &[&str]| -> Result<Outcome, String> { Ok(answered(checks)) };
         let found = alone(&asked, crashed(), &deny).unwrap();
         assert!(!found.passed);
-        assert_eq!(
-            Finding::rendered(&found.findings),
-            [
+        assert_rendered(
+            &found.findings,
+            &[
                 "Cargo.lock: A-1: zip 8.6.0",
                 "deny.toml: bans: `cargo deny check bans` stopped with nothing chock could read, so \
-                 bans went unchecked: fatal runtime error"
-            ]
+                 bans went unchecked: fatal runtime error",
+            ],
         );
         let clean = |checks: &[&str]| -> Result<Outcome, String> {
             Ok(if checks == ["bans"] {
@@ -429,10 +433,10 @@ mod tests {
         let calls = &std::cell::Cell::new(0);
         let deny = |checks: &[&str]| -> Result<Outcome, String> {
             calls.set(calls.get() + 1);
-            Ok(match checks {
-                ["advisories"] => advisory(),
-                ["bans"] | [_, _, _] => crashed(),
-                _ => Outcome::passed(),
+            Ok(if checks.len() == 3 {
+                crashed()
+            } else {
+                answered(checks)
             })
         };
         let found = checked(&asked, &deny).unwrap();

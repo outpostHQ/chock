@@ -7,9 +7,6 @@ mod reasons;
 mod rust;
 mod tla;
 
-use std::collections::BTreeSet;
-use std::path::Path;
-
 use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::report::Place;
@@ -17,6 +14,8 @@ use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 use covers::Covers;
 use reasons::Kept;
+use std::collections::BTreeSet;
+use std::path::Path;
 use tla::Unit;
 
 /// The `admits` gate: proof steps that nothing checked, counted per file and word.

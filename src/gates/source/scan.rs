@@ -207,15 +207,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         });
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.within(&node.attrs, |scan| syn::visit::visit_item_fn(scan, node));
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.within(&node.attrs, |scan| {
-            syn::visit::visit_impl_item_fn(scan, node);
-        });
-    }
+    crate::gates::rules::visit_each!(|me, node, walk| {
+        me.within(&node.attrs, |scan| walk(scan, node));
+    });
 
     fn visit_attribute(&mut self, node: &'ast Attribute) {
         self.record(node);

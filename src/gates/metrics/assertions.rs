@@ -7,7 +7,7 @@ use syn::parse::Parser;
 use syn::visit::Visit;
 
 use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust};
-use crate::gates::rules::is_test;
+use crate::gates::rules::{is_test, visit_each};
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
@@ -83,17 +83,11 @@ impl<'ast> Visit<'ast> for Count {
         self.testing = self.testing.saturating_sub(usize::from(test));
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.within(&node.attrs, node.sig.ident.to_string(), &|me| {
-            syn::visit::visit_item_fn(me, node);
+    visit_each!(|me, node, walk| {
+        me.within(&node.attrs, node.sig.ident.to_string(), &|me| {
+            walk(me, node);
         });
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.within(&node.attrs, node.sig.ident.to_string(), &|me| {
-            syn::visit::visit_impl_item_fn(me, node);
-        });
-    }
+    });
 }
 
 impl Count {

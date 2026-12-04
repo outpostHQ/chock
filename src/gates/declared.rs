@@ -1,11 +1,10 @@
 //! Gates that run the checks a project declares for itself under `commands` in its config.
 
-use std::collections::BTreeMap;
-
 use crate::exec;
 use crate::project::config::{Command, Needs};
 use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
+use std::collections::BTreeMap;
 
 /// The declared commands that need no compiler, so a commit waits for them.
 pub const GATE: Gate = Gate::new(
@@ -134,6 +133,7 @@ fn judge(command: &Command, out: &exec::Output, found: &mut Inspection) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::said;
 
     /// What a declared command prints: a pass or a fail, or an object of counts.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,10 +153,6 @@ mod tests {
             outputs: Vec::new(),
             cannot_run_codes: Vec::new(),
         }
-    }
-
-    fn said(code: i32, stdout: &str) -> exec::Output {
-        exec::Output::of(Some(code), stdout, "")
     }
 
     fn judged(command: &Command, out: &exec::Output) -> Result<Inspection, String> {
@@ -192,8 +188,8 @@ mod tests {
     #[test]
     fn a_pass_fail_command_blocks_only_when_it_fails() {
         let check = declared("shipped-config", &["true"], Says::PassFail, Needs::Compiler);
-        assert_eq!(judged(&check, &said(0, "")), Ok(Inspection::default()));
-        let broken = said(101, "error[E0425]: not found");
+        assert_eq!(judged(&check, &said(0, "", "")), Ok(Inspection::default()));
+        let broken = said(101, "error[E0425]: not found", "");
         let failed = judged(&check, &broken).unwrap();
         assert_eq!(
             said_by(&failed.blockers),
@@ -225,14 +221,14 @@ mod tests {
             judged(&check, &harness).unwrap_err(),
             "`contracts` could not check (exit code 2): error: the harness could not start"
         );
-        fails(&check, &said(1, ""));
-        assert_eq!(judged(&check, &said(0, "")), Ok(Inspection::default()));
+        fails(&check, &said(1, "", ""));
+        assert_eq!(judged(&check, &said(0, "", "")), Ok(Inspection::default()));
     }
 
     #[test]
     fn a_counting_command_charges_each_key_its_count() {
         let docs = declared("doc-check", &["true"], Says::Counts, Needs::NoCompiler);
-        let found = judged(&docs, &said(0, "{\"stale\": 2, \"absent\": 1}\n")).unwrap();
+        let found = judged(&docs, &said(0, "{\"stale\": 2, \"absent\": 1}\n", "")).unwrap();
         charged(&found, [("absent", 1), ("stale", 2)]);
         assert_eq!(found.blockers, Vec::new());
     }
@@ -242,18 +238,15 @@ mod tests {
     fn a_count_that_is_not_an_answer_refuses_rather_than_reading_as_zero() {
         let docs = declared("doc-check", &["true"], Says::Counts, Needs::NoCompiler);
         assert_eq!(
-            judged(&docs, &said(0, "all good")).unwrap_err(),
+            judged(&docs, &said(0, "all good", "")).unwrap_err(),
             "`doc-check` printed no object of counts: expected value at line 1 column 1"
         );
         assert!(
-            judged(&docs, &said(2, "{}"))
+            judged(&docs, &said(2, "{}", ""))
                 .unwrap_err()
                 .starts_with("`doc-check` did not count: ")
         );
-        let cut = exec::Output {
-            truncated: true,
-            ..said(0, "{}")
-        };
+        let cut = said(0, "{}", "").cut_off();
         assert_eq!(
             judged(&docs, &cut).unwrap_err(),
             "`doc-check` said more than chock reads, so any answer would be partial"
@@ -264,12 +257,12 @@ mod tests {
             format!("{{\"a\": {}, \"b\": 1}}", u64::MAX),
         ] {
             assert_eq!(
-                judged(&docs, &said(0, &printed)).unwrap_err(),
+                judged(&docs, &said(0, &printed, "")).unwrap_err(),
                 refused,
                 "{printed}"
             );
         }
-        let at_the_bound = judged(&docs, &said(0, "{\"a\": 99999, \"b\": 1}")).unwrap();
+        let at_the_bound = judged(&docs, &said(0, "{\"a\": 99999, \"b\": 1}", "")).unwrap();
         charged(&at_the_bound, [("a", 99_999), ("b", 1)]);
     }
 

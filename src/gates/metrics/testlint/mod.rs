@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::gates::cargo::modcheck;
 use crate::gates::metrics::prodlines;
+use crate::gates::rules::line_number;
 use crate::project;
 use crate::run::report::{Finding, Place};
 use crate::run::verdicts::Reads;
@@ -70,12 +71,8 @@ fn scanned(shown: &str, path: &Path, code: &prodlines::TestCode) -> Result<scan:
     Ok(scan::scan_code(shown, &raw, built))
 }
 
-fn line(at: usize) -> u32 {
-    u32::try_from(at).unwrap_or(u32::MAX)
-}
-
 pub(crate) fn finding(file: &str, at: usize, rule: &str, detail: &str) -> Finding {
-    Finding::at(file, detail).item(rule).line(line(at))
+    Finding::at(file, detail).item(rule).line(line_number(at))
 }
 
 fn waived(t: &TestItem, rule: &str) -> bool {
@@ -318,8 +315,9 @@ fn ambiguous_names(scans: &[FileScan]) -> Vec<Finding> {
         let count = tests.len();
         for (file, t) in tests.iter().filter(|(_, t)| !waived(t, AMBIGUOUS)) {
             let others = tests.iter().filter(|(at, _)| at != file);
-            let place =
-                |(at, other): &(&str, &TestItem)| Place::at("same name", at, line(other.line));
+            let place = |(at, other): &(&str, &TestItem)| {
+                Place::at("same name", at, line_number(other.line))
+            };
             let detail = format!("`{path}` is the failure line of {count} tests in this tree");
             let mut twin = finding(file, t.line, AMBIGUOUS, &detail);
             twin.places = others.take(TWINS_SHOWN).map(place).collect();

@@ -973,8 +973,7 @@ fn declared_version(line: &str) -> Option<String> {
 mod tests {
     use super::suite::*;
     use super::*;
-    use crate::gates::testing::{ran, root};
-    use crate::run::report::Verdict;
+    use crate::gates::testing::{assert_rendered, ran, root};
 
     /// Every gate this file defines, so a test can hold them all to the same rules.
     fn all() -> [&'static Gate; 14] {
@@ -1075,45 +1074,76 @@ mod tests {
         assert_eq!(verdict(&out, root()), Outcome::passed());
     }
 
-    /// `read` judges a tool that printed `stdout` and `stderr` and ended with `code`: it passes
-    /// only where `expected` is a pass, and reports `said`.
-    fn judged(
-        read: impl Fn(&exec::Output) -> Outcome,
-        (code, stdout, stderr): (i32, &str, &str),
-        expected: Verdict,
-        said: &[&str],
-    ) {
-        let outcome = read(&exec::Output::of(Some(code), stdout, stderr));
-        assert_eq!(outcome.passed, expected == Verdict::Pass);
-        assert_eq!(Finding::rendered(&outcome.findings), said);
-    }
-
+    /// Each run passes only on a clean exit, and names each advisory, span, failed test and
+    /// measure that got worse once, though both streams name it.
     #[test]
-    fn a_tool_that_exited_clean_still_reports_the_advisory_it_printed() {
+    fn a_run_is_judged_by_its_exit_and_names_each_thing_it_found_once() {
+        type Reader = fn(&exec::Output) -> Outcome;
+        type Case<'a> = (Reader, i32, (&'a str, &'a str), &'a [&'a str]);
+        let tool: Reader = |out| verdict(out, root());
+        let suite: Reader = |out| read_suite(out, root());
+        let msrv: Reader = |out| read_msrv(out, "1.64", root()).unwrap();
         let advisory =
             "warning[unmaintained]: crate is unmaintained\n  ┌─ /w/proj/Cargo.lock:12:1\n";
-        let said = ["Cargo.lock:12: unmaintained: crate is unmaintained"];
-        judged(
-            |out| verdict(out, root()),
-            (0, "", advisory),
-            Verdict::Pass,
-            &said,
-        );
-    }
-
-    #[test]
-    fn a_failing_tool_carries_the_spans_from_both_streams() {
-        let (stdout, stderr) = (
+        let streams = (
             "error: b\n --> /w/proj/b.rs:2:1\n",
             "error: a\n --> /w/proj/a.rs:1:1\n",
         );
-        let said = ["a.rs:1: a", "b.rs:2: b"];
-        judged(
-            |out| verdict(out, root()),
-            (101, stdout, stderr),
-            Verdict::Tripped,
-            &said,
-        );
+        let walkdir = "        FAIL [   0.004s] walkdir tests::recursive::empty_follow\n";
+        let failed = "        FAIL [   0.004s] chock a_rule_that_holds\n";
+        let worse = "worse sparse 122 -> 130\nworse dead_items 0 -> 2\n";
+        let once = "worse sparse 1 -> 2\n";
+        let twice = "worse sparse 1 -> 2\nError: 1 measure(s) got worse\n";
+        let unresolved = "error[E0432]: unresolved import\n --> /w/proj/src/a.rs:3:5\n";
+        let unstable = "error[E0658]: let...else is unstable\n --> /w/proj/src/a.rs:9:5\n";
+        let cases: [Case<'_>; 8] = [
+            (
+                tool,
+                0,
+                ("", advisory),
+                &["Cargo.lock:12: unmaintained: crate is unmaintained"],
+            ),
+            (tool, 101, streams, &["a.rs:1: a", "b.rs:2: b"]),
+            (
+                suite,
+                100,
+                (walkdir, walkdir),
+                &["walkdir tests::recursive::empty_follow: this test failed"],
+            ),
+            (
+                suite,
+                100,
+                (failed, ""),
+                &["chock a_rule_that_holds: this test failed"],
+            ),
+            (
+                suite,
+                1,
+                (worse, "Error: 2 measure(s) got worse\n"),
+                &[
+                    "dead_items: got worse: 0 to 2",
+                    "sparse: got worse: 122 to 130",
+                ],
+            ),
+            (suite, 1, (once, twice), &["sparse: got worse: 1 to 2"]),
+            (
+                suite,
+                101,
+                ("", unresolved),
+                &["src/a.rs:3: E0432: unresolved import"],
+            ),
+            (
+                msrv,
+                101,
+                ("", unstable),
+                &["src/a.rs:9: E0658: let...else is unstable"],
+            ),
+        ];
+        for (read, code, (stdout, stderr), names) in cases {
+            let outcome = read(&crate::gates::testing::said(code, stdout, stderr));
+            assert_eq!(outcome.passed, code == 0, "{stdout}{stderr}");
+            assert_eq!(said(&outcome), names, "{stdout}{stderr}");
+        }
     }
 
     #[test]
@@ -1184,72 +1214,6 @@ mod tests {
     }
 
     #[test]
-    fn a_test_nextest_named_on_both_streams_is_one_finding() {
-        let line = "        FAIL [   0.004s] walkdir tests::recursive::empty_follow\n";
-        let said = ["walkdir tests::recursive::empty_follow: this test failed"];
-        judged(
-            |out| read_suite(out, root()),
-            (100, line, line),
-            Verdict::Tripped,
-            &said,
-        );
-    }
-
-    #[test]
-    fn a_suite_that_failed_names_the_tests_that_failed() {
-        let failed = "        FAIL [   0.004s] chock a_rule_that_holds\n";
-        let said = ["chock a_rule_that_holds: this test failed"];
-        judged(
-            |out| read_suite(out, root()),
-            (100, failed, ""),
-            Verdict::Tripped,
-            &said,
-        );
-    }
-
-    #[test]
-    fn a_runner_stage_that_named_a_measure_getting_worse_reports_that_measure() {
-        let worse = "worse sparse 122 -> 130\nworse dead_items 0 -> 2\n";
-        let out = (1, worse, "Error: 2 measure(s) got worse\n");
-        let said = [
-            "dead_items: got worse: 0 to 2",
-            "sparse: got worse: 122 to 130",
-        ];
-        judged(|out| read_suite(out, root()), out, Verdict::Tripped, &said);
-    }
-
-    #[test]
-    fn a_measure_named_on_both_streams_is_reported_once() {
-        let out = (
-            1,
-            "worse sparse 1 -> 2\n",
-            "worse sparse 1 -> 2\nError: 1 measure(s) got worse\n",
-        );
-        let said = ["sparse: got worse: 1 to 2"];
-        judged(|out| read_suite(out, root()), out, Verdict::Tripped, &said);
-    }
-
-    #[test]
-    fn a_crate_that_would_not_build_is_reported_at_the_span_rustc_gave() {
-        let erred = "error[E0432]: unresolved import\n --> /w/proj/src/a.rs:3:5\n";
-        let said = ["src/a.rs:3: E0432: unresolved import"];
-        judged(
-            |out| read_suite(out, root()),
-            (101, "", erred),
-            Verdict::Tripped,
-            &said,
-        );
-    }
-
-    #[test]
-    fn a_crate_that_no_longer_builds_on_its_oldest_rust_is_reported_at_the_span() {
-        let erred = "error[E0658]: let...else is unstable\n --> /w/proj/src/a.rs:9:5\n";
-        let msrv = |out: &exec::Output| read_msrv(out, "1.64", root()).unwrap();
-        let said = ["src/a.rs:9: E0658: let...else is unstable"];
-        judged(msrv, (101, "", erred), Verdict::Tripped, &said);
-    }
-
-    #[test]
     fn a_missing_toolchain_is_told_from_a_compile_error_and_names_how_to_install() {
         let named = "error: toolchain '1.61-x86_64-unknown-linux-gnu' is not installed\n\
                      help: run `rustup toolchain install 1.61-x86_64-unknown-linux-gnu` to install it\n";
@@ -1303,38 +1267,31 @@ mod tests {
         );
     }
 
+    /// The promise is the package's own `rust-version`, or, in the common workspace layout, the
+    /// root's that it inherits; another table, a comment or a dotted key changes nothing.
     #[test]
     fn the_declared_msrv_is_read_from_the_package_table() {
-        let manifest = "[package]\nname = \"x\"\nrust-version = \"1.85\"\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn a_table_before_the_package_one_does_not_end_the_read() {
-        let manifest =
-            "[workspace]\nmembers = [\"a\"]\n\n[package]\nname = \"x\"\nrust-version = \"1.85\"\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn an_msrv_in_another_table_is_not_read_as_the_packages() {
-        let manifest = "[package]\nname = \"x\"\n\n[dependencies.foo]\nrust-version = \"1.60\"\n";
-        assert_eq!(rust_version(manifest), None);
-    }
-
-    /// The common workspace layout: the member inherits and the root declares.
-    #[test]
-    fn a_version_inherited_from_the_workspace_is_the_promise() {
-        let manifest = "[package]\nname = \"x\"\nrust-version.workspace = true\n\n\
-                        [workspace.package]\nrust-version = \"1.85\"\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn an_inheriting_line_does_not_end_the_read() {
-        let manifest = "[workspace.package]\nrust-version = \"1.85\"\n\n\
-                        [package]\nrust-version.workspace = true\nname = \"x\"\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
+        let none = [
+            "[package]\nname = \"x\"\n\n[dependencies.foo]\nrust-version = \"1.60\"\n",
+            "[package]\nrust-version = { workspace = true }\n",
+            "[package]\nname = \"x\"\n",
+        ];
+        let at_1_85 = [
+            "[package]\nname = \"x\"\nrust-version = \"1.85\"\n",
+            "[workspace]\nmembers = [\"a\"]\n\n[package]\nname = \"x\"\nrust-version = \"1.85\"\n",
+            "[package]\nname = \"x\"\nrust-version.workspace = true\n\n[workspace.package]\nrust-version = \"1.85\"\n",
+            "[workspace.package]\nrust-version = \"1.85\"\n\n[package]\nrust-version.workspace = true\nname = \"x\"\n",
+            "[package]\nrust-version = \"1.85\"  # MSRV\n",
+            "[workspace.package]\nrust-version = \"1.85\"\n[package]\nrust-version = { workspace = true }\n",
+            "[dependencies]\nserde = \"1\"\n\n[package]\nrust-version = \"1.85\"\n",
+            "[workspace.package]\nrust-version = \"1.80\"\n\n[package]\nrust-version = \"1.85\"\n",
+        ];
+        let dotted = "[workspace]\nmembers = []\npackage.rust-version = \"1.83\"\n";
+        let promised = none.map(|it| (it, None)).into_iter();
+        let cases = promised.chain(at_1_85.map(|it| (it, Some("1.85"))));
+        for (manifest, promise) in cases.chain([(dotted, Some("1.83"))]) {
+            assert_eq!(rust_version(manifest).as_deref(), promise, "{manifest}");
+        }
     }
 
     /// nextest's real status lines.
@@ -1522,47 +1479,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_written_beside_the_version_is_not_part_of_it() {
-        let manifest = "[package]\nrust-version = \"1.85\"  # MSRV\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn the_inline_table_spelling_of_inheritance_names_no_version_of_its_own() {
-        let alone = "[package]\nrust-version = { workspace = true }\n";
-        assert_eq!(rust_version(alone), None);
-        let inherited = "[workspace.package]\nrust-version = \"1.85\"\n\
-                         [package]\nrust-version = { workspace = true }\n";
-        assert_eq!(rust_version(inherited), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn a_table_chock_reads_nothing_from_does_not_end_the_read() {
-        let manifest = "[dependencies]\nserde = \"1\"\n\n[package]\nrust-version = \"1.85\"\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn a_dotted_workspace_key_declares_the_same_promise_as_the_table() {
-        let manifest = "[workspace]\nmembers = []\npackage.rust-version = \"1.83\"\n";
-        assert_eq!(rust_version(manifest), Some("1.83".to_string()));
-    }
-
-    #[test]
     fn a_hash_inside_quotes_is_not_a_comment() {
         assert_eq!(without_comment("a = \"x#y\"  # why"), "a = \"x#y\"");
-    }
-
-    #[test]
-    fn a_packages_own_version_wins_over_the_workspaces() {
-        let manifest = "[workspace.package]\nrust-version = \"1.80\"\n\n\
-                        [package]\nrust-version = \"1.85\"\n";
-        assert_eq!(rust_version(manifest), Some("1.85".to_string()));
-    }
-
-    #[test]
-    fn a_manifest_that_promises_nothing_reports_no_version() {
-        assert_eq!(rust_version("[package]\nname = \"x\"\n"), None);
     }
 
     #[test]
@@ -1654,20 +1572,15 @@ mod tests {
         assert!(err.contains("more than chock keeps"), "{err}");
     }
 
+    /// A failing runner is a failing suite, and not a gate that could not run.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_suite_is_started_by_the_command_the_project_named() {
-        let mut ctx = ctx_here();
-        ctx.runner.argv = vec!["true".to_string()];
-        assert!(suite(&ctx, "test").unwrap().success());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_failing_runner_is_a_failing_suite_and_not_a_gate_that_could_not_run() {
-        let mut ctx = ctx_here();
-        ctx.runner.argv = vec!["false".to_string()];
-        assert!(!suite(&ctx, "test").unwrap().success());
+        for (command, passes) in [("true", true), ("false", false)] {
+            let mut ctx = ctx_here();
+            ctx.runner.argv = vec![command.to_string()];
+            assert_eq!(suite(&ctx, "test").unwrap().success(), passes, "{command}");
+        }
     }
 
     /// Falling back to a default would run something the project did not ask for.
@@ -1723,18 +1636,15 @@ mod tests {
             out_of_reach(said),
             Some(("sysinfo@0.39.6".to_string(), "1.95".to_string()))
         );
-        let mut out = ran("", Some(101));
-        out.stderr = said.to_string();
+        let out = exec::Output::of(Some(101), "", said);
         let outcome = read_msrv(&out, "1.94", root()).unwrap();
         assert!(!outcome.passed);
-        let shown: Vec<String> = Finding::rendered(&outcome.findings);
-        assert_eq!(
-            shown,
-            vec![
+        assert_rendered(
+            &outcome.findings,
+            &[
                 "Cargo.toml: sysinfo@0.39.6: needs Rust 1.95, past the 1.94 this crate promises in \
-                 its manifest"
-                    .to_string()
-            ]
+               its manifest",
+            ],
         );
         // A build that failed for another reason is not this one.
         assert_eq!(out_of_reach("error[E0433]: failed to resolve"), None);
@@ -1742,9 +1652,8 @@ mod tests {
 
     #[test]
     fn a_udeps_that_could_not_build_carries_its_reason_rather_than_a_parse_error() {
-        let mut out = ran("", Some(101));
-        out.stderr = "error[E0433]: failed to resolve: use of undeclared crate `nope`".to_string();
-        let outcome = read_deep(&out, root()).unwrap();
+        let nope = "error[E0433]: failed to resolve: use of undeclared crate `nope`";
+        let outcome = read_deep(&exec::Output::of(Some(101), "", nope), root()).unwrap();
         assert!(!outcome.passed);
         assert!(outcome.findings.is_empty(), "{:?}", outcome.findings);
         // Carried so `run` can quote it in the reason it could not run.
@@ -1895,29 +1804,27 @@ mod tests {
         assert_eq!(diffed_file("Diff in /w/src/a.rs"), None);
     }
 
+    /// A file with many hunks is named once, and a file outside the root is no finding, but one
+    /// inside it or relative to it is.
     #[test]
     fn a_file_with_many_hunks_is_named_once() {
-        let out = "Diff in /w/src/a.rs:3:\nDiff in /w/src/a.rs:99:\nDiff in /w/src/b.rs:7:\n";
-        let rendered = Finding::rendered(&unformatted(out, Path::new("/w")));
-        assert_eq!(
-            rendered,
-            vec![
-                format!("src/a.rs: {UNFORMATTED}"),
-                format!("src/b.rs: {UNFORMATTED}"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_file_outside_the_root_is_not_a_finding_but_one_inside_or_relative_is() {
-        let out = "Diff in /o/x.rs:3:\nDiff in /w/src/a.rs:9:\nDiff in src/c.rs:1:\n";
-        assert_eq!(
-            Finding::rendered(&unformatted(out, Path::new("/w"))),
-            vec![
-                format!("src/a.rs: {UNFORMATTED}"),
-                format!("src/c.rs: {UNFORMATTED}"),
-            ]
-        );
+        for (out, files) in [
+            (
+                "Diff in /w/src/a.rs:3:\nDiff in /w/src/a.rs:99:\nDiff in /w/src/b.rs:7:\n",
+                ["src/a.rs", "src/b.rs"],
+            ),
+            (
+                "Diff in /o/x.rs:3:\nDiff in /w/src/a.rs:9:\nDiff in src/c.rs:1:\n",
+                ["src/a.rs", "src/c.rs"],
+            ),
+        ] {
+            let rendered = Finding::rendered(&unformatted(out, Path::new("/w")));
+            assert_eq!(
+                rendered,
+                files.map(|file| format!("{file}: {UNFORMATTED}")),
+                "{out}"
+            );
+        }
     }
 
     /// seed's `cargo fmt --all` named only `../outpost`, a path dependency in another repository.
@@ -2065,12 +1972,12 @@ mod tests {
         );
         let found = read_acl(&out).unwrap();
         assert!(!found.passed);
-        assert_eq!(
-            Finding::rendered(&found.findings),
-            [
+        assert_rendered(
+            &found.findings,
+            &[
                 "cackle.toml: 'proc-macro2' uses disallowed API `process`",
-                "cackle.toml: 'proc-macro2' uses disallowed API `fs`"
-            ]
+                "cackle.toml: 'proc-macro2' uses disallowed API `fs`",
+            ],
         );
     }
 

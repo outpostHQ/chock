@@ -422,6 +422,7 @@ fn skipped(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::{assert_rendered, ran};
     use std::fmt::Write as _;
 
     #[test]
@@ -456,10 +457,6 @@ mod tests {
         "mutations: 90%. 9 detected (0 timed out; 0 crashed); 1 undetected; 10 total\n";
     const SKIPPED: &str = "warning: integration test `commands` links no mutant crate, so no mutation can reach its tests\n  = note: its tests are skipped\n";
     const FAILED: &str = "error: the test harness of `launch` in package `app-adapters` did not build, so none of its mutations were evaluated\n";
-
-    fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output::of(code, stdout, "it broke")
-    }
 
     fn survivor(operator: &str) -> Survivor {
         Survivor {
@@ -618,10 +615,9 @@ mod tests {
     fn a_survivor_past_its_record_is_named_where_it_is_and_one_at_it_is_not() {
         let out = ran(TOTALS, Some(2));
         let over = unrecorded(&out, &one).unwrap();
-        let sites: Vec<String> = Finding::rendered(&over.findings);
-        assert_eq!(
-            sites,
-            ["src/a.rs:7: no test caught: does a thing (eq_op_invert)"]
+        assert_rendered(
+            &over.findings,
+            &["src/a.rs:7: no test caught: does a thing (eq_op_invert)"],
         );
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
         assert_eq!(read(&out, &one, &was).unwrap().findings, Vec::new());
@@ -696,13 +692,12 @@ mod tests {
         let timed = || Ok(timed_out(counts(1, 4, 10)));
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
         let some = read(&ran(CONFIRMED_PAST, Some(3)), &timed, &was).unwrap();
-        let said: Vec<String> = Finding::rendered(&some.findings);
-        assert_eq!(
-            said,
-            [
+        assert_rendered(
+            &some.findings,
+            &[
                 "src/a.rs:7: timed out, so mutest counted it as detected: does a thing \
-                 (call_delete); it timed out again when run alone with a longer limit, so it hangs"
-            ]
+               (call_delete); it timed out again when run alone with a longer limit, so it hangs",
+            ],
         );
     }
 
@@ -739,13 +734,12 @@ mod tests {
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
         let timed = || Ok(timed_out(counts(1, 1, 50)));
         let some = read(&ran(totals, Some(3)), &timed, &was).unwrap();
-        let said: Vec<String> = Finding::rendered(&some.findings);
-        assert_eq!(
-            said,
-            [
+        assert_rendered(
+            &some.findings,
+            &[
                 "src/a.rs:7: timed out, so mutest counted it as detected: does a thing \
-                 (call_delete); run again on an idle machine to judge it"
-            ]
+               (call_delete); run again on an idle machine to judge it",
+            ],
         );
         assert_eq!(
             some.findings.first().unwrap().grade,

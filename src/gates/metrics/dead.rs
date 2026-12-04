@@ -7,6 +7,8 @@ use proc_macro2::TokenTree;
 use quote::ToTokens;
 use syn::visit::Visit;
 
+use crate::gates::rules::visit_each;
+
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
@@ -207,10 +209,10 @@ struct Entry<'a> {
 }
 
 impl<'ast> Visit<'ast> for Entry<'_> {
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.take(&node.sig, &node.attrs, &node.block);
-        syn::visit::visit_item_fn(self, node);
-    }
+    visit_each!(|me, node, walk| {
+        me.take(&node.sig, &node.attrs, &node.block);
+        walk(me, node);
+    });
 
     /// A trait method is called through the trait, which no call graph or token scan sees.
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -218,11 +220,6 @@ impl<'ast> Visit<'ast> for Entry<'_> {
             self.found = true;
         }
         syn::visit::visit_item_impl(self, node);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.take(&node.sig, &node.attrs, &node.block);
-        syn::visit::visit_impl_item_fn(self, node);
     }
 }
 
@@ -339,10 +336,10 @@ impl<'ast> Visit<'ast> for Definitions {
         self.exported = was;
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.take(&node.vis, &node.sig, &node.attrs);
-        syn::visit::visit_item_fn(self, node);
-    }
+    visit_each!(|me, node, walk| {
+        me.take(&node.vis, &node.sig, &node.attrs);
+        walk(me, node);
+    });
 
     /// Skips trait impls, reached through the trait, and blocks bound to another language.
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -350,11 +347,6 @@ impl<'ast> Visit<'ast> for Definitions {
             return;
         }
         syn::visit::visit_item_impl(self, node);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.take(&node.vis, &node.sig, &node.attrs);
-        syn::visit::visit_impl_item_fn(self, node);
     }
 }
 
@@ -560,38 +552,32 @@ mod tests {
         defined
     }
 
-    fn counts(of: &[(&str, u64)]) -> BTreeMap<String, u64> {
-        of.iter().map(|(n, c)| ((*n).to_string(), *c)).collect()
-    }
-
+    /// A name used no more often than it is defined is unreached, and one defined twice is
+    /// reported at both sites.
     #[test]
-    fn a_name_used_no_more_often_than_it_is_defined_is_unreached() {
-        let defined = sites(&[("helper", "src/a.rs", 4), ("used", "src/a.rs", 9)]);
-        let named = counts(&[("helper", 1), ("used", 2)]);
-        let found: Vec<String> = unreached(&defined, &named)
-            .iter()
-            .map(Finding::render)
-            .collect();
-        assert_eq!(
-            found,
-            ["src/a.rs:4: helper: nothing in this crate names this function"]
-        );
-    }
-
-    #[test]
-    fn a_name_defined_twice_is_reported_at_both_sites() {
-        let defined = sites(&[("parse", "src/b.rs", 7), ("parse", "src/a.rs", 3)]);
-        let found: Vec<String> = unreached(&defined, &counts(&[("parse", 2)]))
-            .iter()
-            .map(Finding::render)
-            .collect();
-        assert_eq!(
-            found,
-            [
-                "src/a.rs:3: parse: nothing in this crate names this function",
-                "src/b.rs:7: parse: nothing in this crate names this function"
-            ]
-        );
+    fn a_name_used_no_more_often_than_it_is_defined_is_unreached_at_each_site() {
+        let cases = [
+            (
+                vec![("helper", "src/a.rs", 4), ("used", "src/a.rs", 9)],
+                vec![("helper", 1), ("used", 2)],
+                vec!["src/a.rs:4: helper: nothing in this crate names this function"],
+            ),
+            (
+                vec![("parse", "src/b.rs", 7), ("parse", "src/a.rs", 3)],
+                vec![("parse", 2)],
+                vec![
+                    "src/a.rs:3: parse: nothing in this crate names this function",
+                    "src/b.rs:7: parse: nothing in this crate names this function",
+                ],
+            ),
+        ];
+        for (defined, named, expected) in cases {
+            let named = crate::run::baseline::Series::of(&named).0;
+            let found: Vec<String> = (unreached(&sites(&defined), &named).iter())
+                .map(Finding::render)
+                .collect();
+            assert_eq!(found, expected, "{defined:?}");
+        }
     }
 
     /// A crate `p` with an empty `src/`, in its own scratch directory.

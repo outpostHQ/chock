@@ -664,10 +664,10 @@ pub(crate) fn outcome_report(gate: &Gate, outcome: Result<Outcome, String>) -> G
 
 /// A report with the outcome's findings and, where the gate counted, its two numbers.
 fn reported(gate: &Gate, verdict: Verdict, outcome: Outcome) -> GateReport {
-    let mut report = match outcome.counted {
-        Some((measured, baseline, unit)) => numbered(gate, verdict, measured, baseline, unit),
-        None => GateReport::new(gate.name, verdict, rerun(gate.name).as_str()),
-    };
+    let mut report = outcome.counted.map_or_else(
+        || GateReport::new(gate.name, verdict, rerun(gate.name).as_str()),
+        |(measured, baseline, unit)| numbered(gate, verdict, measured, baseline, unit),
+    );
     report.findings = outcome.findings;
     report.tests_ms = outcome.tests_ms;
     ruled_on_part(report, outcome.partial)
@@ -979,6 +979,7 @@ mod tests {
 
     use super::*;
     use crate::gates;
+    use crate::gates::testing::assert_rendered;
     use crate::gates::tools::miri::Part;
     use crate::run::baseline::{Baseline, Change};
     use crate::run::compare::finding_for;
@@ -2112,12 +2113,11 @@ mod tests {
         let ctx = with_no_record(Ok(vec!["src/a.rs".to_string()]));
         let report = run_one(&ratchet_gate(), &ctx);
         assert_eq!((report.verdict, report.exit_code), (Verdict::Tripped, 1));
-        let said: Vec<String> = Finding::rendered(&report.findings);
-        assert_eq!(
-            said,
-            [
-                "src/a.rs: 10 lines in a file this change touched: `clean_when_touched` holds it to zero"
-            ]
+        assert_rendered(
+            &report.findings,
+            &[
+                "src/a.rs: 10 lines in a file this change touched: `clean_when_touched` holds it to zero",
+            ],
         );
         assert_eq!(report.tightened, Some(two_items(&ctx).unwrap()));
         // The changed files could not be read, so nothing was judged and nothing is recorded.

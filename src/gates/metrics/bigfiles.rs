@@ -36,7 +36,8 @@ fn read(ctx: &Ctx, budget: usize) -> Result<Measurement, String> {
 mod tests {
     use super::*;
     use crate::gates::testing::{Files, Rows};
-    use crate::run::baseline::Series;
+    use crate::run::Group;
+    use crate::run::baseline::{Keys, Series};
     use crate::testdir::Held;
 
     fn over_budget(ctx: &Ctx, budget: usize) -> Result<Series, String> {

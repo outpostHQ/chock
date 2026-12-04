@@ -1,18 +1,16 @@
 //! Paths and crates a project lets only some files or packages use, listed under `seams`. A seam
 //! keeps a dependency behind one module, so replacing it changes one place.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
-
-use syn::visit::Visit;
-
-use crate::gates::metrics::prodlines::{for_each_source, parse_rust};
-use crate::gates::rules::{Aliases, leaves, line_of, production, segments};
+use crate::gates::metrics::prodlines::for_each_source;
+use crate::gates::rules::{Aliases, leaves, line_of, segments, walk_production};
 use crate::gates::text::phrases::globbed;
 use crate::project::config::Seam;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use syn::visit::Visit;
 
 /// The `seams` gate: paths and crates that only some files or packages may use.
 pub const GATE: Gate = Gate::new(
@@ -81,14 +79,11 @@ fn split(seams: &[Seam]) -> Result<(Vec<&Seam>, Vec<&Seam>), String> {
 /// Each path seam a file uses, by its place in `seams`, with each line it is used on. Read through
 /// the file's `use` aliases; a macro body and test code are not read.
 fn uses(src: &str, seams: &[&Seam]) -> Result<BTreeSet<(usize, u32)>, String> {
-    let file = parse_rust(src)?;
-    let mut found = Paths {
-        aliases: Aliases::of(&file),
+    let with = |aliases| Paths {
+        aliases,
         seen: Vec::new(),
     };
-    for item in production(&file.items) {
-        found.visit_item(item);
-    }
+    let found = walk_production(src, with)?;
     let wanted: Vec<Vec<String>> = seams
         .iter()
         .map(|seam| segments(seam.path.as_deref().unwrap_or_default()))
