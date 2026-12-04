@@ -103,7 +103,12 @@ impl Row {
             Status::Matches(_) | Status::Unpinned(_) | Status::Unbuilt | Status::Firing(_) => {
                 Verdict::Pass
             }
-            _ => Verdict::Tripped,
+            Status::Drifted { .. }
+            | Status::Missing { .. }
+            | Status::Silent
+            | Status::Stale(_)
+            | Status::Untrusted(_)
+            | Status::Recounted { .. } => Verdict::Tripped,
         }
     }
 }
@@ -271,11 +276,7 @@ fn idle(rows: Vec<Row>, pins: &[Pin], enabled: &dyn Fn(&str) -> bool) -> Vec<Row
     rows.into_iter()
         .map(|row| {
             let pin = pins.iter().find(|pin| pin.command == row.command);
-            let gates: Vec<&str> = crate::gates::registry()
-                .iter()
-                .filter(|gate| pin.is_some_and(|pin| runs(pin, gate)))
-                .map(|gate| gate.name)
-                .collect();
+            let gates = crate::setup::gate_names(|gate| pin.is_some_and(|pin| runs(pin, gate)));
             let off = !gates.is_empty() && !gates.iter().any(|gate| enabled(gate));
             if row.is_failure() && off {
                 Row {
@@ -295,11 +296,7 @@ fn idle(rows: Vec<Row>, pins: &[Pin], enabled: &dyn Fn(&str) -> bool) -> Vec<Row
 /// `unpinned` for the project's config. No config switches nothing on; an unreadable one gets a
 /// row, or the check would say every pin was fine.
 #[must_use]
-pub fn unpinned_in(
-    config: &Result<Option<crate::project::config::Config>, String>,
-    pins: &[Pin],
-    downloads: &[Download],
-) -> Vec<Row> {
+pub fn unpinned_in(config: &Held, pins: &[Pin], downloads: &[Download]) -> Vec<Row> {
     match config {
         Ok(Some(config)) => unpinned(&|gate| config.is_on(gate), pins, downloads),
         Ok(None) => Vec::new(),
@@ -328,10 +325,7 @@ fn judged(rows: Vec<Row>, standing: &dyn Fn() -> (Verdict, String)) -> Vec<Row> 
 }
 
 /// Miri's row, for a project that switched the `miri` check on: no pin names Miri.
-fn miri_in(
-    config: &Result<Option<crate::project::config::Config>, String>,
-    standing: &dyn Fn() -> (Verdict, String),
-) -> Option<Row> {
+fn miri_in(config: &Held, standing: &dyn Fn() -> (Verdict, String)) -> Option<Row> {
     let name = crate::setup::miri::NAME;
     let on = matches!(config, Ok(Some(config)) if config.is_on(name));
     on.then(|| inspected(name, standing()))
@@ -400,22 +394,12 @@ pub fn gathered(
 /// Default gates neither on nor recorded as off, which an older `init` dropped. `enable` or
 /// `disable` records the decision.
 #[must_use]
-pub fn undecided_in(config: &Result<Option<crate::project::config::Config>, String>) -> Vec<Row> {
-    let Ok(Some(config)) = config else {
-        return Vec::new();
+pub fn undecided_in(config: &Held) -> Vec<Row> {
+    let undecided = match config {
+        Ok(Some(config)) => config.undecided(&default_gates()),
+        _ => Vec::new(),
     };
-    let defaults: Vec<&str> = crate::gates::registry()
-        .iter()
-        .filter(|gate| {
-            !matches!(
-                gate.group,
-                crate::run::Group::OptIn | crate::run::Group::Instrument
-            )
-        })
-        .map(|gate| gate.name)
-        .collect();
-    config
-        .undecided(&defaults)
+    undecided
         .into_iter()
         .map(|gate| Row {
             command: gate.to_string(),
@@ -427,9 +411,18 @@ pub fn undecided_in(config: &Result<Option<crate::project::config::Config>, Stri
         .collect()
 }
 
+/// The gates a project has on unless it says otherwise: all but the opt-in ones and instruments.
+fn default_gates() -> Vec<&'static str> {
+    use crate::run::Group;
+    crate::setup::gate_names(|gate| !matches!(gate.group, Group::OptIn | Group::Instrument))
+}
+
+/// The config of a project as `doctor` reads it: none, one that reads, or why it does not read.
+pub type Held = Result<Option<crate::project::config::Config>, String>;
+
 /// Gates that are on and staged `manual`. No hook and no CI job runs them, so each is named.
 #[must_use]
-pub fn manual_in(config: &Result<Option<crate::project::config::Config>, String>) -> Vec<Row> {
+pub fn manual_in(config: &Held) -> Vec<Row> {
     let Ok(Some(config)) = config else {
         return Vec::new();
     };
@@ -809,18 +802,10 @@ fn read_installation(
     version: &dyn Fn() -> Option<crate::exec::Output>,
 ) -> Option<String> {
     let listing = listing.filter(|out| out.success() && !out.truncated);
-    let from_git = |git| from_commit(&listing?.stdout, &pin.crate_name, git);
-    pin.git
-        .as_ref()
-        .map_or_else(|| released(pin, listing, version), from_git)
-}
-
-/// The version of a released crate: from cargo's listing, else from the tool's own `--version`.
-fn released(
-    pin: &Pin,
-    listing: Option<&crate::exec::Output>,
-    version: &dyn Fn() -> Option<crate::exec::Output>,
-) -> Option<String> {
+    if let Some(git) = &pin.git {
+        return from_commit(&listing?.stdout, &pin.crate_name, git);
+    }
+    // A released crate: from cargo's listing, else from the tool's own `--version`.
     listing
         .and_then(|out| version::from_cargo_listing(&out.stdout, &pin.crate_name))
         .or_else(|| {
@@ -876,12 +861,15 @@ fn unmeasured(rows: &[Row]) -> Option<String> {
     }
     let reasons: Vec<&str> = rows
         .iter()
-        .filter_map(|row| match &row.status {
-            Status::Inspected {
+        .filter_map(|row| {
+            let Status::Inspected {
                 verdict: Verdict::CannotRun,
                 message,
-            } => Some(message.as_str()),
-            _ => None,
+            } = &row.status
+            else {
+                return None;
+            };
+            Some(message.as_str())
         })
         .collect();
     (!reasons.is_empty()).then(|| reasons.join("; "))
@@ -906,6 +894,7 @@ pub fn render_json(rows: &[Row], chock_version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::pins::version_pinned as pin;
 
     #[test]
     fn a_toolchain_host_requires_both_an_architecture_and_a_complete_triple() {
@@ -1000,23 +989,14 @@ mod tests {
         let rows = manual_in(&Ok(Some(config)));
         let named: Vec<&str> = rows.iter().map(|row| row.command.as_str()).collect();
         assert_eq!(named, ["binsize"]);
-        assert!(!rows[0].is_failure());
+        assert!(!rows.first().unwrap().is_failure());
         assert_eq!(manual_in(&Ok(None)), Vec::new());
     }
 
     #[test]
     fn a_default_gate_off_with_no_recorded_reason_is_named_and_a_decided_one_is_not() {
-        let defaults: Vec<&str> = crate::gates::registry()
-            .iter()
-            .filter(|gate| {
-                !matches!(
-                    gate.group,
-                    crate::run::Group::OptIn | crate::run::Group::Instrument
-                )
-            })
-            .map(|gate| gate.name)
-            .filter(|name| !matches!(*name, "slop" | "typos"))
-            .collect();
+        let mut defaults = default_gates();
+        defaults.retain(|name| !matches!(*name, "slop" | "typos"));
         let mut config = crate::project::config::Config::of(defaults);
         config.disable("typos", None);
         let named: Vec<String> = undecided_in(&Ok(Some(config)))
@@ -1058,7 +1038,7 @@ mod tests {
         );
         let extra = crate::setup::pins::additional("TOOL_UNKNOWN=value").unwrap();
         let rows = machine_health(&root, &extra);
-        assert_eq!(rows[0].command, "line 1: TOOL_UNKNOWN");
+        assert_eq!(rows.first().unwrap().command, "line 1: TOOL_UNKNOWN");
         assert_eq!(verdict(&rows), Verdict::Tripped);
     }
 
@@ -1092,16 +1072,15 @@ mod tests {
         );
         let mut incomplete = fallback;
         incomplete.truncated = true;
-        assert_eq!(
-            read_installation(&tool, None, &|| Some(incomplete.clone())),
-            None
-        );
+        let cut = incomplete.clone();
         incomplete.truncated = false;
         incomplete.code = Some(1);
-        assert_eq!(
-            read_installation(&tool, None, &|| Some(incomplete.clone())),
-            None
-        );
+        for answer in [cut, incomplete.clone()] {
+            assert_eq!(
+                read_installation(&tool, None, &|| Some(answer.clone())),
+                None
+            );
+        }
         assert_eq!(read_installation(&tool, Some(&incomplete), &|| None), None);
         assert_eq!(
             read_installation(&tool, None, &|| listing("no version").ok()),
@@ -1212,7 +1191,7 @@ mod tests {
         }
         let empty: serde_json::Value = serde_json::from_str(&render_json(&[], "0.1.0")).unwrap();
         assert_eq!(
-            empty["gates"][0]["cannot_run_reason"],
+            empty.pointer("/gates/0/cannot_run_reason").unwrap(),
             "tool-versions.env pins no tools"
         );
         assert_eq!(inspection_label(Verdict::Pass), "ok");
@@ -1257,7 +1236,7 @@ mod tests {
             &listing("nightly-2026-09-26-x86_64-unknown-linux-gnu (default)\n"),
         );
         assert_eq!(
-            good[0].status,
+            good.first().unwrap().status,
             Status::available("pinned toolchain nightly-2026-09-26 is installed".to_string())
         );
         assert_eq!(verdict(&good), Verdict::Pass);
@@ -1268,49 +1247,48 @@ mod tests {
             let missing = additional(&pins, &listing(text));
             assert_eq!(verdict(&missing), Verdict::Tripped);
             assert!(
-                describe(&missing[0].status)
+                describe(&missing.first().unwrap().status)
                     .contains("rustup toolchain install nightly-2026-09-26")
             );
         }
-        assert!(matches!(
-            toolchain_status("nightly", "nightly-2026-09-26-x86_64-unknown-linux-gnu\n"),
-            Status::Inspected {
-                verdict: Verdict::Tripped,
-                ..
-            }
-        ));
-        assert!(matches!(
-            toolchain_status(
-                "nightly",
-                "nightly-aarch64-apple-darwin (active, default)\n"
+    }
+
+    /// An empty, malformed or unexpected toolchain list never means the pin is missing, and a
+    /// nightly of another date or another host is not the pinned one.
+    #[test]
+    fn each_toolchain_list_gets_the_verdict_it_supports() {
+        use Verdict::{CannotRun, Pass, Tripped};
+        let judged = |want: &str, listed: &str, verdict: Verdict| {
+            let status = toolchain_status(want, listed);
+            let got = matches!(status, Status::Inspected { verdict: v, .. } if v == verdict);
+            assert!(got, "{want} {listed:?}: {status:?}");
+        };
+        for (listed, verdict) in [
+            ("nightly-2026-09-26-x86_64-unknown-linux-gnu\n", Tripped),
+            ("nightly-aarch64-apple-darwin (active, default)\n", Pass),
+            ("", CannotRun),
+            ("  \n", CannotRun),
+            ("unrecognized output", CannotRun),
+            ("nightly-x86_64-unknown-linux-gnu (unexpected)", CannotRun),
+            (
+                "nightly-x86_64-unknown-linux-gnu\nunrecognized output",
+                CannotRun,
             ),
-            Status::Inspected {
-                verdict: Verdict::Pass,
-                ..
-            }
-        ));
+            ("unexpected output format\n", CannotRun),
+        ] {
+            judged("nightly", listed, verdict);
+        }
+        let dated = "nightly-2026-09-26-x86_64-unknown-linux-gnu";
+        for listed in [
+            "nightly-2026-09-26-aarch64-apple-darwin",
+            "nightly-2026-09-26-x86_64-unknown-linux-gnu-extra",
+        ] {
+            judged(dated, listed, Tripped);
+        }
     }
 
     #[test]
-    fn empty_or_malformed_toolchain_lists_never_mean_the_pin_is_missing() {
-        for text in [
-            "",
-            "  \n",
-            "unrecognized output",
-            "nightly-x86_64-unknown-linux-gnu (unexpected)",
-            "nightly-x86_64-unknown-linux-gnu\nunrecognized output",
-        ] {
-            assert!(
-                matches!(
-                    toolchain_status("nightly", text),
-                    Status::Inspected {
-                        verdict: Verdict::CannotRun,
-                        ..
-                    }
-                ),
-                "{text:?}"
-            );
-        }
+    fn a_toolchain_name_splits_into_its_channel_and_its_host() {
         assert_eq!(
             toolchain_name("1.98.1-x86_64-unknown-linux-gnu"),
             Some(("1.98.1", Some("x86_64-unknown-linux-gnu")))
@@ -1319,26 +1297,6 @@ mod tests {
             toolchain_name("nightly-2026-09-26"),
             Some(("nightly-2026-09-26", None))
         );
-        assert!(matches!(
-            toolchain_status(
-                "nightly-2026-09-26-x86_64-unknown-linux-gnu",
-                "nightly-2026-09-26-aarch64-apple-darwin"
-            ),
-            Status::Inspected {
-                verdict: Verdict::Tripped,
-                ..
-            }
-        ));
-        assert!(matches!(
-            toolchain_status(
-                "nightly-2026-09-26-x86_64-unknown-linux-gnu",
-                "nightly-2026-09-26-x86_64-unknown-linux-gnu-extra"
-            ),
-            Status::Inspected {
-                verdict: Verdict::Tripped,
-                ..
-            }
-        ));
     }
 
     #[test]
@@ -1350,29 +1308,18 @@ mod tests {
         failed.stderr = "rustup failed".to_string();
         let rows = additional(&pins, &Ok(failed));
         assert_eq!(verdict(&rows), Verdict::CannotRun);
-        assert!(describe(&rows[0].status).contains("rustup failed"));
-        assert_eq!(rows[1].command, "line 2: TOOL_VERSIONX");
-        assert!(describe(&rows[1].status).contains("not executed or checked"));
+        assert!(describe(&rows.first().unwrap().status).contains("rustup failed"));
+        assert_eq!(rows.get(1).unwrap().command, "line 2: TOOL_VERSIONX");
+        assert!(describe(&rows.get(1).unwrap().status).contains("not executed or checked"));
         let doc: serde_json::Value = serde_json::from_str(&render_json(&rows, "0.1.0")).unwrap();
-        assert_eq!(doc["gates"][0]["verdict"], "cannot_run");
-        assert!(
-            doc["gates"][0]["cannot_run_reason"]
-                .as_str()
-                .unwrap()
-                .contains("rustup failed")
-        );
+        assert_eq!(doc.pointer("/gates/0/verdict").unwrap(), "cannot_run");
+        let reason = doc.pointer("/gates/0/cannot_run_reason").unwrap();
+        assert!(reason.as_str().unwrap().contains("rustup failed"));
         assert!(render(&rows).contains("ERROR"));
         assert_eq!(
             verdict(&additional(&pins, &Err("no rustup".into()))),
             Verdict::CannotRun
         );
-        assert!(matches!(
-            toolchain_status("nightly", "unexpected output format\n"),
-            Status::Inspected {
-                verdict: Verdict::CannotRun,
-                ..
-            }
-        ));
         let mut cut = listing("nightly-x86_64-unknown-linux-gnu\n").unwrap();
         cut.truncated = true;
         assert_eq!(verdict(&additional(&pins, &Ok(cut))), Verdict::CannotRun);
@@ -1418,28 +1365,36 @@ mod tests {
         assert_eq!(verdict(&rows), Verdict::Tripped);
     }
 
+    /// The verdict on `hooks` where every command they name is there.
+    fn judged_hooks(hooks: &Result<Vec<crate::project::vcs::GitHook>, String>) -> Verdict {
+        verdict(&declared_git_hooks(None, hooks, &|_| Ok(true)))
+    }
+
+    /// The rows of one hook that runs `command`, which asks for `program`, there where `found`.
+    fn one_hook(command: &str, program: &str, found: &Result<bool, String>) -> Vec<Row> {
+        let hooks = Ok(vec![declared(Some(command))]);
+        declared_git_hooks(None, &hooks, &|asked| {
+            assert_eq!(asked, program);
+            found.clone()
+        })
+    }
+
     #[test]
     fn a_declared_binary_is_available_but_a_missing_legacy_path_is_broken() {
-        let current = declared(Some("chock hook pre-commit"));
-        let rows = declared_git_hooks(None, &Ok(vec![current]), &|program| {
-            assert_eq!(program, "chock");
-            Ok(true)
-        });
+        let rows = one_hook("chock hook pre-commit", "chock", &Ok(true));
         assert_eq!(verdict(&rows), Verdict::Pass);
-        assert!(describe(&rows[0].status).contains("not executed"));
+        assert!(describe(&rows.first().unwrap().status).contains("not executed"));
         assert!(render(&rows).contains("declared command is available"));
         let legacy = declared(Some(".chock/hooks/pre-commit"));
-        let rows = declared_git_hooks(None, &Ok(vec![legacy.clone()]), &|program| {
-            assert_eq!(program, ".chock/hooks/pre-commit");
-            Ok(false)
-        });
-        assert_eq!(verdict(&rows), Verdict::Tripped);
-        assert!(describe(&rows[0].status).contains("missing or not executable"));
-        assert!(render(&rows).contains("BROKEN"));
-        assert_eq!(
-            verdict(&declared_git_hooks(None, &Ok(vec![legacy]), &|_| Ok(true))),
-            Verdict::Pass
+        let rows = one_hook(
+            ".chock/hooks/pre-commit",
+            ".chock/hooks/pre-commit",
+            &Ok(false),
         );
+        assert_eq!(verdict(&rows), Verdict::Tripped);
+        assert!(describe(&rows.first().unwrap().status).contains("missing or not executable"));
+        assert!(render(&rows).contains("BROKEN"));
+        assert_eq!(judged_hooks(&Ok(vec![legacy])), Verdict::Pass);
     }
 
     #[test]
@@ -1450,28 +1405,18 @@ mod tests {
             declared(Some("echo ignored; chock hook pre-commit")),
             declared(Some("unrelated")),
         ] {
-            let row = declared_git_hooks(None, &Ok(vec![hook.clone()]), &|_| Ok(true));
-            assert_eq!(verdict(&row), Verdict::Tripped);
+            assert_eq!(judged_hooks(&Ok(vec![hook.clone()])), Verdict::Tripped);
             hook.events.clear();
-            assert_eq!(
-                verdict(&declared_git_hooks(None, &Ok(vec![hook]), &|_| Ok(true))),
-                Verdict::Tripped
-            );
+            assert_eq!(judged_hooks(&Ok(vec![hook])), Verdict::Tripped);
         }
         let mut silent = declared(Some("chock hook pre-commit"));
         silent.events.clear();
-        assert_eq!(
-            verdict(&declared_git_hooks(None, &Ok(vec![silent]), &|_| Ok(true))),
-            Verdict::Tripped
-        );
+        assert_eq!(judged_hooks(&Ok(vec![silent])), Verdict::Tripped);
         let unreadable = Err("Git config unreadable".to_string());
-        let unread = declared_git_hooks(None, &unreadable, &|_| Ok(true));
-        assert_eq!(verdict(&unread), Verdict::CannotRun);
-        let unavailable = declared_git_hooks(
-            None,
-            &Ok(vec![declared(Some("chock hook pre-commit"))]),
-            &|_| Err("cannot inspect binary".to_string()),
-        );
+        assert_eq!(judged_hooks(&unreadable), Verdict::CannotRun);
+        let ours = || Ok(vec![declared(Some("chock hook pre-commit"))]);
+        let unavailable =
+            declared_git_hooks(None, &ours(), &|_| Err("cannot inspect binary".to_string()));
         assert_eq!(verdict(&unavailable), Verdict::CannotRun);
         let mut unrelated = declared(Some("anything"));
         unrelated.name = "other-pre-commit".to_string();
@@ -1480,24 +1425,12 @@ mod tests {
             inspected.set(true);
             Ok(true)
         };
-        assert_eq!(
-            declared_git_hooks(None, &Ok(vec![unrelated]), &observe),
-            Vec::new()
-        );
-        assert_eq!(
-            declared_git_hooks(None, &Ok(Vec::new()), &observe),
-            Vec::new()
-        );
+        for none in [vec![unrelated], Vec::new()] {
+            assert_eq!(declared_git_hooks(None, &Ok(none), &observe), Vec::new());
+        }
         assert!(!inspected.get());
-        assert_eq!(
-            declared_git_hooks(
-                None,
-                &Ok(vec![declared(Some("chock hook pre-commit"))]),
-                &observe
-            )[0]
-            .verdict(),
-            Verdict::Pass
-        );
+        let rows = declared_git_hooks(None, &ours(), &observe);
+        assert_eq!(rows.first().map(Row::verdict), Some(Verdict::Pass));
         assert!(inspected.get());
     }
 
@@ -1523,10 +1456,10 @@ mod tests {
             }]
         );
         assert!(
-            found[0].is_failure(),
+            found.first().unwrap().is_failure(),
             "a refusal at commit time is a failure"
         );
-        assert!(describe(&found[0].status).contains("chock baseline"));
+        assert!(describe(&found.first().unwrap().status).contains("chock baseline"));
         // The printed line names the gate twice: once as the row, once in the command that fixes it.
         let printed = render(&found);
         assert!(printed.contains("RECOUNTED"), "{printed}");
@@ -1584,7 +1517,7 @@ mod tests {
             vec![Status::Stale(".chock/hooks/pre-commit".to_string())]
         );
         // A stale hook is a failure: nothing else makes anybody delete it.
-        assert!(rows[0].is_failure());
+        assert!(rows.first().unwrap().is_failure());
         assert_eq!(verdict(&rows), Verdict::Tripped);
 
         // Both surfaces name the file and the one command that fixes it.
@@ -1592,7 +1525,8 @@ mod tests {
         assert!(text.contains(".chock/hooks/pre-commit"), "{text}");
         assert!(text.contains("chock init --local"), "{text}");
         let doc: serde_json::Value = serde_json::from_str(&render_json(&rows, "0.1.0")).unwrap();
-        let said = doc["gates"][0]["findings"][0]["message"].as_str().unwrap();
+        let said = doc.pointer("/gates/0/findings/0/message").unwrap();
+        let said = said.as_str().unwrap();
         assert!(said.contains("an older chock wrote"), "{said}");
         assert!(said.contains("chock init --local"), "{said}");
     }
@@ -1627,13 +1561,11 @@ mod tests {
             Some("1.58.0".to_string())
         });
         let doc: serde_json::Value = serde_json::from_str(&render_json(&rows, "0.1.0")).unwrap();
-        let gate = &doc["gates"][0];
-        assert_eq!(gate["verdict"], serde_json::json!("passed"));
-        assert_eq!(gate["findings"][0]["item"], serde_json::json!("cargo-sort"));
-        assert_eq!(
-            gate["findings"][0]["message"],
-            serde_json::json!("matches the pin at 1.58.0")
-        );
+        let gate = doc.pointer("/gates/0").unwrap();
+        assert_eq!(gate.get("verdict").unwrap(), "passed");
+        assert_eq!(gate.pointer("/findings/0/item").unwrap(), "cargo-sort");
+        let said = gate.pointer("/findings/0/message").unwrap();
+        assert_eq!(said, "matches the pin at 1.58.0");
     }
 
     #[test]
@@ -1720,7 +1652,7 @@ mod tests {
         // A pin with a version is a release, and its row compares versions.
         let released = judged(check(&[pin("cargo-mutest", "1.2.3")], &|_| None), &behind);
         let want = "1.2.3".to_string();
-        assert_eq!(released[0].status, Status::Missing { want });
+        assert_eq!(released.first().unwrap().status, Status::Missing { want });
     }
 
     #[test]
@@ -1746,18 +1678,6 @@ mod tests {
             ("miri", Verdict::Tripped)
         );
         assert_eq!(describe(&row.status), "no `rust-src`");
-    }
-
-    fn pin(command: &str, want: &str) -> Pin {
-        Pin {
-            key: format!("{}_VERSION", command.to_uppercase()),
-            crate_name: command.to_string(),
-            command: command.to_string(),
-            want: want.to_string(),
-            setup: None,
-            systems: None,
-            git: None,
-        }
     }
 
     /// A tool that only switched-off gates run is no failure; one a switched-on gate runs still is.
@@ -1795,16 +1715,27 @@ mod tests {
         );
     }
 
+    /// A matching version is the only passing outcome; a different one reports both sides rather
+    /// than only failing, and one that could not be read is missing and never a pass.
     #[test]
-    fn a_matching_version_is_the_only_passing_outcome() {
+    fn each_installed_version_gets_the_status_its_pin_asks_for() {
         let pins = [pin("cargo-sort", "1.58.0")];
-        assert_eq!(
-            check(&pins, &|_| Some("1.58.0".to_string())),
-            vec![Row {
-                command: "cargo-sort".to_string(),
-                status: Status::Matches("1.58.0".to_string()),
-            }]
-        );
+        let want = || "1.58.0".to_string();
+        for (installed, status) in [
+            (Some("1.58.0"), Status::Matches(want())),
+            (
+                Some("1.40.0"),
+                Status::Drifted {
+                    have: "1.40.0".into(),
+                    want: want(),
+                },
+            ),
+            (None, Status::Missing { want: want() }),
+        ] {
+            let rows = check(&pins, &|_| installed.map(str::to_string));
+            let command = "cargo-sort".to_string();
+            assert_eq!(rows, vec![Row { command, status }], "{installed:?}");
+        }
     }
 
     #[test]
@@ -1825,39 +1756,10 @@ mod tests {
             }]
         );
         assert_eq!(
-            check_on(&[acl], &absent, "linux")[0].status,
+            check_on(&[acl], &absent, "linux").first().unwrap().status,
             Status::Missing {
                 want: "0.9.0".to_string()
             }
-        );
-    }
-
-    #[test]
-    fn a_different_version_reports_both_sides_rather_than_only_failing() {
-        let pins = [pin("cargo-sort", "1.58.0")];
-        assert_eq!(
-            check(&pins, &|_| Some("1.40.0".to_string())),
-            vec![Row {
-                command: "cargo-sort".to_string(),
-                status: Status::Drifted {
-                    have: "1.40.0".to_string(),
-                    want: "1.58.0".to_string(),
-                },
-            }]
-        );
-    }
-
-    #[test]
-    fn a_version_that_could_not_be_read_is_missing_and_never_a_pass() {
-        let pins = [pin("cargo-sort", "1.58.0")];
-        assert_eq!(
-            check(&pins, &|_| None),
-            vec![Row {
-                command: "cargo-sort".to_string(),
-                status: Status::Missing {
-                    want: "1.58.0".to_string()
-                },
-            }]
         );
     }
 
@@ -1885,28 +1787,27 @@ mod tests {
         );
     }
 
+    /// A green report names the file that was matched against; a red one names both versions and
+    /// the command that fixes it.
     #[test]
-    fn a_green_report_names_the_file_that_was_matched_against() {
-        let rows = check(&[pin("cargo-sort", "1.58.0")], &|_| {
-            Some("1.58.0".to_string())
-        });
-        assert_eq!(
-            render(&rows),
-            "  ok       cargo-sort       1.58.0\n\
-             1 check ok. Versions that match tool-versions.env: 1.\n"
-        );
-    }
-
-    #[test]
-    fn a_red_report_names_both_versions_and_the_command_that_fixes_it() {
-        let rows = check(&[pin("cargo-sort", "1.58.0")], &|_| {
-            Some("1.40.0".to_string())
-        });
-        assert_eq!(
-            render(&rows),
-            "  DRIFTED  cargo-sort       have 1.40.0     want 1.58.0\n\
-             Needs attention: 1 of 1 check. `chock init --global` installs the crates; a tool in tool-versions.env that is not a crate is yours to install.\n"
-        );
+    fn a_report_names_what_was_matched_and_what_fixes_a_drift() {
+        for (installed, shown) in [
+            (
+                "1.58.0",
+                "  ok       cargo-sort       1.58.0\n\
+                 1 check ok. Versions that match tool-versions.env: 1.\n",
+            ),
+            (
+                "1.40.0",
+                "  DRIFTED  cargo-sort       have 1.40.0     want 1.58.0\n\
+                 Needs attention: 1 of 1 check. `chock init --global` installs the crates; a tool in tool-versions.env that is not a crate is yours to install.\n",
+            ),
+        ] {
+            let rows = check(&[pin("cargo-sort", "1.58.0")], &|_| {
+                Some(installed.to_string())
+            });
+            assert_eq!(render(&rows), shown, "{installed}");
+        }
     }
 
     #[test]
@@ -1953,8 +1854,8 @@ mod tests {
     #[test]
     fn a_tool_nobody_can_fetch_is_absent_rather_than_a_failure() {
         let rows = check(&[pin("outpost", "0.0.0")], &|_| None);
-        assert_eq!(rows[0].status, Status::Unbuilt);
-        assert!(!rows[0].is_failure());
+        assert_eq!(rows.first().unwrap().status, Status::Unbuilt);
+        assert!(!rows.first().unwrap().is_failure());
         assert_eq!(verdict(&rows), Verdict::Pass);
         assert_eq!(
             render(&rows),
@@ -1978,27 +1879,22 @@ mod tests {
     #[test]
     fn a_tool_that_is_on_crates_io_is_still_a_failure_when_it_is_missing() {
         let rows = check(&[pin("typos", "1.50.2")], &|_| None);
-        assert!(rows[0].is_failure());
+        assert!(rows.first().unwrap().is_failure());
         assert_eq!(verdict(&rows), Verdict::Tripped);
     }
 
     #[test]
     fn a_declared_outpost_hook_that_no_commit_runs_is_reported() {
         let rows = |standing| outpost_hooks(standing, ".outposthooks.toml");
-        assert_eq!(
-            rows(Some("changed")),
-            vec![Row {
-                command: "outpost hook".to_string(),
-                status: Status::Untrusted(".outposthooks.toml".to_string())
-            }]
-        );
+        assert_eq!(rows(Some("changed")), [untrusted()]);
         assert_eq!(rows(Some("untrusted")), rows(Some("changed")));
         // A trusted hook says so: silence would read the same as a hook nobody looked at.
+        let trusted = Status::Matches("trusted".to_string());
         assert_eq!(
             rows(Some("trusted")),
-            vec![Row {
-                command: "outpost hook".to_string(),
-                status: Status::Matches("trusted".to_string())
+            [Row {
+                status: trusted,
+                ..untrusted()
             }]
         );
         // Absent is a tree chock never wired, which is not a hook in a bad state.
@@ -2006,13 +1902,18 @@ mod tests {
         assert_eq!(rows(None), Vec::new());
     }
 
+    /// The row of an outpost hook that is not trusted.
+    fn untrusted() -> Row {
+        Row {
+            command: "outpost hook".to_string(),
+            status: Status::Untrusted(".outposthooks.toml".to_string()),
+        }
+    }
+
     /// A row nothing runs is a failure, or `doctor` exits zero over a hook that checks nothing.
     #[test]
     fn an_untrusted_hook_is_a_failure_and_says_what_to_run() {
-        let row = Row {
-            command: "outpost hook".to_string(),
-            status: Status::Untrusted(".outposthooks.toml".to_string()),
-        };
+        let row = untrusted();
         assert!(row.is_failure());
         let shown = render(std::slice::from_ref(&row));
         assert!(shown.contains("outpost hooks trust"), "{shown}");
@@ -2024,9 +1925,10 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_download_pin_is_ok_once_fetched_and_each_broken_or_absent_pin_is_named() {
         let root = crate::testdir::make("doctor-downloaded");
+        let sha = "b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4";
         let other = if cfg!(windows) { "linux" } else { "windows" };
         let text = format!(
-            "{}EXAMPLE_A_VERSION=1\nEXAMPLE_A_URL=https://x/a.jar\nEXAMPLE_A_SHA256=b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4\nB_VERSION=1\nB_URL=http://x\nB_SHA256=b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4\nE_VERSION=1\nE_URL_{other}=https://x\nE_SHA256_{other}=b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4\n",
+            "{}EXAMPLE_A_VERSION=1\nEXAMPLE_A_URL=https://x/a.jar\nEXAMPLE_A_SHA256={sha}\nB_VERSION=1\nB_URL=http://x\nB_SHA256={sha}\nE_VERSION=1\nE_URL_{other}=https://x\nE_SHA256_{other}={sha}\n",
             crate::testdir::fetched(&root, "EXAMPLE_TOOL", "t.jar")
         );
         let downloads = crate::setup::downloads::parse(&text).unwrap();
@@ -2040,8 +1942,11 @@ mod tests {
             Status::available("the pin has no file for this machine".into()),
         ];
         assert_eq!(statuses, expected);
-        let homeless = downloaded(&downloads[..1], None);
+        let homeless = downloaded(downloads.get(..1).unwrap(), None);
         let why = "no home directory holds downloads; set CHOCK_TOOLS";
-        assert_eq!(homeless[0].status, Status::unreadable(why.into()));
+        assert_eq!(
+            homeless.first().unwrap().status,
+            Status::unreadable(why.into())
+        );
     }
 }

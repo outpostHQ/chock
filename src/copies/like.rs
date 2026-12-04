@@ -147,16 +147,8 @@ pub(crate) fn two(root: &Path, left: &Lines, right: &Lines) -> Result<Two, Strin
 mod tests {
     use super::super::find::LIMITS;
     use super::super::lex::Lang;
-    use super::super::samples::{COPY, code, tree};
+    use super::super::samples::{COPY, code, lines, tree};
     use super::*;
-
-    fn lines(file: &str, first: u32, last: u32) -> Lines {
-        Lines {
-            file: file.to_string(),
-            first,
-            last,
-        }
-    }
 
     fn said(likes: &Likes) -> Vec<String> {
         let place = |place: &Alike| {

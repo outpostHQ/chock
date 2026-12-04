@@ -412,6 +412,46 @@ impl Config {
         self
     }
 
+    /// A test's config of `gates` that builds for `target` with `profile`.
+    #[cfg(test)]
+    pub(crate) fn targeting<const N: usize>(gates: [&str; N], target: &str, profile: &str) -> Self {
+        let (target, profile) = (Some(target.to_string()), Some(profile.to_string()));
+        Self {
+            target,
+            profile,
+            ..Self::of(gates)
+        }
+    }
+
+    /// A test's config of `gates` that builds with `features`.
+    #[cfg(test)]
+    pub(crate) fn featuring<const N: usize>(gates: [&str; N], features: &[&str]) -> Self {
+        let features = Some(features.iter().map(|name| (*name).to_string()).collect());
+        Self {
+            features,
+            ..Self::of(gates)
+        }
+    }
+
+    /// This test config, with the project's own suite and coverage commands.
+    #[cfg(test)]
+    pub(crate) fn own_commands(self) -> Self {
+        let runner = Some(vec!["bin/test-rust".to_string()]);
+        Self { runner, ..self }.with_coverage(["bin/coverage-rust", "{lcov}"])
+    }
+
+    /// This test config, naming the tools its own commands call.
+    #[cfg(test)]
+    pub(crate) fn naming_tools(self) -> Self {
+        let named = |tool: &str| Some(vec![tool.to_string()]);
+        let (runner_tools, coverage_tools) = (named("cargo-nextest"), named("cargo-llvm-cov"));
+        Self {
+            runner_tools,
+            coverage_tools,
+            ..self
+        }
+    }
+
     /// Whether the config switches the gate on.
     #[must_use]
     pub fn is_on(&self, gate: &str) -> bool {
@@ -563,13 +603,14 @@ mod tests {
             ["slop", "typos"],
             "a decision, not a gap"
         );
-        assert_eq!(config.left_off["lint"], "switched off by hand");
+        assert_eq!(config.left_off.get("lint").unwrap(), "switched off by hand");
         assert!(
             !config.disable("lint", Some("too slow here")),
             "already off"
         );
         assert_eq!(
-            config.left_off["lint"], "too slow here",
+            config.left_off.get("lint").unwrap(),
+            "too slow here",
             "a given reason replaces it"
         );
         assert!(config.enable("slop"));
@@ -644,11 +685,7 @@ mod tests {
 
     #[test]
     fn a_target_and_profile_are_spelled_as_cargo_spells_them() {
-        let config = Config {
-            target: Some("wasm32-wasip1".to_string()),
-            profile: Some("dist".to_string()),
-            ..Config::of(["lint"])
-        };
+        let config = Config::targeting(["lint"], "wasm32-wasip1", "dist");
         assert_eq!(
             config.cargo_build(),
             ["--target", "wasm32-wasip1", "--profile", "dist"]
@@ -736,37 +773,30 @@ mod tests {
         assert_eq!(config.unheld_where_touched(&|_| true), Vec::<String>::new());
     }
 
+    /// Asking for every feature wins over naming some, and naming none asks cargo for nothing.
     #[test]
     fn the_features_a_project_names_are_spelled_the_way_cargo_spells_them() {
-        let named = Config {
-            features: Some(vec!["testkit".to_string(), "tabular".to_string()]),
-            ..Config::of(["lint"])
-        };
-        assert_eq!(named.cargo_features(), ["--features", "testkit,tabular"]);
-    }
-
-    #[test]
-    fn asking_for_every_feature_wins_over_naming_some() {
         let both = Config {
-            features: Some(vec!["testkit".to_string()]),
             all_features: Some(true),
             no_default_features: Some(true),
-            ..Config::of(["lint"])
+            ..Config::featuring(["lint"], &["testkit"])
         };
-        assert_eq!(
-            both.cargo_features(),
-            ["--no-default-features", "--all-features"]
-        );
-    }
-
-    #[test]
-    fn a_project_naming_no_features_asks_cargo_for_nothing() {
-        assert_eq!(Config::of(["lint"]).cargo_features(), Vec::<String>::new());
-        let empty = Config {
-            features: Some(Vec::new()),
-            ..Config::of(["lint"])
-        };
-        assert_eq!(empty.cargo_features(), Vec::<String>::new());
+        for (config, want, why) in [
+            (
+                Config::featuring(["lint"], &["testkit", "tabular"]),
+                &["--features", "testkit,tabular"][..],
+                "named",
+            ),
+            (
+                both,
+                &["--no-default-features", "--all-features"],
+                "every feature",
+            ),
+            (Config::of(["lint"]), &[], "none named"),
+            (Config::featuring(["lint"], &[]), &[], "an empty list"),
+        ] {
+            assert_eq!(config.cargo_features(), want, "{why}");
+        }
     }
 
     #[test]
@@ -779,24 +809,14 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_written_config_reads_back_from_its_project_root() {
-        let dir = crate::testdir::make("config-roundtrip");
         let config = Config::of(["lint"]);
-        std::fs::create_dir_all(dir.join(".chock")).unwrap();
-        std::fs::write(dir.join(FILE), document::render(&config)).unwrap();
+        let dir = crate::testdir::tree("config-roundtrip", &[(FILE, &document::render(&config))]);
         assert_eq!(document::read::<Config>(&dir), Ok(Some(config)));
     }
 
     #[test]
     fn a_config_from_a_newer_chock_is_refused_rather_than_half_read() {
-        let text = r#"{"version":99,"enabled":[]}"#;
-        assert_eq!(
-            document::parse::<Config>(text, "c.json"),
-            Err(document::Error::FromTheFuture {
-                path: "c.json".to_string(),
-                found: 99,
-                reads: SCHEMA
-            })
-        );
+        document::assert_newer::<Config>(r#"{"version":99,"enabled":[]}"#, "c.json", 99);
     }
 
     /// `runner` is optional, so older configs still parse.
@@ -808,33 +828,24 @@ mod tests {
 
     #[test]
     fn the_command_a_project_runs_its_tests_with_survives_a_round_trip() {
+        let runner = ["scripts/run-tests", "--serial"].map(String::from).to_vec();
         let written = Config {
-            runner: Some(vec![
-                "scripts/run-tests".to_string(),
-                "--serial".to_string(),
-            ]),
+            runner: Some(runner.clone()),
             ..Config::of(["test"])
         };
-        let read = document::parse::<Config>(&document::render(&written), "c.json").unwrap();
-        assert_eq!(
-            read.runner,
-            Some(vec![
-                "scripts/run-tests".to_string(),
-                "--serial".to_string()
-            ])
-        );
+        assert_eq!(round_trip(&written).runner, Some(runner));
+    }
+
+    /// `config` written as chock writes it, then read back.
+    fn round_trip(config: &Config) -> Config {
+        document::parse::<Config>(&document::render(config), "c.json").unwrap()
     }
 
     /// A custom command with no tools named has no verdict key, so a lost list is a slow run.
     #[test]
     fn the_tools_a_project_names_for_its_commands_survive_a_round_trip() {
-        let written = Config {
-            runner_tools: Some(vec!["cargo-nextest".to_string()]),
-            coverage_tools: Some(vec!["cargo-llvm-cov".to_string()]),
-            ..Config::of(["test"])
-        };
-        let read = document::parse::<Config>(&document::render(&written), "c.json").unwrap();
-        assert_eq!(read, written);
+        let written = Config::of(["test"]).naming_tools();
+        assert_eq!(round_trip(&written), written);
         assert!(!document::render(&Config::of(["test"])).contains("_tools"));
     }
 

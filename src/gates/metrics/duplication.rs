@@ -1,7 +1,6 @@
 //! Functions whose bodies are copies, exact or near. Names, literal values, attributes and
 //! formatting are erased before bodies are compared.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
@@ -16,22 +15,22 @@ use crate::gates::metrics::{complexity, prodlines};
 use crate::project;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Finding, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// The `duplication` gate: function bodies that copy one another, exactly or nearly.
-pub const GATE: Gate = Gate {
-    name: "duplication",
-    about: "a function body copied elsewhere in the tree, exactly or near enough to merge",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("duplication-v2")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "duplication",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
-        // Keyed by item, so a new copy the baseline never saw trips the gate.
+
         keys: Keys::Items,
         unit: "duplicate(s)",
     },
-};
+    "a function body copied elsewhere in the tree, exactly or near enough to merge",
+)
+.reading(Reads::tree("duplication-v2"));
 
 /// Fewest normalised nodes a body needs to be compared; nodes, so formatting cannot move it.
 pub const MINIMUM_NODES: usize = 70;
@@ -112,7 +111,9 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
             continue;
         }
         let source = std::fs::read_to_string(&path).map_err(|e| format!("reading {shown}: {e}"))?;
-        let (found, small) = read_source(&source, &shown).map_err(|e| format!("{shown}:{e}"))?;
+        let (found, small) = functions(&source, &shown)
+            .and_then(|found| Ok((found, small_runs(&source, &shown)?)))
+            .map_err(|e| format!("{shown}:{e}"))?;
         kept.extend(found.into_iter().filter(|f| f.shape.worth_comparing()));
         runs.extend(small);
         sources.insert(shown, source);
@@ -125,11 +126,6 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
         unmeasured: Vec::new(),
         faults: Vec::new(),
     })
-}
-
-/// The functions of one source, and the runs of its small ones.
-fn read_source(source: &str, file: &str) -> Result<(Vec<Function>, Vec<Run>), String> {
-    Ok((functions(source, file)?, small_runs(source, file)?))
 }
 
 /// A run of small functions, under the trait its `impl` block is for.
@@ -171,15 +167,15 @@ impl<'ast> Visit<'ast> for Runs<'_> {
         let small: Vec<Shape> = node
             .items
             .iter()
-            .filter_map(|item| match item {
-                syn::ImplItem::Fn(it) if !gated_to_a_harness(&it.attrs) => {
-                    Some(shape(&it.sig, &it.block))
-                }
-                _ => None,
+            .filter_map(|item| {
+                let syn::ImplItem::Fn(it) = item else {
+                    return None;
+                };
+                (!gated_to_a_harness(&it.attrs)).then(|| shape(&it.sig, &it.block))
             })
             .filter(|shape| !shape.worth_comparing())
             .collect();
-        let of = node
+        let named_trait = node
             .trait_
             .as_ref()
             .map_or_default(|(path, _)| path_text(path));
@@ -189,13 +185,13 @@ impl<'ast> Visit<'ast> for Runs<'_> {
         }
         let ty = node.self_ty.span().source_text().unwrap_or_default();
         let braces = node.brace_token.span;
-        let name = if of.is_empty() {
+        let name = if named_trait.is_empty() {
             format!("impl {ty}")
         } else {
-            format!("impl {of} for {ty}")
+            format!("impl {named_trait} for {ty}")
         };
         self.found.push((
-            of,
+            named_trait,
             Function {
                 file: self.file.to_string(),
                 name,
@@ -424,7 +420,7 @@ fn link_near(forms: &[Vec<Function>], linked: &mut Linked) {
             continue;
         };
         let bound = largest_comparable(left.shape.size(), NEAR_THRESHOLD);
-        for (other, candidates) in forms.iter().enumerate().skip(index + 1) {
+        for (other, candidates) in forms.iter().enumerate().skip(index.saturating_add(1)) {
             let Some(right) = candidates.first() else {
                 continue;
             };
@@ -448,29 +444,24 @@ pub fn similarity(left: &[u64], right: &[u64]) -> u64 {
     let mut shared = 0_u64;
     let (mut here, mut there) = (0_usize, 0_usize);
     while let (Some(one), Some(two)) = (left.get(here), right.get(there)) {
-        match one.cmp(two) {
-            Ordering::Less => here += 1,
-            Ordering::Greater => there += 1,
-            Ordering::Equal => {
-                shared += 1;
-                here += 1;
-                there += 1;
-            }
-        }
+        let order = one.cmp(two);
+        shared = shared.saturating_add(u64::from(order.is_eq()));
+        here = here.saturating_add(usize::from(order.is_le()));
+        there = there.saturating_add(usize::from(order.is_ge()));
     }
-    shared.saturating_mul(20_000) / total
+    let scaled = shared.saturating_mul(20_000);
+    scaled.checked_div(total).unwrap_or(0)
 }
 
 /// Largest node count that can still reach `threshold` against `size`. Dice is bounded above by
 /// `2 * min / (min + max)`, so a shape past this cannot reach it whatever it contains.
 #[must_use]
 pub fn largest_comparable(size: usize, threshold: u64) -> usize {
-    if threshold == 0 {
-        return usize::MAX;
-    }
     let size = u64::try_from(size).unwrap_or(u64::MAX);
-    usize::try_from(20_000_u64.saturating_sub(threshold).saturating_mul(size) / threshold)
-        .unwrap_or(usize::MAX)
+    let reach = 20_000_u64.saturating_sub(threshold).saturating_mul(size);
+    reach.checked_div(threshold).map_or(usize::MAX, |most| {
+        usize::try_from(most).unwrap_or(usize::MAX)
+    })
 }
 
 /// Single-linkage grouping (union-find), so each form belongs to exactly one family.
@@ -627,59 +618,38 @@ impl Form {
     }
 }
 
+/// The visits of node kinds the form labels: a `walk` is one step with its children inside, and a
+/// `leaf` is labelled by its kind alone.
+macro_rules! labelled {
+    ($($visit:ident($node:ident, $family:literal) => $how:ident),* $(,)?) => {
+        $(
+            fn $visit(&mut self, node: &'ast syn::$node) {
+                labelled!(@$how self, $visit, label($family, node), node);
+            }
+        )*
+    };
+    (@walk $form:ident, $visit:ident, $label:expr, $node:ident) => {
+        $form.walk($label, |form| syn::visit::$visit(form, $node))
+    };
+    (@leaf $form:ident, $visit:ident, $label:expr, $node:ident) => {
+        $form.leaf($label)
+    };
+}
+
 impl<'ast> Visit<'ast> for Form {
-    fn visit_expr(&mut self, node: &'ast syn::Expr) {
-        self.walk(label("expr", node), |form| {
-            syn::visit::visit_expr(form, node);
-        });
-    }
-
-    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
-        self.walk(label("stmt", node), |form| {
-            syn::visit::visit_stmt(form, node);
-        });
-    }
-
-    fn visit_pat(&mut self, node: &'ast syn::Pat) {
-        self.walk(label("pat", node), |form| {
-            syn::visit::visit_pat(form, node);
-        });
-    }
-
-    fn visit_type(&mut self, node: &'ast syn::Type) {
-        self.walk(label("type", node), |form| {
-            syn::visit::visit_type(form, node);
-        });
-    }
-
-    fn visit_item(&mut self, node: &'ast syn::Item) {
-        self.walk(label("item", node), |form| {
-            syn::visit::visit_item(form, node);
-        });
-    }
-
-    fn visit_member(&mut self, node: &'ast syn::Member) {
-        self.walk(label("member", node), |form| {
-            syn::visit::visit_member(form, node);
-        });
-    }
-
-    fn visit_bin_op(&mut self, node: &'ast syn::BinOp) {
-        self.leaf(label("binop", node));
-    }
-
-    fn visit_un_op(&mut self, node: &'ast syn::UnOp) {
-        self.leaf(label("unop", node));
-    }
-
-    fn visit_range_limits(&mut self, node: &'ast syn::RangeLimits) {
-        self.leaf(label("range", node));
-    }
-
-    /// A literal keeps its type and loses its value.
-    fn visit_lit(&mut self, node: &'ast syn::Lit) {
-        self.leaf(label("lit", node));
-    }
+    // A leaf keeps its kind and loses its text: a literal keeps its type and loses its value.
+    labelled!(
+        visit_expr(Expr, "expr") => walk,
+        visit_stmt(Stmt, "stmt") => walk,
+        visit_pat(Pat, "pat") => walk,
+        visit_type(Type, "type") => walk,
+        visit_item(Item, "item") => walk,
+        visit_member(Member, "member") => walk,
+        visit_bin_op(BinOp, "binop") => leaf,
+        visit_un_op(UnOp, "unop") => leaf,
+        visit_range_limits(RangeLimits, "range") => leaf,
+        visit_lit(Lit, "lit") => leaf,
+    );
 
     /// A tuple field is a position, not a literal: `.0` and `.1` name different fields.
     fn visit_index(&mut self, node: &'ast syn::Index) {
@@ -752,7 +722,8 @@ fn flags(present: &[bool]) -> u64 {
         .fold(1, |bits, set| (bits << 1) | u64::from(*set))
 }
 
-fn path_text(path: &Path) -> String {
+/// A path as written, its segments joined by `::`.
+pub(crate) fn path_text(path: &Path) -> String {
     path.segments
         .iter()
         .map(|segment| segment.ident.to_string())
@@ -805,9 +776,9 @@ impl Hasher for Fnv {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use super::*;
+    use crate::gates::testing::borrowed;
     use crate::run::report::Grade;
     use crate::testdir::tree;
 
@@ -877,7 +848,7 @@ mod tests {
     /// A body of exactly the node and statement counts asked for.
     fn sized(name: &str, nodes: usize, statements: usize) -> String {
         let extra = statements.saturating_sub(1);
-        let over = nodes.saturating_sub(BARE + PER_STATEMENT * extra);
+        let over = nodes.saturating_sub(PER_STATEMENT.saturating_mul(extra).saturating_add(BARE));
         let lets = "let b = a; ".repeat(extra);
         let terms = " + a".repeat(over / PER_TERM);
         let (open, close) = ("(".repeat(over % PER_TERM), ")".repeat(over % PER_TERM));
@@ -929,10 +900,6 @@ mod tests {
         keyed(kept(files))
     }
 
-    fn measured(root: &Path) -> Result<Series, String> {
-        read(root).map(|read| read.series)
-    }
-
     /// An `impl` block of `count` functions, each one statement and too small to compare alone.
     fn block(head: &str, count: usize) -> String {
         let one = |at: usize| {
@@ -944,21 +911,21 @@ mod tests {
     /// Each candidate as its item, its message and its places.
     fn candidates(files: &[(&str, &str)]) -> Vec<String> {
         let dir = tree("duplication-runs", files);
-        let read = read(&dir).unwrap();
+        let read = measure(&Ctx::at(&dir)).unwrap();
         assert_eq!(
             read.series,
             Series::new(),
             "a small function is never a family"
         );
-        let shown = |it: Finding| {
-            assert_eq!(it.grade, Grade::Candidate);
-            let places: Vec<String> = it.places.iter().map(Place::render).collect();
+        let shown = |finding: Finding| {
+            assert_eq!(finding.grade, Grade::Candidate);
+            let places: Vec<String> = finding.places.iter().map(Place::render).collect();
             format!(
                 "{}:{} {}: {}; {}",
-                it.file,
-                it.line.unwrap_or_default(),
-                it.item.unwrap_or_default(),
-                it.message,
+                finding.file,
+                finding.line.unwrap_or_default(),
+                finding.item.unwrap_or_default(),
+                finding.message,
                 places.join(", ")
             )
         };
@@ -982,7 +949,13 @@ mod tests {
         );
         let dir = tree("duplication-runs-fix", &files);
         assert_eq!(
-            read(&dir).unwrap().findings.pop().unwrap().fix.as_deref(),
+            measure(&Ctx::at(&dir))
+                .unwrap()
+                .findings
+                .pop()
+                .unwrap()
+                .fix
+                .as_deref(),
             Some("write them once: in a generic `impl`, in the trait or in a macro")
         );
         let bare = format!("{}{}", block("impl A", 4), block("impl B", 4));
@@ -1000,7 +973,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn an_impl_with_no_run_to_merge_is_no_candidate() {
-        let a = block("impl Show for A", 4);
+        let first = block("impl Show for A", 4);
         let others = [
             block("impl Tell for B", 4),
             block("impl B", 4),
@@ -1013,7 +986,7 @@ mod tests {
             block("trait Show", 4),
         ];
         for b in &others {
-            let found = candidates(&[("src/lib.rs", &a), ("src/b.rs", b)]);
+            let found = candidates(&[("src/lib.rs", &first), ("src/b.rs", b)]);
             assert_eq!(found, Vec::<String>::new(), "{b}");
         }
         let twice = |block: &str| format!("{block}{}", block.replace("for A", "for B"));
@@ -1080,13 +1053,14 @@ mod tests {
     /// The order of the functions is part of a copy; what is near it is told by its share.
     #[test]
     fn a_run_is_its_functions_forms_in_order() {
-        let of = |source: &str| {
+        let shapes_of = |source: &str| {
             functions(source, "t.rs")
                 .unwrap()
                 .into_iter()
                 .map(|it| it.shape)
         };
-        let shapes: Vec<Shape> = of("fn a() { b(1); }\nfn c(d: u8) -> u8 { d + 1 }\n").collect();
+        let shapes: Vec<Shape> =
+            shapes_of("fn a() { b(1); }\nfn c(d: u8) -> u8 { d + 1 }\n").collect();
         let turned: Vec<Shape> = shapes.iter().rev().cloned().collect();
         let (one, two) = (Shape::of_run(&shapes), Shape::of_run(&turned));
         assert_eq!(one.nodes, two.nodes);
@@ -1095,10 +1069,6 @@ mod tests {
         assert_ne!(one.digest, two.digest);
         assert_eq!(one.statements, 2);
         assert_eq!(Shape::of_run(&[]).digest, SEED);
-    }
-
-    fn read(root: &Path) -> Result<Measurement, String> {
-        measure(&Ctx::at(root))
     }
 
     #[test]
@@ -1268,100 +1238,95 @@ mod tests {
     fn a_pair_exactly_at_the_size_bound_is_one_family_and_one_node_past_it_is_not() {
         let small = formed("a.rs", "small", 1, 72);
         let bound = largest_comparable(small.shape.size(), NEAR_THRESHOLD);
-        let (at, past) = (
+        let (within, past) = (
             formed("b.rs", "large", 2, bound),
-            formed("b.rs", "large", 2, bound + 1),
+            formed("b.rs", "large", 2, bound.saturating_add(1)),
         );
         assert_eq!(
-            similarity(&small.shape.nodes, &at.shape.nodes),
+            similarity(&small.shape.nodes, &within.shape.nodes),
             NEAR_THRESHOLD
         );
         assert!(similarity(&small.shape.nodes, &past.shape.nodes) < NEAR_THRESHOLD);
         assert_eq!(
-            keyed(vec![small.clone(), at]),
+            keyed(vec![small.clone(), within]),
             vec![vec!["a.rs#small".to_string(), "b.rs#large".to_string()]]
         );
         assert_eq!(keyed(vec![small, past]), Vec::<Vec<String>>::new());
     }
 
     #[test]
-    fn two_functions_differing_only_in_a_variable_name_are_one_family() {
-        let files = [
-            ("a.rs", wide("read_rows", "out", "3", "")),
-            ("b.rs", wide("load_rows", "kept", "3", "")),
+    fn functions_differing_only_in_names_and_literals_are_one_family_and_others_are_not() {
+        type Case<'a> = (Vec<(&'a str, String)>, &'a [&'a [&'a str]]);
+        let plain = |name| wide(name, "out", "3", "");
+        let floor = |name| sized(name, MINIMUM_NODES, MINIMUM_STATEMENTS);
+        let cases: [Case<'_>; 7] = [
+            (
+                vec![
+                    ("a.rs", plain("read_rows")),
+                    ("b.rs", wide("load_rows", "kept", "3", "")),
+                ],
+                &[&["a.rs#read_rows", "b.rs#load_rows"]],
+            ),
+            (
+                vec![
+                    ("a.rs", plain("one")),
+                    ("b.rs", wide("two", "out", "4096", "")),
+                ],
+                &[&["a.rs#one", "b.rs#two"]],
+            ),
+            // A body with one statement added is a near duplicate.
+            (
+                vec![
+                    ("a.rs", plain("one")),
+                    ("b.rs", wide("two", "out", "3", "out.reverse();")),
+                ],
+                &[&["a.rs#one", "b.rs#two"]],
+            ),
+            (vec![("a.rs", plain("one")), ("b.rs", other("two"))], &[]),
+            // A family names every one of its members once.
+            (
+                vec![
+                    ("a.rs", plain("one")),
+                    ("b.rs", plain("two")),
+                    ("c.rs", plain("three")),
+                ],
+                &[&["a.rs#one", "b.rs#two", "c.rs#three"]],
+            ),
+            // Two copies of a body sitting exactly on both floors.
+            (
+                vec![("a.rs", floor("one")), ("b.rs", floor("two"))],
+                &[&["a.rs#one", "b.rs#two"]],
+            ),
+            // A body two functions share below the node floor is never reported.
+            (
+                vec![
+                    ("a.rs", BELOW.to_string()),
+                    ("b.rs", BELOW_TWIN.to_string()),
+                ],
+                &[],
+            ),
         ];
-        let pairs: Vec<(&str, &str)> = files.iter().map(|(f, s)| (*f, s.as_str())).collect();
-        assert_eq!(
-            grouped(&pairs),
-            vec![vec![
-                "a.rs#read_rows".to_string(),
-                "b.rs#load_rows".to_string()
-            ]]
-        );
+        for (files, expected) in cases {
+            assert_eq!(grouped(&borrowed(&files)), expected, "{files:?}");
+        }
     }
 
-    #[test]
-    fn two_functions_differing_only_in_a_literal_are_one_family() {
-        let files = [
-            ("a.rs", wide("one", "out", "3", "")),
-            ("b.rs", wide("two", "out", "4096", "")),
-        ];
-        let pairs: Vec<(&str, &str)> = files.iter().map(|(f, s)| (*f, s.as_str())).collect();
-        assert_eq!(
-            grouped(&pairs),
-            vec![vec!["a.rs#one".to_string(), "b.rs#two".to_string()]]
-        );
-    }
+    /// A body below the node floor, and its twin under other names.
+    const BELOW: &str = "fn one(a: u32) -> u32 { let b = a; let c = b + 1; c * 2 }";
+    const BELOW_TWIN: &str = "fn two(x: u32) -> u32 { let y = x; let z = y + 1; z * 2 }";
 
     #[test]
-    fn two_functions_differing_only_in_a_variable_name_share_one_canonical_form() {
+    fn a_canonical_form_drops_every_name_and_keeps_every_statement() {
         assert_eq!(
             digest(&wide("read_rows", "out", "3", "")),
             digest(&wide("load_rows", "kept", "3", ""))
         );
-    }
-
-    #[test]
-    fn a_body_with_one_statement_added_is_a_near_duplicate_rather_than_an_exact_one() {
-        let (plain, grown) = (
-            wide("one", "out", "3", ""),
-            wide("two", "out", "3", "out.reverse();"),
+        assert_ne!(
+            digest(&wide("one", "out", "3", "")),
+            digest(&wide("two", "out", "3", "out.reverse();"))
         );
-        assert_ne!(digest(&plain), digest(&grown));
-        assert_eq!(
-            grouped(&[("a.rs", plain.as_str()), ("b.rs", grown.as_str())]),
-            vec![vec!["a.rs#one".to_string(), "b.rs#two".to_string()]]
-        );
-    }
-
-    #[test]
-    fn two_functions_doing_different_work_are_never_a_family() {
-        let (rows, count) = (wide("one", "out", "3", ""), other("two"));
-        assert_eq!(
-            grouped(&[("a.rs", rows.as_str()), ("b.rs", count.as_str())]),
-            Vec::<Vec<String>>::new()
-        );
-    }
-
-    #[test]
-    fn a_family_names_every_one_of_its_members_once() {
-        let copies: Vec<String> = ["one", "two", "three"]
-            .iter()
-            .map(|name| wide(name, "out", "3", ""))
-            .collect();
-        let files: Vec<(&str, &str)> = vec![
-            ("a.rs", copies[0].as_str()),
-            ("b.rs", copies[1].as_str()),
-            ("c.rs", copies[2].as_str()),
-        ];
-        assert_eq!(
-            grouped(&files),
-            vec![vec![
-                "a.rs#one".to_string(),
-                "b.rs#two".to_string(),
-                "c.rs#three".to_string()
-            ]]
-        );
+        assert_eq!(digest(BELOW), digest(BELOW_TWIN));
+        assert!(!found(BELOW).first().unwrap().shape.worth_comparing());
     }
 
     #[test]
@@ -1385,30 +1350,6 @@ mod tests {
                 "{nodes} nodes and {statements} statements: {source}"
             );
         }
-    }
-
-    #[test]
-    fn two_copies_of_a_body_sitting_exactly_on_both_floors_are_one_family() {
-        let (one, two) = (
-            sized("one", MINIMUM_NODES, MINIMUM_STATEMENTS),
-            sized("two", MINIMUM_NODES, MINIMUM_STATEMENTS),
-        );
-        assert_eq!(
-            grouped(&[("a.rs", one.as_str()), ("b.rs", two.as_str())]),
-            vec![vec!["a.rs#one".to_string(), "b.rs#two".to_string()]]
-        );
-    }
-
-    #[test]
-    fn a_body_two_functions_share_below_the_node_floor_is_never_reported() {
-        let source = "fn one(a: u32) -> u32 { let b = a; let c = b + 1; c * 2 }";
-        let twin = "fn two(x: u32) -> u32 { let y = x; let z = y + 1; z * 2 }";
-        assert_eq!(digest(source), digest(twin));
-        assert!(!found(source).first().unwrap().shape.worth_comparing());
-        assert_eq!(
-            grouped(&[("a.rs", source), ("b.rs", twin)]),
-            Vec::<Vec<String>>::new()
-        );
     }
 
     #[test]
@@ -1436,54 +1377,26 @@ mod tests {
         assert_eq!(similarity(&[1, 2], &[3, 4]), 0);
     }
 
-    /// The control for the tests that a gated module is skipped.
     #[test]
-    fn a_function_inside_an_ordinary_module_is_compared_like_any_other() {
+    fn a_function_any_test_gate_covers_is_never_compared_and_one_without_is() {
         let body = wide("one", "out", "3", "");
-        assert_eq!(names(&format!("mod inner {{ {body} }}")), ["one"]);
-    }
-
-    #[test]
-    fn a_function_inside_a_cfg_test_module_is_never_compared() {
-        let body = wide("one", "out", "3", "");
-        let source = format!("#[cfg(test)]\nmod tests {{ {body} }}");
-        assert_eq!(names(&source), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_test_function_in_a_file_with_no_gate_of_its_own_is_never_compared() {
-        let body = wide("one", "out", "3", "");
-        assert_eq!(names(&format!("#[test]\n{body}")), Vec::<String>::new());
-        assert_eq!(
-            names(&format!("#[tokio::test]\n{body}")),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            names(&format!("#[cfg(test)]\n{body}")),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_kani_harness_is_a_harness_and_is_never_compared() {
-        let body = wide("one", "out", "3", "");
-        assert_eq!(
-            names(&format!("#[kani::proof]\n{body}")),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_cfg_that_names_no_test_leaves_its_function_where_it_is() {
-        let body = wide("one", "out", "3", "");
-        assert_eq!(
-            names(&format!("#[cfg(feature = \"test\")]\n{body}")),
-            vec!["one".to_string()]
-        );
-        assert_eq!(
-            names(&format!("#[cfg(unix)]\n{body}")),
-            vec!["one".to_string()]
-        );
+        let cases: [(&str, &str, &[&str]); 8] = [
+            ("mod inner { ", " }", &["one"]),
+            ("#[cfg(test)]\nmod tests { ", " }", &[]),
+            ("#[test]\n", "", &[]),
+            ("#[tokio::test]\n", "", &[]),
+            ("#[cfg(test)]\n", "", &[]),
+            ("#[kani::proof]\n", "", &[]),
+            ("#[cfg(feature = \"test\")]\n", "", &["one"]),
+            ("#[cfg(unix)]\n", "", &["one"]),
+        ];
+        for (before, after, expected) in cases {
+            assert_eq!(
+                names(&format!("{before}{body}{after}")),
+                expected,
+                "{before}"
+            );
+        }
     }
 
     #[test]
@@ -1499,14 +1412,14 @@ mod tests {
     /// one name in a file keep the worst count; a file the walk passes over hides no file after it.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_series_gives_every_member_of_a_family_how_many_others_share_its_body() {
+    fn each_member_of_a_family_counts_the_others_sharing_its_body_and_a_broken_file_stops_it() {
         let body = |name: &str| wide(name, "out", "3", "");
         let shared = format!(
             "struct A; impl A {{ {} }} struct B; impl B {{ {} }}",
             body("parse"),
             other("parse")
         );
-        let cases = [
+        let cases: [crate::gates::metrics::TreeCase<'_>; 5] = [
             (
                 "duplication-family",
                 vec![
@@ -1514,7 +1427,7 @@ mod tests {
                     ("src/b.rs", body("two")),
                     ("src/c.rs", body("three")),
                 ],
-                vec![
+                &[
                     ("src/a.rs#one", 2),
                     ("src/b.rs#two", 2),
                     ("src/c.rs#three", 2),
@@ -1528,7 +1441,7 @@ mod tests {
                     ("src/c.rs", body("again")),
                     ("src/d.rs", other("twin")),
                 ],
-                vec![
+                &[
                     ("src/a.rs#parse", 2),
                     ("src/b.rs#copy", 2),
                     ("src/c.rs#again", 2),
@@ -1543,65 +1456,51 @@ mod tests {
                     ("src/one.rs", body("one")),
                     ("src/two.rs", wide("two", "kept", "3", "")),
                 ],
-                vec![("src/one.rs#one", 1), ("src/two.rs#two", 1)],
+                &[("src/one.rs#one", 1), ("src/two.rs#two", 1)],
+            ),
+            (
+                "duplication-clean",
+                vec![
+                    ("src/a.rs", wide("one", "out", "3", "")),
+                    ("src/b.rs", other("two")),
+                ],
+                &[],
+            ),
+            (
+                "duplication-skipped",
+                vec![
+                    ("src/a.rs", wide("one", "out", "3", "")),
+                    (
+                        "src/b.rs",
+                        format!(
+                            "#[cfg(test)]\nmod tests {{ {} }}",
+                            wide("one", "out", "3", "")
+                        ),
+                    ),
+                    ("src/fixtures/c.rs", wide("one", "out", "3", "")),
+                ],
+                &[],
             ),
         ];
-        for (name, files, counted) in cases {
-            let files: Vec<(&str, &str)> = files
-                .iter()
-                .map(|(at, text)| (*at, text.as_str()))
-                .collect();
-            let series = measured(&tree(name, &files)).unwrap();
-            assert_eq!(crate::testdir::rows(&series), counted, "{name}");
-        }
+        crate::gates::metrics::each_tree_measures(measure, &cases, "src/lib.rs:");
     }
 
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_with_nothing_copied_measures_empty_rather_than_failing() {
-        let (one, two) = (wide("one", "out", "3", ""), other("two"));
-        let files = [("src/a.rs", one.as_str()), ("src/b.rs", two.as_str())];
-        let dir = tree("duplication-clean", &files);
-        assert_eq!(measured(&dir).unwrap(), Series::new());
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_copy_under_a_test_module_or_a_fixture_directory_never_reaches_the_series() {
-        let body = wide("one", "out", "3", "");
-        let dir = tree(
-            "duplication-skipped",
-            &[
-                ("src/a.rs", body.as_str()),
-                ("src/b.rs", &format!("#[cfg(test)]\nmod tests {{ {body} }}")),
-                ("src/fixtures/c.rs", body.as_str()),
-            ],
-        );
-        assert_eq!(measured(&dir).unwrap(), Series::new());
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_the_parser_rejects_stops_the_measurement_rather_than_reading_as_clean() {
-        let dir = tree("duplication-broken", &crate::testdir::UNPARSABLE);
-        let err = measured(&dir).unwrap_err();
-        assert!(err.contains("src/lib.rs"), "{err}");
-    }
-
-    /// What a finding on `key` carries: its line, the other copies, and the fix.
-    fn detail_of(files: &[(&str, &str)], key: &str) -> Detail {
-        let dir = tree("duplication-detail", files);
-        read(&dir).unwrap().details.remove(key).unwrap()
+    /// What a finding on `key` carries in a tree of `a` in `src/a.rs` and `b` in `src/b.rs`: its
+    /// line, the other copies, and the fix.
+    fn detail_of(a: &str, b: &str, key: &str) -> Detail {
+        let dir = tree("duplication-detail", &[("src/a.rs", a), ("src/b.rs", b)]);
+        measure(&Ctx::at(&dir))
+            .unwrap()
+            .details
+            .remove(key)
+            .unwrap()
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn an_exact_copy_names_the_other_place_and_each_name_and_value_that_differs() {
         let (left, right) = (wide("left", "out", "3", ""), wide("right", "kept", "5", ""));
-        let found = detail_of(
-            &[("src/a.rs", left.as_str()), ("src/b.rs", right.as_str())],
-            "src/a.rs#left",
-        );
+        let found = detail_of(&left, &right, "src/a.rs#left");
         assert_eq!(found.line, Some(1));
         let copy = Place::at("copy", "src/b.rs", 1).through(17).item("right");
         assert_eq!(found.places, [copy]);
@@ -1617,10 +1516,7 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_copy_that_differs_in_nothing_is_deleted_for_a_call_to_the_other() {
         let (one, two) = (wide("one", "out", "3", ""), wide("two", "out", "3", ""));
-        let found = detail_of(
-            &[("src/a.rs", one.as_str()), ("src/b.rs", two.as_str())],
-            "src/b.rs#two",
-        );
+        let found = detail_of(&one, &two, "src/b.rs#two");
         assert_eq!(
             found.fix.as_deref(),
             Some("delete this copy and call `one`; saves about 17 line(s)")
@@ -1634,12 +1530,12 @@ mod tests {
             wide("one", "out", "3", ""),
             wide("two", "out", "3", "out.reverse();"),
         );
-        let found = detail_of(
-            &[("src/a.rs", plain.as_str()), ("src/b.rs", grown.as_str())],
-            "src/a.rs#one",
-        );
+        let found = detail_of(&plain, &grown, "src/a.rs#one");
         let alike = similarity(&found_shape(&plain), &found_shape(&grown)) / 100;
-        assert_eq!(found.places[0].role, format!("near copy, {alike}% alike"));
+        assert_eq!(
+            found.places.first().unwrap().role,
+            format!("near copy, {alike}% alike")
+        );
         assert_eq!(
             found.fix.as_deref(),
             Some("move the part they share into one function that each of them calls")
@@ -1702,7 +1598,7 @@ mod tests {
             named(&pairs),
             "a0 / b0, a1 / b1, a2 / b2, a3 / b3, and 2 more"
         );
-        assert_eq!(named(&pairs[..1]), "a0 / b0");
+        assert_eq!(named(pairs.get(..1).unwrap()), "a0 / b0");
     }
 
     #[test]

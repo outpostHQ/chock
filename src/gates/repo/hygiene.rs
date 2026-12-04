@@ -16,15 +16,13 @@ use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 use tree::{Tree, faults_of};
 
 /// The `hygiene` gate: secrets, build output and hidden characters in tracked files.
-pub const GATE: Gate = Gate {
-    name: "hygiene",
-    about: "the repository tracks a secret-bearing file, a credential literal, build output, a \
-            character no reader sees, or a file that steers git",
-    group: Group::Quality,
-    builds: false,
-    reads: None,
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "hygiene",
+    Group::Quality,
+    Kind::Binary(check),
+    "the repository tracks a secret-bearing file, a credential literal, build output, a \
+     character no reader sees, or a file that steers git",
+);
 
 /// The largest file scanned for credentials; anything bigger is data, not configuration.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -40,11 +38,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
         link: &|path| std::fs::read_link(ctx.root.join(path)).ok(),
     };
     let findings = faults_of(&paths, &tree, ctx.vcs, &declared);
-    if findings.is_empty() {
-        Ok(Outcome::passed())
-    } else {
-        Ok(Outcome::failed(findings))
-    }
+    Ok(Outcome::of(findings))
 }
 
 /// Every rule over a list of tracked paths, with file reading injected so tests need no repository.
@@ -89,17 +83,27 @@ pub(crate) fn declared(secrets: &[Secret]) -> Result<Vec<Credential<'_>>, String
                      characters and a `tail` of at least {SHORTEST_TAIL}, or it matches prose"
                 ));
             }
-            Ok(Credential {
-                name: named,
-                prefix: &secret.prefix,
-                tail: secret.tail,
-                admits: |byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-',
-            })
+            Ok(Credential::of(
+                named,
+                &secret.prefix,
+                secret.tail,
+                word_or_dash,
+            ))
         })
         .collect()
 }
 
-impl Credential<'_> {
+impl<'a> Credential<'a> {
+    /// The shape `name`: its `prefix`, then a `tail` of bytes that `admits` passes.
+    const fn of(name: &'a str, prefix: &'a str, tail: usize, admits: fn(u8) -> bool) -> Self {
+        Self {
+            name,
+            prefix,
+            tail,
+            admits,
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         self.name
     }
@@ -112,73 +116,39 @@ impl Credential<'_> {
 /// Prefixes with a long fixed tail. `sk-` and the PEM header are left out: both match ordinary
 /// source too often.
 const CREDENTIALS: [Credential<'static>; 11] = [
-    Credential {
-        name: "AWS access key id",
-        prefix: "AKIA",
-        tail: 16,
-        admits: |byte| byte.is_ascii_uppercase() || byte.is_ascii_digit(),
-    },
-    Credential {
-        name: "GitHub personal access token",
-        prefix: "ghp_",
-        tail: 36,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "GitHub fine-grained token",
-        prefix: "github_pat_",
-        tail: 22,
-        admits: |byte| byte.is_ascii_alphanumeric() || byte == b'_',
-    },
-    Credential {
-        name: "Slack bot token",
-        prefix: "xoxb-",
-        tail: 10,
-        admits: |byte| byte.is_ascii_alphanumeric() || byte == b'-',
-    },
-    Credential {
-        name: "GitHub OAuth token",
-        prefix: "gho_",
-        tail: 36,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "GitHub app user token",
-        prefix: "ghu_",
-        tail: 36,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "GitHub app installation token",
-        prefix: "ghs_",
-        tail: 36,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "GitHub refresh token",
-        prefix: "ghr_",
-        tail: 36,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "crates.io API token",
-        prefix: "cio",
-        tail: 32,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "npm access token",
-        prefix: "npm_",
-        tail: 36,
-        admits: |byte| byte.is_ascii_alphanumeric(),
-    },
-    Credential {
-        name: "PyPI API token",
-        prefix: "pypi-AgEIcHlwaS5vcmc",
-        tail: 50,
-        admits: |byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_',
-    },
+    Credential::of("AWS access key id", "AKIA", 16, upper_or_digit),
+    Credential::of("GitHub personal access token", "ghp_", 36, alphanumeric),
+    Credential::of("GitHub fine-grained token", "github_pat_", 22, word),
+    Credential::of("Slack bot token", "xoxb-", 10, dashed),
+    Credential::of("GitHub OAuth token", "gho_", 36, alphanumeric),
+    Credential::of("GitHub app user token", "ghu_", 36, alphanumeric),
+    Credential::of("GitHub app installation token", "ghs_", 36, alphanumeric),
+    Credential::of("GitHub refresh token", "ghr_", 36, alphanumeric),
+    Credential::of("crates.io API token", "cio", 32, alphanumeric),
+    Credential::of("npm access token", "npm_", 36, alphanumeric),
+    Credential::of("PyPI API token", "pypi-AgEIcHlwaS5vcmc", 50, word_or_dash),
 ];
+
+/// The bytes a fixed credential's tail is drawn from.
+fn alphanumeric(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+}
+
+fn upper_or_digit(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+fn word(byte: u8) -> bool {
+    alphanumeric(byte) || byte == b'_'
+}
+
+fn dashed(byte: u8) -> bool {
+    alphanumeric(byte) || byte == b'-'
+}
+
+fn word_or_dash(byte: u8) -> bool {
+    word(byte) || byte == b'-'
+}
 
 /// The first credential a line holds, by name. The value is never carried out of here.
 fn credential_in(line: &str) -> Option<&'static str> {
@@ -194,20 +164,14 @@ const DOCUMENTED: [&str; 2] = ["IOSFODNN7EXAMPLE", "16C7e42F292c6912E7710c838347
 
 /// Whether the line holds this credential: its prefix at a word boundary, with a long enough tail.
 pub(crate) fn holds(line: &str, credential: &Credential<'_>) -> bool {
-    let bytes = line.as_bytes();
-    let mut from = 0;
-    while let Some(offset) = line[from..].find(credential.prefix) {
-        let start = from + offset;
-        let after_boundary =
-            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        let tail_start = start + credential.prefix.len();
-        if after_boundary && undocumented_tail(&bytes[tail_start..], credential) >= credential.tail
-        {
-            return true;
-        }
-        from = tail_start;
-    }
-    false
+    line.match_indices(credential.prefix)
+        .any(|(start, prefix)| {
+            let (before, rest) = line.split_at_checked(start).unwrap_or_default();
+            let joined = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            let tail = rest.as_bytes().get(prefix.len()..).unwrap_or_default();
+            !before.bytes().next_back().is_some_and(joined)
+                && undocumented_tail(tail, credential) >= credential.tail
+        })
 }
 
 /// The length of the credential's tail at the start of `bytes`; 0 for a tail a vendor documents.
@@ -218,7 +182,7 @@ fn undocumented_tail(bytes: &[u8], credential: &Credential<'_>) -> usize {
         .count();
     let documented = DOCUMENTED
         .iter()
-        .any(|example| &bytes[..tail] == example.as_bytes());
+        .any(|example| bytes.get(..tail) == Some(example.as_bytes()));
     if documented { 0 } else { tail }
 }
 
@@ -243,6 +207,17 @@ mod tests {
         format!("AKIA{}", "A1B2C3D4E5F6G7H8")
     }
 
+    /// Where each finding is: its file, its line, and its rule.
+    fn placed(found: &[Finding]) -> Vec<(&str, Option<u32>, Option<&str>)> {
+        found
+            .iter()
+            .map(|f| (f.file.as_str(), f.line, f.item.as_deref()))
+            .collect()
+    }
+
+    const TRACKED_TARGET: &str = "target: git tracks 2 file(s) under the directory cargo builds \
+                                  into: `git rm -r --cached target` and ignore it";
+
     fn tracked_paths(list: &[&str]) -> Vec<String> {
         list.iter().map(|path| (*path).to_string()).collect()
     }
@@ -257,10 +232,6 @@ mod tests {
             vcs: crate::project::vcs::live_holder(root),
             ..Ctx::at(root)
         }
-    }
-
-    fn rendered(findings: &[Finding]) -> Vec<String> {
-        findings.iter().map(Finding::render).collect()
     }
 
     /// Whether the test's files are on disk.
@@ -287,7 +258,7 @@ mod tests {
     fn a_private_key_committed_to_the_tree_is_reported() {
         let found = faults(&tracked_paths(&["certs/server.pem"]), &|_| None);
         assert_eq!(
-            rendered(&found),
+            Finding::rendered(&found),
             vec![
                 "certs/server.pem: tracked, and the name marks it as secret-bearing: \
                  `git rm --cached` it, rotate what it holds, and ignore the name"
@@ -360,7 +331,8 @@ mod tests {
             found.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(),
             [".env"]
         );
-        assert!(!found[0].message.contains(&aws_key()), "{found:?}");
+        let message = &found.first().unwrap().message;
+        assert!(!message.contains(&aws_key()), "{found:?}");
     }
 
     #[test]
@@ -368,7 +340,7 @@ mod tests {
         let text = format!("key = \"{}\"\n", aws_key());
         let found = faults(&tracked_paths(&[".env", "deploy/aws.toml"]), &reads(&text));
         assert_eq!(
-            rendered(&found),
+            Finding::rendered(&found),
             vec![
                 ".env: tracked, and the name marks it as secret-bearing: \
                  `git rm --cached` it, rotate what it holds, and ignore the name",
@@ -383,7 +355,7 @@ mod tests {
         let text = format!("region = \"eu-west-1\"\nkey = \"{}\"\n", aws_key());
         let found = faults(&tracked_paths(&["deploy/aws.toml"]), &reads(&text));
         assert_eq!(
-            rendered(&found),
+            Finding::rendered(&found),
             vec![
                 "deploy/aws.toml:2: AWS access key id: a credential literal: \
                  remove it and rotate the key"
@@ -395,8 +367,9 @@ mod tests {
     fn the_finding_names_the_pattern_and_never_the_value() {
         let text = format!("key = \"{}\"\n", aws_key());
         let found = faults(&tracked_paths(&["deploy/aws.toml"]), &reads(&text));
-        assert_eq!(found[0].item.as_deref(), Some("AWS access key id"));
-        assert!(!found[0].render().contains(&aws_key()), "{found:?}");
+        let finding = found.first().unwrap();
+        assert_eq!(finding.item.as_deref(), Some("AWS access key id"));
+        assert!(!finding.render().contains(&aws_key()), "{found:?}");
     }
 
     #[test]
@@ -515,13 +488,7 @@ mod tests {
             &tracked_paths(&["target/debug/chock", "target/debug/chock.d", "src/lib.rs"]),
             &|_| None,
         );
-        assert_eq!(
-            rendered(&found),
-            vec![
-                "target: git tracks 2 file(s) under the directory cargo builds into: \
-                 `git rm -r --cached target` and ignore it"
-            ]
-        );
+        assert_eq!(Finding::rendered(&found), [TRACKED_TARGET]);
     }
 
     #[test]
@@ -531,23 +498,14 @@ mod tests {
             unread(&paths, OnDisk::Missing, crate::project::vcs::Kind::Git),
             vec![]
         );
-        assert_eq!(
-            rendered(&unread(
-                &paths,
-                OnDisk::Present,
-                crate::project::vcs::Kind::Git
-            )),
-            vec![
-                "target: git tracks 2 file(s) under the directory cargo builds into: \
-                 `git rm -r --cached target` and ignore it"
-            ]
-        );
+        let present = unread(&paths, OnDisk::Present, crate::project::vcs::Kind::Git);
+        assert_eq!(Finding::rendered(&present), [TRACKED_TARGET]);
     }
 
     #[test]
     fn the_command_a_finding_names_is_the_one_holding_this_tree() {
         let paths = tracked_paths(&["target/debug/a"]);
-        let said = rendered(&unread(
+        let said = Finding::rendered(&unread(
             &paths,
             OnDisk::Present,
             crate::project::vcs::Kind::Outpost,
@@ -564,7 +522,7 @@ mod tests {
     #[test]
     fn a_secret_file_finding_names_the_command_of_the_system_holding_the_tree() {
         let held = crate::project::vcs::Kind::Outpost;
-        let said = rendered(&unread(&tracked_paths(&[".env"]), OnDisk::Present, held));
+        let said = Finding::rendered(&unread(&tracked_paths(&[".env"]), OnDisk::Present, held));
         let fix = "copy it out, then `outpost rm` it, rotate what it holds, and ignore the name";
         let want = format!(".env: tracked, and the name marks it as secret-bearing: {fix}");
         assert_eq!(said, [want]);
@@ -587,7 +545,7 @@ mod tests {
         let text = format!("//registry.npmjs.org/:_authToken=npm_{}\n", "a1".repeat(18));
         let found = faults(&tracked_paths(&[".npmrc", "web/.pypirc"]), &reads(&text));
         assert_eq!(
-            rendered(&found),
+            Finding::rendered(&found),
             [
                 ".npmrc:1: npm access token: a credential literal: remove it and rotate the key",
                 "web/.pypirc:1: npm access token: a credential literal: remove it and rotate the key"
@@ -599,10 +557,7 @@ mod tests {
     fn a_hidden_character_is_reported_in_any_tracked_file_but_test_material() {
         let paths = tracked_paths(&["tests/bidi.rs", "src/lib.rs", "AGENTS.md"]);
         let found = faults(&paths, &reads("ok\nlet a\u{202E} = 1;\n"));
-        let at: Vec<_> = found
-            .iter()
-            .map(|f| (f.file.as_str(), f.line, f.item.as_deref()))
-            .collect();
+        let at = placed(&found);
         assert_eq!(
             at,
             [
@@ -619,10 +574,7 @@ mod tests {
             &tracked_paths(&[".gitmodules", "docs/.gitmodules"]),
             &reads(text),
         );
-        let at: Vec<_> = found
-            .iter()
-            .map(|f| (f.file.as_str(), f.line, f.item.as_deref()))
-            .collect();
+        let at = placed(&found);
         assert_eq!(at, [(".gitmodules", Some(2), Some(git::MODULES))]);
     }
 
@@ -798,15 +750,13 @@ mod tests {
             present: &|_| true,
             link: &|_| None,
         };
-        let said = rendered(&faults_of(&paths, &tree, git, &declared));
+        let said = Finding::rendered(&faults_of(&paths, &tree, git, &declared));
         assert_eq!(
             said,
             ["src/main.rs:1: Acme API key: a credential literal: remove it and rotate the key"]
         );
-        assert_eq!(
-            (declared[0].name(), declared[0].prefix()),
-            ("Acme API key", "acme_")
-        );
+        let first = declared.first().unwrap();
+        assert_eq!((first.name(), first.prefix()), ("Acme API key", "acme_"));
         assert_eq!(faults_of(&paths, &tree, git, &[]), []);
     }
 

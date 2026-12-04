@@ -8,17 +8,17 @@ use quote::ToTokens;
 use syn::visit::Visit;
 
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 /// The `dead` gate: private functions that nothing in the tree names.
-pub const GATE: Gate = Gate {
-    name: "dead",
-    about: "a function defined in this crate that nothing in it names",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("dead-v1")),
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "dead",
+    Group::OptIn,
+    Kind::Binary(check),
+    "a function defined in this crate that nothing in it names",
+)
+.reading(Reads::tree("dead-v1"));
 
 fn check(ctx: &Ctx) -> Result<Outcome, String> {
     let (defined, named) = read_tree(ctx)?;
@@ -26,10 +26,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
         return Err("no function was found, so nothing was measured".to_string());
     }
     let findings = unreached(&defined, &named);
-    if findings.is_empty() {
-        return Ok(Outcome::passed());
-    }
-    Ok(Outcome::failed(findings))
+    Ok(Outcome::of(findings))
 }
 
 /// A definition is unreached when the tree names it no more often than it is defined, since each
@@ -79,7 +76,8 @@ type Defined = BTreeMap<String, Vec<(Rc<str>, u32)>>;
 
 fn tally(into: &mut BTreeMap<String, u64>, from: BTreeMap<String, u64>) {
     for (name, count) in from {
-        *into.entry(name).or_default() += count;
+        let total = into.entry(name).or_default();
+        *total = total.saturating_add(count);
     }
 }
 
@@ -134,7 +132,8 @@ fn idents(stream: proc_macro2::TokenStream, into: &mut BTreeMap<String, u64>) {
         if let TokenTree::Group(group) = tree {
             idents(group.stream(), into);
         } else if let Some(name) = named(&tree) {
-            *into.entry(name).or_default() += 1;
+            let total = into.entry(name).or_default();
+            *total = total.saturating_add(1);
         }
     }
 }
@@ -408,42 +407,71 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_name_mentioned_in_both_a_source_and_a_test_file_is_counted_once_for_each() {
-        let ctx = Held::tree(
-            "dead-names-summed",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn helper() {}\n"),
-                ("src/lib_tests.rs", "fn t() { helper(); }\n"),
-            ],
+    fn a_name_is_counted_once_for_each_mention_in_a_source_or_a_test_file() {
+        type Reads = fn(&Ctx) -> Result<BTreeMap<String, u64>, String>;
+        type Case<'a> = (
+            &'a str,
+            Reads,
+            Vec<(&'a str, &'a str)>,
+            &'a [(&'a str, u64)],
         );
-        let named = names_in_tree(&ctx).unwrap();
-        assert_eq!(named.get("helper"), Some(&2));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_name_only_a_source_file_mentions_is_counted_from_that_file_alone() {
-        let ctx = Held::tree(
-            "dead-names-source-only",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn helper() {}\nfn caller() { helper(); }\n"),
-            ],
-        );
-        let named = names_in_tree(&ctx).unwrap();
-        assert_eq!(named.get("helper"), Some(&2));
-        assert_eq!(named.get("caller"), Some(&1));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_with_no_source_at_all_mentions_nothing() {
-        let ctx = Held::tree(
-            "dead-names-empty",
-            &[("Cargo.toml", "[package]\nname = \"p\"\n")],
-        );
-        assert_eq!(names_in_tree(&ctx).unwrap(), BTreeMap::new());
+        let tests: Reads = |ctx| names_in_test_files(&ctx.root);
+        let manifest = ("Cargo.toml", "[package]\nname = \"p\"\n");
+        let cases: [Case<'_>; 5] = [
+            (
+                "dead-names-summed",
+                names_in_tree,
+                vec![
+                    manifest,
+                    ("src/lib.rs", "fn helper() {}\n"),
+                    ("src/lib_tests.rs", "fn t() { helper(); }\n"),
+                ],
+                &[("helper", 2), ("t", 1)],
+            ),
+            (
+                "dead-names-source-only",
+                names_in_tree,
+                vec![
+                    manifest,
+                    ("src/lib.rs", "fn helper() {}\nfn caller() { helper(); }\n"),
+                ],
+                &[("caller", 1), ("helper", 2)],
+            ),
+            ("dead-names-empty", names_in_tree, vec![manifest], &[]),
+            // A test file that does not parse is stepped over rather than ending the read.
+            (
+                "dead-unparsable-tests",
+                tests,
+                vec![
+                    manifest,
+                    ("src/a_tests.rs", "fn broken( {\n"),
+                    ("src/z_tests.rs", "fn t() { used(); }\n"),
+                ],
+                &[("t", 1), ("used", 1)],
+            ),
+            // A helper called only from a sibling test file is reached.
+            (
+                "dead-sibling-tests",
+                tests,
+                vec![
+                    manifest,
+                    ("src/lib.rs", "fn helper() {}\nfn used() { helper(); }\n"),
+                    ("src/lib_tests.rs", "fn t() { used(); }\n"),
+                ],
+                &[("t", 1), ("used", 1)],
+            ),
+        ];
+        for (name, reads, files, expected) in cases {
+            let named = reads(&Held::tree(name, &files)).unwrap();
+            let counts: Vec<(&str, u64)> = (named.iter())
+                .filter(|(key, _)| *key != "fn")
+                .map(|(key, n)| (key.as_str(), *n))
+                .collect();
+            assert_eq!(
+                counts, expected,
+                "every name but the keyword `fn`, in {name}"
+            );
+        }
     }
 
     #[test]
@@ -466,56 +494,42 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_gate_passes_a_function_only_a_sibling_test_file_calls() {
-        let ctx = Held::tree(
-            "dead-gate-sibling",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn helper() {}\nfn main() {}\n"),
-                ("src/lib_tests.rs", "fn t() { helper(); }\n"),
-            ],
-        );
-        assert_eq!(check(&ctx).unwrap(), crate::run::Outcome::passed());
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_gate_reports_a_function_no_sibling_names_and_passes_one_that_is_called() {
-        let ctx = Held::tree(
-            "dead-gate",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                (
+    fn the_gate_reports_each_function_nothing_names_and_passes_every_other() {
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a [&'a str]);
+        let cases: [Case<'_>; 3] = [
+            (
+                "dead-gate-sibling",
+                vec![
+                    ("src/lib.rs", "fn helper() {}\nfn main() {}\n"),
+                    ("src/lib_tests.rs", "fn t() { helper(); }\n"),
+                ],
+                &[],
+            ),
+            (
+                "dead-gate",
+                vec![(
                     "src/lib.rs",
                     "fn helper() {}\nfn used() {}\nfn caller() { used(); }\nfn main() { caller(); }\n",
-                ),
-            ],
-        );
-        let Ok(Outcome {
-            passed, findings, ..
-        }) = check(&ctx)
-        else {
-            panic!("the gate could not run over a tree it should read")
-        };
-        assert!(!passed);
-        let rendered: Vec<String> = findings.iter().map(Finding::render).collect();
-        assert_eq!(
-            rendered,
-            ["src/lib.rs:1: helper: nothing in this crate names this function"]
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_gate_passes_a_crate_that_names_everything_it_defines() {
-        let ctx = Held::tree(
-            "dead-gate-clean",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn used() {}\nfn main() { used(); }\n"),
-            ],
-        );
-        assert!(check(&ctx).unwrap().passed);
+                )],
+                &["src/lib.rs:1: helper: nothing in this crate names this function"],
+            ),
+            (
+                "dead-gate-clean",
+                vec![("src/lib.rs", "fn used() {}\nfn main() { used(); }\n")],
+                &[],
+            ),
+        ];
+        for (name, mut files, dead) in cases {
+            files.push(("Cargo.toml", "[package]\nname = \"p\"\n"));
+            let outcome = check(&Held::tree(name, &files)).unwrap();
+            let rendered: Vec<String> = outcome.findings.iter().map(Finding::render).collect();
+            assert_eq!(rendered, dead, "{name}");
+            let verdict = match dead {
+                [] => Outcome::passed(),
+                [..] => Outcome::failed(outcome.findings.clone()),
+            };
+            assert_eq!(outcome, verdict, "{name}");
+        }
     }
 
     /// An empty tree measured nothing, which is not the same as nothing being dead.
@@ -607,74 +621,42 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_test_file_that_does_not_parse_is_stepped_over_rather_than_ending_the_read() {
-        let dir = crate_p("dead-unparsable-tests");
-        std::fs::write(dir.join("src/a_tests.rs"), "fn broken( {\n").unwrap();
-        std::fs::write(dir.join("src/z_tests.rs"), "fn t() { used(); }\n").unwrap();
-        let named = names_in_test_files(&dir).unwrap();
-        assert_eq!(named.get("used"), Some(&1));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_helper_called_only_from_a_sibling_test_file_is_reached() {
-        let dir = crate_p("dead-sibling-tests");
-        std::fs::write(
-            dir.join("src/lib.rs"),
-            "fn helper() {}\nfn used() { helper(); }\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("src/lib_tests.rs"), "fn t() { used(); }\n").unwrap();
-        let named = names_in_test_files(&dir).unwrap();
-        assert_eq!(named.get("used"), Some(&1));
-    }
-
-    #[test]
-    fn a_private_function_is_a_definition_this_gate_judges() {
-        assert_eq!(defined("fn f() {}\n"), ["f"]);
-    }
-
-    #[test]
-    fn a_public_function_is_somebody_elses_to_call_and_is_not_judged() {
-        assert_eq!(defined("pub fn f() {}\n"), Vec::<String>::new());
-        assert_eq!(defined("pub(crate) fn f() {}\n"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_private_function_inside_a_public_module_is_still_reachable_from_outside() {
-        assert_eq!(
-            defined("pub mod m {\n    fn f() {}\n}\n"),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_private_module_hides_nothing_and_its_end_restores_the_outer_scope() {
-        assert_eq!(
-            defined("mod m {\n    fn f() {}\n}\nfn g() {}\n"),
-            vec!["f".to_string(), "g".to_string()]
-        );
-        assert_eq!(
-            defined("pub mod m {\n    fn f() {}\n}\nfn g() {}\n"),
-            vec!["g".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_trait_method_is_reached_through_the_trait_and_is_not_judged() {
-        assert_eq!(
-            defined("struct S;\nimpl Iterator for S {\n    fn next(&mut self) {}\n}\n"),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn an_inherent_method_is_judged() {
-        assert_eq!(
-            defined("struct S;\nimpl S {\n    fn f(&self) {}\n}\n"),
-            ["f"]
-        );
+    fn only_a_private_function_nothing_outside_the_crate_reaches_is_judged() {
+        let cases: [(&str, &[&str]); 17] = [
+            ("fn f() {}\n", &["f"]),
+            // A public function is somebody else's to call.
+            ("pub fn f() {}\n", &[]),
+            ("pub(crate) fn f() {}\n", &[]),
+            ("pub mod m {\n    fn f() {}\n}\n", &[]),
+            // A private module hides nothing, and its end restores the outer scope.
+            ("mod m {\n    fn f() {}\n}\nfn g() {}\n", &["f", "g"]),
+            ("pub mod m {\n    fn f() {}\n}\nfn g() {}\n", &["g"]),
+            // A trait method is reached through the trait; an inherent method is judged.
+            (
+                "struct S;\nimpl Iterator for S {\n    fn next(&mut self) {}\n}\n",
+                &[],
+            ),
+            ("struct S;\nimpl S {\n    fn f(&self) {}\n}\n", &["f"]),
+            ("#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n", &[]),
+            // Something outside the crate calls each of these.
+            ("fn main() {}\n", &[]),
+            ("#[no_mangle]\nfn hook() {}\n", &[]),
+            ("#[tokio::test]\nfn t() {}\n", &[]),
+            ("#[kani::proof]\nfn p() {}\n", &[]),
+            ("#[proc_macro_derive(D)]\nfn d() {}\n", &[]),
+            // The author told rustc the function is uncalled.
+            ("#[expect(dead_code)]\nfn probe() {}\n", &[]),
+            ("#[allow(dead_code, unused)]\nfn probe() {}\n", &[]),
+            ("#[allow(unused_mut)]\nfn probe() {}\n", &["probe"]),
+        ];
+        for (src, expected) in cases {
+            assert_eq!(defined(src), expected, "{src}");
+        }
+        // Edition 2024 wraps an exported symbol's attribute in `unsafe(..)`.
+        for exported in ["no_mangle", "export_name = \"hook\""] {
+            let src = format!("#[unsafe({exported})]\nunsafe extern \"system\" fn hook() {{}}\n");
+            assert_eq!(defined(&src), Vec::<String>::new(), "{exported}");
+        }
     }
 
     #[test]
@@ -740,38 +722,10 @@ mod tests {
     }
 
     #[test]
-    fn a_function_inside_a_test_module_is_the_harness_and_is_not_judged() {
-        assert_eq!(
-            defined("#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n"),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
     fn a_name_is_counted_everywhere_it_appears_including_inside_a_macro() {
         let found = read("fn f() {}\nfn g() { println!(\"{}\", f()); }\n").unwrap();
         assert_eq!(found.named.get("f"), Some(&2));
         assert_eq!(found.named.get("g"), Some(&1));
-    }
-
-    #[test]
-    fn a_function_something_outside_the_crate_calls_is_not_judged() {
-        assert_eq!(defined("fn main() {}\n"), Vec::<String>::new());
-        assert_eq!(
-            defined("#[no_mangle]\nfn hook() {}\n"),
-            Vec::<String>::new()
-        );
-        // Edition 2024 wraps an exported symbol's attribute in `unsafe(..)`.
-        for exported in ["no_mangle", "export_name = \"hook\""] {
-            let src = format!("#[unsafe({exported})]\nunsafe extern \"system\" fn hook() {{}}\n");
-            assert_eq!(defined(&src), Vec::<String>::new(), "{exported}");
-        }
-        assert_eq!(defined("#[tokio::test]\nfn t() {}\n"), Vec::<String>::new());
-        assert_eq!(defined("#[kani::proof]\nfn p() {}\n"), Vec::<String>::new());
-        assert_eq!(
-            defined("#[proc_macro_derive(D)]\nfn d() {}\n"),
-            Vec::<String>::new()
-        );
     }
 
     #[test]
@@ -790,19 +744,6 @@ mod tests {
         assert_eq!(quoted_name("\"not a name\""), None);
         assert_eq!(quoted_name("\"9lives\""), None);
         assert_eq!(quoted_name("42"), None);
-    }
-
-    #[test]
-    fn a_function_the_author_told_rustc_is_uncalled_is_not_reported() {
-        assert_eq!(
-            defined("#[expect(dead_code)]\nfn probe() {}\n"),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            defined("#[allow(dead_code, unused)]\nfn probe() {}\n"),
-            Vec::<String>::new()
-        );
-        assert_eq!(defined("#[allow(unused_mut)]\nfn probe() {}\n"), ["probe"]);
     }
 
     #[test]

@@ -13,13 +13,15 @@ pub(super) fn escapes(text: &str) -> Vec<(&'static str, usize)> {
     let Ok(lexed) = Lexed::new(text) else {
         return Vec::new();
     };
-    // The escape that the name at token `i` starts. `kani::assume` is Kani's, in a Verus file too.
-    let escape = |i: usize| {
-        let name = lexed.ident(i);
-        let called = lexed.opens(i + 1, '(');
-        let kani = i
+    // The escape that the name at token `index` starts. `kani::assume` is Kani's, in a Verus file
+    // too.
+    let escape = |index: usize| {
+        let name = lexed.ident(index);
+        let next = |by: usize| index.saturating_add(by);
+        let called = lexed.opens(next(1), '(');
+        let kani = index
             .checked_sub(3)
-            .is_some_and(|at| lexed.ident(at) == "kani" && pathed(&lexed, at + 1));
+            .is_some_and(|at| lexed.ident(at) == "kani" && pathed(&lexed, at.saturating_add(1)));
         match name {
             "assume" if called && kani => Some("kani::assume"),
             _ if !verus => None,
@@ -29,22 +31,22 @@ pub(super) fn escapes(text: &str) -> Vec<(&'static str, usize)> {
             // `verifier::external_body`, and the older `verifier(external_body)`.
             "verifier" => {
                 let external = |at: usize| lexed.ident(at).starts_with("external");
-                let path = pathed(&lexed, i + 1) && external(i + 3);
-                let args = called && external(i + 2);
+                let path = pathed(&lexed, next(1)) && external(next(3));
+                let args = called && external(next(2));
                 (path || args).then_some("verifier::external")
             }
             _ => None,
         }
     };
-    let places = lexed.toks.iter().enumerate();
+    let places = (0..).zip(&lexed.line);
     places
-        .filter_map(|(i, _)| Some((escape(i)?, lexed.line[i])))
+        .filter_map(|(index, line)| Some((escape(index)?, *line)))
         .collect()
 }
 
 /// Whether tokens `at` and `at + 1` are the `::` of a path.
 fn pathed(lexed: &Lexed, at: usize) -> bool {
-    lexed.is_punct(at, ':') && lexed.is_punct(at + 1, ':')
+    lexed.is_punct(at, ':') && lexed.is_punct(at.saturating_add(1), ':')
 }
 
 #[cfg(test)]

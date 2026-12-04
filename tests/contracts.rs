@@ -9,7 +9,7 @@
 #[path = "../src/testdir/scratch.rs"]
 mod scratch_guard;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chock::run::baseline::{Baseline, Series};
 use chock::run::report::{GateReport, Verdict};
@@ -19,21 +19,13 @@ use scratch_guard::Scratch;
 /// A scratch crate under `target/test-scratch/`, with its own `[workspace]` so cargo does not
 /// treat it as part of chock.
 fn scratch_crate(name: &str, manifest_tail: &str, files: &[(&str, &str)]) -> Scratch {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-scratch")
-        .join(format!("{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch_guard::root().join(format!("{name}-{}", std::process::id()));
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n{manifest_tail}"
     );
     let mut written = vec![("Cargo.toml", manifest.as_str())];
     written.extend_from_slice(files);
-    for (path, text) in written {
-        let path = dir.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-    Scratch(dir)
+    scratch_guard::holding(dir, &written)
 }
 
 /// Judged against an empty record, so every item the tool reports comes back as a finding.
@@ -59,56 +51,52 @@ fn found(report: &GateReport) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Each tool on a crate it must trip on, with the one file and item it names. cargo-sort names
+/// the directory it read, not the package, so its item is `None` here.
 #[test]
-#[ignore = "runs the installed cargo-sort"]
-fn cargo_sort_still_names_the_package_whose_dependencies_are_out_of_order() {
-    let dir = scratch_crate(
-        "contract-sort",
-        "\n[dependencies]\nzeta = \"1\"\nalpha = \"1\"\n",
-        &[("src/lib.rs", "")],
-    );
-    let report = judged(&chock::gates::tools::SORT, &dir);
-    // cargo-sort names the directory it read, not the package.
-    let named = dir.file_name().unwrap().to_string_lossy().to_string();
-    assert_eq!(
-        (report.verdict, found(&report)),
-        (Verdict::Tripped, vec![(String::new(), named)]),
-        "{report:?}"
-    );
-}
-
-#[test]
-#[ignore = "runs the installed typos"]
-fn typos_still_names_the_file_a_misspelling_is_in() {
+#[ignore = "runs the installed cargo-sort, typos and cargo-machete"]
+fn each_tool_still_names_the_file_and_the_item_it_trips_on() {
     // Assembled so the misspelling is never in this file's own text.
     let word = format!("{}h", "te");
     let text = format!("// {word} answer\n");
-    let dir = scratch_crate("contract-typos", "", &[("src/lib.rs", text.as_str())]);
-    let report = judged(&chock::gates::tools::TYPOS, &dir);
-    assert_eq!(
-        (report.verdict, found(&report)),
-        (Verdict::Tripped, vec![("src/lib.rs".to_string(), word)]),
-        "{report:?}"
-    );
-}
-
-#[test]
-#[ignore = "runs the installed cargo-machete"]
-fn cargo_machete_still_names_a_dependency_nothing_uses() {
-    let dir = scratch_crate(
-        "contract-machete",
-        "\n[dependencies]\nserde = \"1\"\n",
-        &[("src/lib.rs", "pub fn f() {}\n")],
-    );
-    let report = judged(&chock::gates::tools::UNUSED, &dir);
-    assert_eq!(
-        (report.verdict, found(&report)),
+    let unsorted = "\n[dependencies]\nzeta = \"1\"\nalpha = \"1\"\n";
+    let unused = "\n[dependencies]\nserde = \"1\"\n";
+    for (gate, name, tail, lib, file, item) in [
         (
-            Verdict::Tripped,
-            vec![("Cargo.toml".to_string(), "serde".to_string())]
+            &chock::gates::tools::SORT,
+            "contract-sort",
+            unsorted,
+            "",
+            "",
+            None,
         ),
-        "{report:?}"
-    );
+        (
+            &chock::gates::tools::TYPOS,
+            "contract-typos",
+            "",
+            text.as_str(),
+            "src/lib.rs",
+            Some(word.as_str()),
+        ),
+        (
+            &chock::gates::tools::UNUSED,
+            "contract-machete",
+            unused,
+            "pub fn f() {}\n",
+            "Cargo.toml",
+            Some("serde"),
+        ),
+    ] {
+        let dir = scratch_crate(name, tail, &[("src/lib.rs", lib)]);
+        let report = judged(gate, &dir);
+        let named = dir.file_name().unwrap().to_string_lossy().to_string();
+        let item = item.map_or(named, str::to_string);
+        assert_eq!(
+            (report.verdict, found(&report)),
+            (Verdict::Tripped, vec![(file.to_string(), item)]),
+            "{name}: {report:?}"
+        );
+    }
 }
 
 /// `x * 2` and `x + 2` agree at 2, so the one test cannot kill that mutation.
@@ -149,7 +137,7 @@ fn cargo_crap_still_reports_a_regression_the_crap_gate_can_name() {
     ];
     let out = chock::exec::run("cargo", &args, &dir).unwrap();
     let mut record: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
-    let entries = record["entries"].as_array_mut().unwrap();
+    let entries = (record.get_mut("entries").unwrap()).as_array_mut().unwrap();
     assert!(
         entries
             .iter()
@@ -161,23 +149,16 @@ fn cargo_crap_still_reports_a_regression_the_crap_gate_can_name() {
         entry["crap"] = serde_json::json!(0.5);
     }
     let held = chock::run::baseline::relativize(&record.to_string(), &dir);
-    let path = dir.join(chock::gates::coverage::crap::baseline());
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, held).unwrap();
+    scratch_guard::put(&dir, &chock::gates::coverage::crap::baseline(), &held);
     let report = run_one(&chock::gates::coverage::crap::GATE, &ctx);
     assert_eq!(report.verdict, Verdict::Tripped, "{report:?}");
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|finding| finding.render().contains("branchy")),
-        "{report:?}"
-    );
-    assert!(
-        !report
-            .findings
-            .iter()
-            .any(|finding| finding.render().contains("build.rs")),
-        "{report:?}"
-    );
+    let rendered: Vec<String> = report
+        .findings
+        .iter()
+        .map(chock::run::report::Finding::render)
+        .collect();
+    for (name, scored) in [("branchy", true), ("build.rs", false)] {
+        let named = rendered.iter().any(|line| line.contains(name));
+        assert_eq!(named, scored, "{name}: {report:?}");
+    }
 }

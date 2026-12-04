@@ -156,19 +156,12 @@ fn about(kinds: Kinds<'_>) -> Result<About, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::samples::lines;
     use super::*;
 
     fn read(words: &str) -> Result<Asked<'_>, String> {
         let words: Vec<&str> = words.split_whitespace().collect();
         Asked::read(&words)
-    }
-
-    fn lines(file: &str, first: u32, last: u32) -> Lines {
-        Lines {
-            file: file.to_string(),
-            first,
-            last,
-        }
     }
 
     #[test]

@@ -84,7 +84,12 @@ pub fn pretend_outpost_holds(root: &Path) {
 /// Runs `outpost hooks trust`. Outpost runs a declared hook only once its file's hash is trusted,
 /// and an edit untrusts it.
 pub fn trust_declared_hooks(root: &Path) -> bool {
-    exec::run("outpost", &["hooks", "trust"], root).is_ok_and(|out| out.success())
+    succeeds("outpost", &["hooks", "trust"], root)
+}
+
+/// Whether `program` ran in `root` and exited 0.
+fn succeeds(program: &str, args: &[&str], root: &Path) -> bool {
+    exec::run(program, args, root).is_ok_and(|out| out.success())
 }
 
 /// What outpost makes of the declared hooks: `absent`, `untrusted`, `trusted` or `changed`, or
@@ -113,17 +118,46 @@ pub const MAX_TRACKED: usize = 50_000;
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn tracked(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
+    by_holder(
+        held,
+        "no repository here, so nothing says which files are tracked",
+        || read_git(&exec::tool(root, "git", &["ls-files", "-z"])?),
+        || read_outpost(&exec::tool(root, "outpost", &["tree", "--json"])?),
+    )
+}
+
+/// The answer of git or Outpost, whichever holds the tree; `none` where neither does.
+fn by_holder<T>(
+    held: Option<Kind>,
+    none: &str,
+    git: impl FnOnce() -> Result<T, String>,
+    outpost: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     match held {
-        None => Err("no repository here, so nothing says which files are tracked".to_string()),
-        Some(Kind::Git) => {
-            let out = exec::run("git", &["ls-files", "-z"], root).map_err(|e| e.to_string())?;
-            read_git(&out)
-        }
-        Some(Kind::Outpost) => {
-            let out = exec::run("outpost", &["tree", "--json"], root).map_err(|e| e.to_string())?;
-            read_outpost(&out)
-        }
+        None => Err(none.to_string()),
+        Some(Kind::Git) => git(),
+        Some(Kind::Outpost) => outpost(),
     }
+}
+
+/// `out` where its tool succeeded; else `what`, with the reason it failed.
+fn answered<'a>(out: &'a exec::Output, what: &str) -> Result<&'a exec::Output, String> {
+    if out.success() {
+        Ok(out)
+    } else {
+        Err(reason(what, out))
+    }
+}
+
+/// The paths a git command prints with `-z`, which ends each with a NUL.
+fn nul_paths(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\0').filter(|path| !path.is_empty())
+}
+
+/// What git prints where it starts and succeeds.
+fn git_said(root: &Path, args: &[&str]) -> Option<String> {
+    let out = exec::run("git", args, root).ok()?;
+    out.success().then_some(out.stdout)
 }
 
 /// Every path, or an error past `MAX_TRACKED` rather than a silently truncated list.
@@ -140,17 +174,14 @@ fn enumerated<'a>(paths: impl Iterator<Item = &'a str>) -> Result<Vec<String>, S
 
 /// `git ls-files -z`, separated by NUL so a path holding a newline stays one path.
 fn read_git(out: &exec::Output) -> Result<Vec<String>, String> {
-    if !out.success() {
-        return Err(reason("git ls-files read no repository here", out));
-    }
-    enumerated(out.stdout.split('\0').filter(|path| !path.is_empty()))
+    enumerated(nul_paths(
+        &answered(out, "git ls-files read no repository here")?.stdout,
+    ))
 }
 
 /// `outpost tree --json`, which nests a directory's entries under it rather than listing paths.
 fn read_outpost(out: &exec::Output) -> Result<Vec<String>, String> {
-    if !out.success() {
-        return Err(reason("outpost could not read the tree", out));
-    }
+    let out = answered(out, "outpost could not read the tree")?;
     let mut found = serde_json::from_str(&out.stdout)
         .and_then(files_in)
         .map_err(|e| format!("outpost printed a tree chock cannot read: {e}"))?;
@@ -162,13 +193,12 @@ fn read_outpost(out: &exec::Output) -> Result<Vec<String>, String> {
 /// root; an older one nests each directory's entries under it.
 fn files_in(tree: serde_json::Value) -> Result<Vec<String>, serde_json::Error> {
     let mut found = Vec::new();
-    match tree {
-        listed @ serde_json::Value::Array(_) => {
-            let entries: Vec<Listed> = serde_json::from_value(listed)?;
-            let files = entries.into_iter().filter(|entry| entry.kind == "File");
-            found.extend(files.map(|entry| entry.path));
-        }
-        nested => paths(&serde_json::from_value(nested)?, "", &mut found),
+    if tree.is_array() {
+        let entries: Vec<Listed> = serde_json::from_value(tree)?;
+        let files = entries.into_iter().filter(|entry| entry.kind == "File");
+        found.extend(files.map(|entry| entry.path));
+    } else {
+        paths(&serde_json::from_value(tree)?, "", &mut found);
     }
     Ok(found)
 }
@@ -246,15 +276,12 @@ pub fn commits(root: &Path, held: Option<Kind>) -> Result<u64, String> {
 /// The commit count in one named system, so a tree both hold can ask each.
 fn commits_of(root: &Path, kind: Kind) -> Result<u64, String> {
     match kind {
-        Kind::Git => {
-            let out = exec::run("git", &CHANGING, root).map_err(|e| e.to_string())?;
-            read_git_count(&out)
-        }
-        Kind::Outpost => {
-            let out = exec::run("outpost", &["log", "--oneline", "-n", COUNTED], root)
-                .map_err(|e| e.to_string())?;
-            read_outpost_count(&out)
-        }
+        Kind::Git => read_git_count(&exec::tool(root, "git", &CHANGING)?),
+        Kind::Outpost => read_outpost_count(&exec::tool(
+            root,
+            "outpost",
+            &["log", "--oneline", "-n", COUNTED],
+        )?),
     }
 }
 
@@ -271,9 +298,7 @@ pub fn live_holder(root: &Path) -> Option<Kind> {
     match holders(root).as_slice() {
         // Git finds a repository above a project holding none itself, as a nested crate does. Its
         // walk stops at `GIT_CEILING_DIRECTORIES`, which keeps test scratch out of this one.
-        [] => exec::run("git", &["rev-parse", "--show-toplevel"], root)
-            .is_ok_and(|out| out.success())
-            .then_some(Kind::Git),
+        [] => succeeds("git", &["rev-parse", "--show-toplevel"], root).then_some(Kind::Git),
         [only] => Some(*only),
         // Measured rather than preferring one: either system can be the mirror.
         _ => Some(live(
@@ -287,11 +312,8 @@ pub fn live_holder(root: &Path) -> Option<Kind> {
 /// with `/` between its parts; `None` where git finds no repository or the project is at its top.
 #[must_use]
 pub fn enclosing_git(root: &Path) -> Option<(std::path::PathBuf, String)> {
-    let asked = ["rev-parse", "--show-toplevel", "--show-prefix"];
-    let out = exec::run("git", &asked, root)
-        .ok()
-        .filter(exec::Output::success)?;
-    let mut lines = out.stdout.lines();
+    let said = git_said(root, &["rev-parse", "--show-toplevel", "--show-prefix"])?;
+    let mut lines = said.lines();
     let top = std::path::PathBuf::from(lines.next()?);
     let below = lines.next()?.trim_end_matches('/').to_string();
     (!below.is_empty()).then_some((top, below))
@@ -301,10 +323,8 @@ pub fn enclosing_git(root: &Path) -> Option<(std::path::PathBuf, String)> {
 #[must_use]
 pub fn repository_root(root: &Path, held: Option<Kind>) -> Option<std::path::PathBuf> {
     match held? {
-        Kind::Git => exec::run("git", &["rev-parse", "--show-toplevel"], root)
-            .ok()
-            .filter(exec::Output::success)
-            .map(|out| std::path::PathBuf::from(out.stdout.trim())),
+        Kind::Git => git_said(root, &["rev-parse", "--show-toplevel"])
+            .map(|top| std::path::PathBuf::from(top.trim())),
         Kind::Outpost => root
             .ancestors()
             .find(|dir| holds_outpost(dir))
@@ -367,10 +387,9 @@ const COUNTED: &str = "100000";
 /// `git rev-list --count` prints the number and nothing else. A repository holding no commit
 /// has no HEAD and git refuses, rather than answering zero.
 fn read_git_count(out: &exec::Output) -> Result<u64, String> {
-    if !out.success() {
-        return Err(reason("git could not count the commits behind HEAD", out));
-    }
-    let printed = out.stdout.trim();
+    let printed = answered(out, "git could not count the commits behind HEAD")?
+        .stdout
+        .trim();
     printed
         .parse()
         .map_err(|e| format!("git printed a commit count chock cannot read: {printed:?}: {e}"))
@@ -378,9 +397,7 @@ fn read_git_count(out: &exec::Output) -> Result<u64, String> {
 
 /// One line per commit, so the lines are the count; truncated output is an error, not fewer.
 fn read_outpost_count(out: &exec::Output) -> Result<u64, String> {
-    if !out.success() {
-        return Err(reason("outpost could not count this history", out));
-    }
+    let out = answered(out, "outpost could not count this history")?;
     if out.truncated {
         return Err("outpost printed more history than chock keeps; the count is a prefix".into());
     }
@@ -395,11 +412,7 @@ pub fn message_being_composed(root: &Path) -> Option<std::path::PathBuf> {
     if Kind::of(root) != Some(Kind::Git) {
         return None;
     }
-    let out = exec::run("git", &["rev-parse", "--git-path", "COMMIT_EDITMSG"], root).ok()?;
-    if !out.success() {
-        return None;
-    }
-    let path = root.join(out.stdout.trim());
+    let path = root.join(git_said(root, &["rev-parse", "--git-path", "COMMIT_EDITMSG"])?.trim());
     path.is_file().then_some(path)
 }
 
@@ -413,11 +426,11 @@ pub fn commit_index(root: &Path) -> Option<std::path::PathBuf> {
 /// `hook`, read from the top of the work tree as git writes it, where it lies in this repository's
 /// git directory; an index of another repository, such as one a test made, is never used.
 pub(crate) fn commit_index_at(root: &Path, hook: &Path) -> Option<std::path::PathBuf> {
-    let asked = ["rev-parse", "--show-toplevel", "--absolute-git-dir"];
-    let out = exec::run("git", &asked, root)
-        .ok()
-        .filter(exec::Output::success)?;
-    let mut lines = out.stdout.lines();
+    let said = git_said(
+        root,
+        &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+    )?;
+    let mut lines = said.lines();
     let index = Path::new(lines.next()?).join(hook);
     let git_dir = std::fs::canonicalize(lines.next()?).ok()?;
     let held = std::fs::canonicalize(index.parent()?).ok()?;
@@ -481,12 +494,17 @@ impl Staging {
 /// Runs git on `index` where one is given, as a commit's hook must to stage a file.
 #[must_use]
 pub fn git_on(root: &Path, index: Option<&Path>, args: &[&str]) -> bool {
+    on_index(root, index, args).is_some_and(|out| out.success())
+}
+
+/// git's answer on `index` where one is given, else on the index git picks itself.
+fn on_index(root: &Path, index: Option<&Path>, args: &[&str]) -> Option<exec::Output> {
     let named = index.map(|index| index.to_string_lossy().into_owned());
     let env: Vec<(&str, &str)> = named
         .iter()
         .map(|path| ("GIT_INDEX_FILE", path.as_str()))
         .collect();
-    exec::run_env("git", args, root, &env).is_ok_and(|out| out.success())
+    exec::run_env("git", args, root, &env).ok()
 }
 
 /// Each change and each file in the work tree under the root, which a commit's hook measures, that
@@ -539,10 +557,7 @@ fn excludes(root: &Path, own: &[&str]) -> Vec<String> {
 fn listed(root: &Path, args: &[&str]) -> Vec<String> {
     on_commit_index(root, args)
         .filter(exec::Output::success)
-        .map_or_default(|out| {
-            let paths = out.stdout.split('\0').filter(|path| !path.is_empty());
-            paths.map(str::to_string).collect()
-        })
+        .map_or_default(|out| nul_paths(&out.stdout).map(str::to_string).collect())
 }
 
 /// Whether a file git tracks at or below `path` differs between the work tree and the index of
@@ -555,33 +570,30 @@ pub fn unstaged(root: &Path, path: &str) -> bool {
 
 /// git's answer on the index of the commit in progress, or on `.git/index` outside a commit.
 fn on_commit_index(root: &Path, args: &[&str]) -> Option<exec::Output> {
-    let named = commit_index(root).map(|index| index.to_string_lossy().into_owned());
-    let env: Vec<(&str, &str)> = named
-        .iter()
-        .map(|path| ("GIT_INDEX_FILE", path.as_str()))
-        .collect();
-    exec::run_env("git", args, root, &env).ok()
+    on_index(root, commit_index(root).as_deref(), args)
 }
 
 /// Commits not yet on the remote, as (id, message): only those can still be rewritten.
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn unpushed(root: &Path, held: Option<Kind>) -> Result<Vec<(String, String)>, String> {
-    match held {
-        None => Err(NO_REPOSITORY.to_string()),
-        Some(Kind::Git) => {
-            let upstream = exec::run("git", &["rev-parse", "--abbrev-ref", "@{upstream}"], root)
-                .map_err(|e| e.to_string())?;
-            if !upstream.success() {
-                return Ok(Vec::new());
-            }
-            let mut args = vec!["log", "@{upstream}..HEAD", "--format=%H%x00%B%x01"];
-            args.extend(own_paths(root));
-            let out = exec::run("git", &args, root).map_err(|e| e.to_string())?;
-            read_git_log(&out)
-        }
-        Some(Kind::Outpost) => outpost_unpushed(root),
+    by_holder(
+        held,
+        NO_REPOSITORY,
+        || git_unpushed(root),
+        || outpost_unpushed(root),
+    )
+}
+
+/// The commits git holds past the upstream, or none on a branch without one.
+fn git_unpushed(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let upstream = exec::tool(root, "git", &["rev-parse", "--abbrev-ref", "@{upstream}"])?;
+    if !upstream.success() {
+        return Ok(Vec::new());
     }
+    let mut args = vec!["log", "@{upstream}..HEAD", "--format=%H%x00%B%x01"];
+    args.extend(own_paths(root));
+    read_git_log(&exec::tool(root, "git", &args)?)
 }
 
 /// HEAD's commit and its upstream's, the two ends of the commits a push would carry; `none` for one
@@ -595,6 +607,29 @@ pub fn tips(root: &Path) -> Option<String> {
     };
     let git = format!("{} {}", id("HEAD^{commit}")?, id("@{upstream}^{commit}")?);
     outpost_tips(root, git)
+}
+
+/// Whether each line git gives the pre-push hook deletes a ref or names a commit `remote` holds;
+/// no line, or one git cannot answer, publishes something, so the gates run.
+#[must_use]
+pub fn publishes_nothing(root: &Path, remote: &str, pushed: &str) -> bool {
+    let mut refs = pushed.lines().peekable();
+    !remote.is_empty() && refs.peek().is_some() && refs.all(|line| held_by(root, remote, line))
+}
+
+/// Whether one pushed ref, `<ref> <id> <remote ref> <remote id>`, carries no commit that the
+/// remote's tip or the tracking refs of `remote` lack.
+fn held_by(root: &Path, remote: &str, line: &str) -> bool {
+    let unset = |id: &str| !id.is_empty() && id.bytes().all(|digit| digit == b'0');
+    let [_, ours, _, theirs] = line.split(' ').collect::<Vec<_>>()[..] else {
+        return false;
+    };
+    let commit = format!("{ours}^{{commit}}");
+    let tracked = format!("--remotes={remote}");
+    let mut args = vec!["rev-list", "-n", "1", &commit, "--not", &tracked];
+    args.extend((!unset(theirs)).then_some(theirs));
+    let none_new = |out: exec::Output| out.success() && out.stdout.trim().is_empty();
+    unset(ours) || exec::run("git", &args, root).is_ok_and(none_new)
 }
 
 /// Outpost's own head and its remote's tip, joined to `git`; `git` alone where Outpost holds none.
@@ -620,12 +655,11 @@ fn outpost_tip(out: &exec::Output) -> Option<String> {
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn changed(root: &Path, held: Option<Kind>, host: Host) -> Result<Vec<String>, String> {
-    match held {
-        None => Err(NO_REPOSITORY.to_string()),
-        Some(Kind::Git) if host == Host::Ci => git_committed(root),
-        Some(Kind::Git) => git_local(root),
-        Some(Kind::Outpost) => outpost_changed(root),
-    }
+    let git = || match host {
+        Host::Ci => git_committed(root),
+        Host::Local => git_local(root),
+    };
+    by_holder(held, NO_REPOSITORY, git, || outpost_changed(root))
 }
 
 /// The files the repository holds that differ from its last commit, relative to the root: edited,
@@ -633,11 +667,12 @@ pub fn changed(root: &Path, held: Option<Kind>, host: Host) -> Result<Vec<String
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn dirty(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
-    let differ = match held {
-        None => return Err(NO_REPOSITORY.to_string()),
-        Some(Kind::Git) => git_diff(root, &["HEAD"])?,
-        Some(Kind::Outpost) => outpost_diff(root, None)?,
-    };
+    let differ = by_holder(
+        held,
+        NO_REPOSITORY,
+        || git_diff(root, &["HEAD"]),
+        || outpost_diff(root, None),
+    )?;
     let holds: std::collections::HashSet<String> = tracked(root, held)?.into_iter().collect();
     Ok(differ
         .into_iter()
@@ -650,11 +685,12 @@ pub fn dirty(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn untracked(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
-    match held {
-        None => Err(NO_REPOSITORY.to_string()),
-        Some(Kind::Git) => git_untracked(root),
-        Some(Kind::Outpost) => Ok(Vec::new()),
-    }
+    by_holder(
+        held,
+        NO_REPOSITORY,
+        || git_untracked(root),
+        || Ok(Vec::new()),
+    )
 }
 
 /// What the local tree changed since its fork, with each file that git does not track yet.
@@ -673,7 +709,7 @@ fn git_local(root: &Path) -> Result<Vec<String>, String> {
 /// What the commit under test changed. A CI checkout has no upstream, so the commit is compared
 /// with its parent. A repository's first commit has none, and every file it holds is the change.
 fn git_committed(root: &Path) -> Result<Vec<String>, String> {
-    let commit = exec::run("git", &["cat-file", "-p", "HEAD"], root).map_err(|e| e.to_string())?;
+    let commit = exec::tool(root, "git", &["cat-file", "-p", "HEAD"])?;
     if has_parent(&commit.stdout) {
         git_diff(root, &["HEAD^1", "HEAD"])
     } else {
@@ -694,24 +730,18 @@ fn has_parent(commit: &str) -> bool {
 fn git_diff(root: &Path, revisions: &[&str]) -> Result<Vec<String>, String> {
     let mut args = vec!["diff", "--name-only", "--relative", "-z"];
     args.extend(revisions);
-    read_changed(&exec::run("git", &args, root).map_err(|e| e.to_string())?)
+    read_changed(&exec::tool(root, "git", &args)?)
 }
 
 /// The files under the root that git neither tracks nor ignores.
 fn git_untracked(root: &Path) -> Result<Vec<String>, String> {
     let args = ["ls-files", "--others", "--exclude-standard", "-z"];
-    read_untracked(&exec::run("git", &args, root).map_err(|e| e.to_string())?)
+    read_untracked(&exec::tool(root, "git", &args)?)
 }
 
 fn read_untracked(out: &exec::Output) -> Result<Vec<String>, String> {
-    if !out.success() {
-        return Err(reason(
-            "git could not list the files it does not track",
-            out,
-        ));
-    }
-    let paths = out.stdout.split('\0').filter(|path| !path.is_empty());
-    enumerated(paths).map_err(|_| {
+    let out = answered(out, "git could not list the files it does not track")?;
+    enumerated(nul_paths(&out.stdout)).map_err(|_| {
         format!(
             "git neither tracks nor ignores more than {MAX_TRACKED} files here, which chock will \
              not enumerate"
@@ -724,14 +754,14 @@ fn read_untracked(out: &exec::Output) -> Result<Vec<String>, String> {
 #[must_use]
 pub fn has_upstream(root: &Path) -> bool {
     let args = ["rev-parse", "--verify", "--quiet", "@{upstream}"];
-    exec::run("git", &args, root).is_ok_and(|out| out.success())
+    succeeds("git", &args, root)
 }
 
 /// Where the local change starts: the fork from the upstream, or HEAD on a branch without one.
 /// `None` in a repository that has no commit yet.
 fn git_fork(root: &Path) -> Result<Option<String>, String> {
     let args = ["merge-base", "@{upstream}", "HEAD"];
-    let fork = exec::run("git", &args, root).map_err(|e| e.to_string())?;
+    let fork = exec::tool(root, "git", &args)?;
     if fork.success() {
         return Ok(Some(fork.stdout.trim().to_string()));
     }
@@ -744,26 +774,19 @@ pub fn head(root: &Path, held: Option<Kind>) -> Option<String> {
     if held != Some(Kind::Git) {
         return None;
     }
-    let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
-    let out = exec::run("git", &args, root).ok()?;
-    out.success().then(|| out.stdout.trim().to_string())
+    git_said(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).map(|id| id.trim().to_string())
 }
 
 /// `HEAD` where the repository has a commit.
 fn git_head(root: &Path) -> Result<Option<String>, String> {
-    let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
-    let head = exec::run("git", &args, root).map_err(|e| e.to_string())?;
+    let head = exec::tool(root, "git", &["rev-parse", "--verify", "--quiet", "HEAD"])?;
     Ok(head.success().then(|| "HEAD".to_string()))
 }
 
 fn read_changed(out: &exec::Output) -> Result<Vec<String>, String> {
-    if !out.success() {
-        return Err(reason(
-            "git could not list the changed files; a CI checkout needs two commits (`fetch-depth: 2`)",
-            out,
-        ));
-    }
-    enumerated(out.stdout.split('\0').filter(|path| !path.is_empty()))
+    let why = "git could not list the changed files; a CI checkout needs two commits \
+               (`fetch-depth: 2`)";
+    enumerated(nul_paths(&answered(out, why)?.stdout))
 }
 
 /// The working tree against HEAD, and HEAD against the remote's tip where a remote is set.
@@ -778,21 +801,17 @@ fn outpost_changed(root: &Path) -> Result<Vec<String>, String> {
 fn outpost_diff(root: &Path, from: Option<&str>) -> Result<Vec<String>, String> {
     let mut args = vec!["diff", "--name-only"];
     args.extend(from);
-    read_diff(&exec::run("outpost", &args, root).map_err(|e| e.to_string())?)
+    read_diff(&exec::tool(root, "outpost", &args)?)
 }
 
 /// `outpost diff --name-only`: one path to a line.
 fn read_diff(out: &exec::Output) -> Result<Vec<String>, String> {
-    if !out.success() {
-        return Err(reason("outpost could not list the changed files", out));
-    }
+    let out = answered(out, "outpost could not list the changed files")?;
     enumerated(out.stdout.lines().filter(|path| !path.is_empty()))
 }
 
 fn read_git_log(out: &exec::Output) -> Result<Vec<(String, String)>, String> {
-    if !out.success() {
-        return Err(reason("git could not list the commits since upstream", out));
-    }
+    let out = answered(out, "git could not list the commits since upstream")?;
     Ok(split_git_log(&out.stdout))
 }
 
@@ -811,14 +830,12 @@ fn outpost_unpushed(root: &Path) -> Result<Vec<(String, String)>, String> {
         return Ok(Vec::new());
     };
     let depth = HISTORY.to_string();
-    let log =
-        exec::run("outpost", &["log", "--json", "-n", &depth], root).map_err(|e| e.to_string())?;
-    let agent = exec::run(
+    let log = exec::tool(root, "outpost", &["log", "--json", "-n", &depth])?;
+    let agent = exec::tool(
+        root,
         "outpost",
         &["log", "--only-agent", "--json", "-n", &depth],
-        root,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     read_outpost_log(&log, &agent, &tip)
 }
 
@@ -827,12 +844,8 @@ fn read_outpost_log(
     agent: &exec::Output,
     tip: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    if !log.success() {
-        return Err(reason("outpost could not read the log", log));
-    }
-    if !agent.success() {
-        return Err(reason("outpost could not list the agent commits", agent));
-    }
+    let log = answered(log, "outpost could not read the log")?;
+    let agent = answered(agent, "outpost could not list the agent commits")?;
     since(&log.stdout, &agent.stdout, tip)
 }
 
@@ -841,10 +854,8 @@ const HISTORY: usize = 200;
 
 /// The tip of the same-named remote branch, or `None` when no remote is configured.
 fn remote_tip(root: &Path) -> Result<Option<String>, String> {
-    let current =
-        exec::run("outpost", &["branch", "--show-current"], root).map_err(|e| e.to_string())?;
-    let listed = exec::run("outpost", &["branch", "-r", REMOTE, "--json"], root)
-        .map_err(|e| e.to_string())?;
+    let current = exec::tool(root, "outpost", &["branch", "--show-current"])?;
+    let listed = exec::tool(root, "outpost", &["branch", "-r", REMOTE, "--json"])?;
     read_remote_tip(&current, &listed)
 }
 
@@ -859,9 +870,7 @@ fn read_remote_tip(
     current: &exec::Output,
     listed: &exec::Output,
 ) -> Result<Option<String>, String> {
-    if !current.success() {
-        return Err(reason("outpost could not name the current branch", current));
-    }
+    let current = answered(current, "outpost could not name the current branch")?;
     if !listed.success() {
         if listed.stderr.contains(NO_REMOTE) {
             return Ok(None);
@@ -972,9 +981,8 @@ mod tests {
     fn dirty_names_each_held_file_that_differs_from_the_last_commit() {
         let files = [("src/a.rs", ""), ("src/b.rs", ""), ("src/c.rs", "")];
         let root = crate::testdir::repo("vcs-dirty", &files);
-        std::fs::write(root.join("src/a.rs"), "edited").unwrap();
         std::fs::remove_file(root.join("src/c.rs")).unwrap();
-        std::fs::write(root.join("src/new.rs"), "").unwrap();
+        put(&root, &[("src/a.rs", "edited"), ("src/new.rs", "")]);
         assert_eq!(
             dirty(&root, Some(Kind::Git)).unwrap(),
             ["src/a.rs", "src/c.rs"]
@@ -1044,9 +1052,13 @@ mod tests {
     fn a_tree_both_systems_hold_names_both_of_them() {
         let dir = crate::testdir::make("vcs-holders");
         assert_eq!(holders(&dir), Vec::new());
+        // A sole holder is the answer without counting, so this runs without outpost installed.
         pretend_outpost_holds(&dir);
-        assert_eq!(holders(&dir), vec![Kind::Outpost]);
-        std::fs::write(dir.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert_eq!(
+            (holders(&dir), live_holder(&dir)),
+            (vec![Kind::Outpost], Some(Kind::Outpost))
+        );
+        put(&dir, &[(".git", "gitdir: elsewhere\n")]);
         assert_eq!(holders(&dir), vec![Kind::Git, Kind::Outpost]);
         assert_eq!(Kind::of(&dir), Some(Kind::Git));
     }
@@ -1096,20 +1108,13 @@ mod tests {
             "pre-commit",
             ".chock/hooks/pre-commit"
         ));
-        let event = exec::run(
-            "git",
-            &["config", "--get", "hook.chock-pre-commit.event"],
-            &root,
-        )
-        .unwrap();
-        assert_eq!(event.stdout.trim(), "pre-commit");
-        let command = exec::run(
-            "git",
-            &["config", "--get", "hook.chock-pre-commit.command"],
-            &root,
-        )
-        .unwrap();
-        assert_eq!(command.stdout.trim(), ".chock/hooks/pre-commit");
+        for (key, want) in [
+            ("event", "pre-commit"),
+            ("command", ".chock/hooks/pre-commit"),
+        ] {
+            let key = format!("hook.chock-pre-commit.{key}");
+            assert_eq!(git(&root, &["config", "--get", &key]).trim(), want, "{key}");
+        }
         assert_eq!(
             hooks_path(&root),
             None,
@@ -1223,25 +1228,21 @@ mod tests {
     }
 
     fn dir(name: &str, children: Vec<Node>) -> Node {
-        Node {
-            node: Entry::Directory {
-                node: Named {
-                    name: name.to_string(),
-                },
-            },
-            children,
-        }
+        let node = Entry::Directory { node: named(name) };
+        Node { node, children }
     }
 
     fn file(name: &str) -> Node {
+        let node = Entry::File { node: named(name) };
         Node {
-            node: Entry::File {
-                node: Named {
-                    name: name.to_string(),
-                },
-            },
+            node,
             children: vec![],
         }
+    }
+
+    fn named(name: &str) -> Named {
+        let name = name.to_string();
+        Named { name }
     }
 
     fn walked(tree: &Node) -> Vec<String> {
@@ -1250,22 +1251,44 @@ mod tests {
         found
     }
 
-    fn git(root: &Path, args: &[&str]) {
+    /// What git prints, where it must succeed.
+    fn git(root: &Path, args: &[&str]) -> String {
         let out = exec::run("git", args, root).unwrap();
         assert!(out.success(), "git {args:?}: {}", out.stderr);
+        out.stdout
+    }
+
+    /// Writes each file under `root`, with the directories its path names.
+    fn put(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            crate::testdir::scratch::put(root, path, text);
+        }
+    }
+
+    /// Writes `files` and commits them, and only them, as `message`.
+    fn committed(root: &Path, files: &[(&str, &str)], message: &str) {
+        put(root, files);
+        let mut add = vec!["add"];
+        add.extend(files.iter().map(|(path, _)| *path));
+        git(root, &add);
+        git(root, &["commit", "--quiet", "-m", message]);
+    }
+
+    /// The files `changed` names for a tree git holds.
+    fn git_changed(root: &Path, host: Host) -> Vec<String> {
+        changed(root, Some(Kind::Git), host).unwrap()
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_rust_files_that_differ_from_a_revision_are_named_from_the_directory_asked() {
         let root = repo("vcs-sweep");
-        std::fs::create_dir(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub/b.rs"), "fn g() {}\n").unwrap();
-        std::fs::write(root.join("sub/notes.md"), "notes\n").unwrap();
-        git(&root, &["add", "sub"]);
-        git(&root, &["commit", "--quiet", "-m", "third"]);
-        std::fs::write(root.join("sub/b.rs"), "fn g() { }\n").unwrap();
-        std::fs::write(root.join("sub/notes.md"), "more\n").unwrap();
+        let files = [("sub/b.rs", "fn g() {}\n"), ("sub/notes.md", "notes\n")];
+        committed(&root, &files, "third");
+        put(
+            &root,
+            &[("sub/b.rs", "fn g() { }\n"), ("sub/notes.md", "more\n")],
+        );
         assert_eq!(
             rust_changed_since(&root, "HEAD~2").unwrap(),
             ["a.rs", "sub/b.rs"]
@@ -1288,10 +1311,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_file_s_text_at_a_revision_is_read_and_a_file_the_revision_lacks_is_none() {
         let root = repo("vcs-text-at");
-        std::fs::create_dir(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub/b.rs"), "fn g() {}\n").unwrap();
-        git(&root, &["add", "sub"]);
-        git(&root, &["commit", "--quiet", "-m", "third"]);
+        committed(&root, &[("sub/b.rs", "fn g() {}\n")], "third");
         let first = Some("fn f() -> u8 { 1 }\n".to_string());
         assert_eq!(text_at(&root, "HEAD~2", "a.rs"), Ok(first));
         let sub = root.join("sub");
@@ -1333,6 +1353,51 @@ mod tests {
         assert_eq!(read_text_at(&cut_lack), Ok(None));
     }
 
+    /// A tag or a delete publishes nothing the remote lacks; a new commit, a remote with no
+    /// tracking refs, a line that does not read, or no line at all does.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_push_publishes_nothing_only_when_the_remote_holds_each_commit() {
+        let root = repo("vcs-publishes");
+        git(&root, &["init", "--bare", "--quiet", "remote.git"]);
+        std::fs::write(root.join(".git/info/exclude"), "remote.git/\n").unwrap();
+        git(&root, &["remote", "add", "origin", "remote.git"]);
+        git(
+            &root,
+            &["push", "--quiet", "origin", "HEAD:refs/heads/main"],
+        );
+        git(&root, &["tag", "-a", "-m", "v1", "v1"]);
+        let id = |rev: &str| exec::run("git", &["rev-parse", rev], &root).unwrap().stdout;
+        let zero = "0".repeat(40);
+        let tag = format!("refs/tags/v1 {} refs/tags/v1 {zero}\n", id("v1").trim());
+        let gone = format!("(delete) {zero} refs/heads/old {}", id("HEAD"));
+        assert!(publishes_nothing(&root, "origin", &format!("{tag}{gone}")));
+        std::fs::write(root.join("a.rs"), "fn f() -> u8 { 3 }\n").unwrap();
+        git(&root, &["commit", "--quiet", "-am", "third"]);
+        let new = format!(
+            "refs/heads/main {} refs/heads/main {}",
+            id("HEAD").trim(),
+            id("HEAD~")
+        );
+        for (remote, pushed, why) in [
+            ("origin", format!("{tag}{new}"), "a new commit"),
+            ("elsewhere", tag.clone(), "a remote with no tracking refs"),
+            ("", tag.clone(), "no remote named"),
+            (
+                "origin",
+                format!("{tag}refs/heads/main x\n"),
+                "a line that does not read",
+            ),
+            ("origin", String::new(), "no line"),
+        ] {
+            assert!(!publishes_nothing(&root, remote, &pushed), "{why}");
+        }
+        assert!(
+            !held_by(&root, "origin", "refs/heads/main x"),
+            "a line of two words"
+        );
+    }
+
     /// A commit leaves out a change nobody staged and a file nobody added, but not what chock writes.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
@@ -1355,17 +1420,13 @@ mod tests {
     fn a_tracked_file_chock_writes_is_no_change_the_commit_leaves_out() {
         let root = repo("vcs-leaves-out-own");
         let below = root.join("sub");
-        for dir in [&*root, below.as_path()] {
-            std::fs::create_dir_all(dir.join(".chock")).unwrap();
-            std::fs::write(dir.join(".chock/run.lock"), "1\n").unwrap();
-        }
-        git(&root, &["add", "-A"]);
-        git(&root, &["commit", "--quiet", "-m", "locks"]);
+        let locks = [(".chock/run.lock", "1\n"), ("sub/.chock/run.lock", "1\n")];
+        committed(&root, &locks, "locks");
         let own = [".chock/run.lock"];
-        std::fs::write(root.join(".chock/run.lock"), "2\n").unwrap();
+        put(&root, &[(".chock/run.lock", "2\n")]);
         assert_eq!(leaves_out(&root, &[]), [".chock/run.lock"]);
         assert_eq!(leaves_out(&root, &own), Vec::<String>::new());
-        std::fs::write(below.join(".chock/run.lock"), "2\n").unwrap();
+        put(&below, &[(".chock/run.lock", "2\n")]);
         assert!(!leaves_out(&below, &[]).is_empty() && leaves_out(&below, &own).is_empty());
     }
 
@@ -1375,8 +1436,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn head_is_the_commit_git_names_and_none_before_the_first_or_outside_git() {
         let root = repo("vcs-head");
-        let named = exec::run("git", &["rev-parse", "HEAD"], &root).unwrap();
-        let commit = named.stdout.trim().to_string();
+        let commit = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
         assert!(
             commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "{commit}"
@@ -1384,22 +1444,19 @@ mod tests {
         assert_eq!(head(&root, Some(Kind::Git)), Some(commit));
         assert_eq!(head(&root, Some(Kind::Outpost)), None);
         assert_eq!(head(&root, None), None);
-        let empty = crate::testdir::make("vcs-head-empty");
-        git(&empty, &["init", "--quiet"]);
-        assert_eq!(head(&empty, Some(Kind::Git)), None);
+        assert_eq!(head(&unborn("vcs-head-empty"), Some(Kind::Git)), None);
     }
 
+    /// A repository whose two commits each change `a.rs`.
     fn repo(name: &str) -> crate::testdir::Scratch {
-        let root = crate::testdir::make(name);
-        git(&root, &["init", "--quiet"]);
-        git(&root, &["config", "user.email", "t@example.com"]);
-        git(&root, &["config", "user.name", "t"]);
-        std::fs::write(root.join("a.rs"), "fn f() -> u8 { 1 }\n").unwrap();
-        git(&root, &["add", "a.rs"]);
-        git(&root, &["commit", "--quiet", "-m", "first"]);
-        std::fs::write(root.join("a.rs"), "fn f() -> u8 { 2 }\n").unwrap();
-        git(&root, &["add", "a.rs"]);
-        git(&root, &["commit", "--quiet", "-m", "second"]);
+        let root = unborn(name);
+        for (n, message) in [(1, "first"), (2, "second")] {
+            committed(
+                &root,
+                &[("a.rs", &format!("fn f() -> u8 {{ {n} }}\n"))],
+                message,
+            );
+        }
         root
     }
 
@@ -1417,16 +1474,10 @@ mod tests {
             &["remote", "add", "origin", &bare.display().to_string()],
         );
         git(&root, &["push", "--quiet", "-u", "origin", "HEAD"]);
+        committed(&root, &[("crates/c/src/lib.rs", "")], "In the crate");
+        let rest = [("a.rs", "fn f() -> u8 { 3 }\n")];
+        committed(&root, &rest, "In the rest of the tree");
         let crate_dir = root.join("crates/c");
-        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
-        std::fs::write(crate_dir.join("src/lib.rs"), "").unwrap();
-        git(&root, &["add", "crates"]);
-        git(&root, &["commit", "--quiet", "-m", "In the crate"]);
-        std::fs::write(root.join("a.rs"), "fn f() -> u8 { 3 }\n").unwrap();
-        git(
-            &root,
-            &["commit", "--quiet", "-am", "In the rest of the tree"],
-        );
         (root, crate_dir)
     }
 
@@ -1451,18 +1502,20 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn where_outpost_holds_the_tree_tips_also_carries_its_head_and_remote() {
-        // Skipped where outpost is not installed.
+    fn where_outpost_holds_the_tree_its_edits_since_head_change_and_tips_carry_its_head() {
+        // Skipped where outpost is not installed; `read_diff` is held without it.
         let Some(root) = outpost_repo("vcs-tips-outpost") else {
             return;
         };
-        let run = |args: &[&str]| exec::run("outpost", args, &root).unwrap();
-        std::fs::write(root.join("a.rs"), "").unwrap();
-        assert!(run(&["add", "."]).success() && run(&["commit", "-m", "first"]).success());
+        outpost_commit(&root, "", "first");
         let first = tips(&root).unwrap();
         assert!(first.ends_with(" none"), "{first}");
-        std::fs::write(root.join("a.rs"), "fn f() {}\n").unwrap();
-        assert!(run(&["add", "."]).success() && run(&["commit", "-m", "second"]).success());
+        put(&root, &[("a.rs", "fn f() {}\n")]);
+        assert_eq!(
+            changed(&root, Some(Kind::Outpost), Host::Local).unwrap(),
+            ["a.rs"]
+        );
+        outpost_commit(&root, "fn f() {}\n", "second");
         let second = tips(&root).unwrap();
         assert_ne!(second, first, "a new outpost commit moves its own head");
     }
@@ -1549,8 +1602,9 @@ mod tests {
     fn the_main_checkout_is_the_parent_of_a_common_dir_named_dot_git() {
         let common = said("/w/corbin/.git\n");
         assert_eq!(main_checkout(&common), Some("/w/corbin".into()));
-        assert_eq!(main_checkout(&said("/w/remote.git\n")), None);
-        assert_eq!(main_checkout(&refused("/w/corbin/.git\n")), None);
+        for out in [said("/w/remote.git\n"), refused("/w/corbin/.git\n")] {
+            assert_eq!(main_checkout(&out), None, "{out:?}");
+        }
     }
 
     /// `.cargo/config.toml` sets a git ceiling at the scratch root.
@@ -1588,20 +1642,12 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_changed_files_are_those_since_the_upstream_fork_and_in_ci_those_of_the_commit() {
         let (root, crate_dir) = nested("vcs-changed");
-        std::fs::write(crate_dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
-        assert_eq!(
-            changed(&crate_dir, Some(Kind::Git), Host::Local).unwrap(),
-            ["src/lib.rs"]
-        );
-        assert_eq!(
-            changed(&root, Some(Kind::Git), Host::Local).unwrap(),
-            ["a.rs", "crates/c/src/lib.rs"]
-        );
-        assert_eq!(changed(&root, Some(Kind::Git), Host::Ci).unwrap(), ["a.rs"]);
-        assert_eq!(
-            changed(&crate_dir, Some(Kind::Git), Host::Ci).unwrap(),
-            Vec::<String>::new()
-        );
+        put(&crate_dir, &[("src/lib.rs", "pub fn f() {}\n")]);
+        assert_eq!(git_changed(&crate_dir, Host::Local), ["src/lib.rs"]);
+        let both = ["a.rs", "crates/c/src/lib.rs"];
+        assert_eq!(git_changed(&root, Host::Local), both);
+        assert_eq!(git_changed(&root, Host::Ci), ["a.rs"]);
+        assert_eq!(git_changed(&crate_dir, Host::Ci), Vec::<String>::new());
         assert!(changed(&root, None, Host::Local).is_err());
     }
 
@@ -1609,24 +1655,17 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_branch_without_an_upstream_changes_only_what_is_not_committed() {
         let root = repo("vcs-changed-local");
-        assert_eq!(
-            changed(&root, Some(Kind::Git), Host::Local).unwrap(),
-            Vec::<String>::new()
-        );
-        std::fs::write(root.join("a.rs"), "fn f() -> u8 { 4 }\n").unwrap();
-        assert_eq!(
-            changed(&root, Some(Kind::Git), Host::Local).unwrap(),
-            ["a.rs"]
-        );
+        assert_eq!(git_changed(&root, Host::Local), Vec::<String>::new());
+        put(&root, &[("a.rs", "fn f() -> u8 { 4 }\n")]);
+        assert_eq!(git_changed(&root, Host::Local), ["a.rs"]);
         // A file nothing tracks yet is part of the change; one that git ignores is not.
-        std::fs::create_dir_all(root.join(".git/info")).unwrap();
-        std::fs::write(root.join(".git/info/exclude"), "kept.log\n").unwrap();
-        std::fs::write(root.join("kept.log"), "").unwrap();
-        std::fs::write(root.join("new.rs"), "").unwrap();
-        assert_eq!(
-            changed(&root, Some(Kind::Git), Host::Local).unwrap(),
-            ["a.rs", "new.rs"]
-        );
+        let files = [
+            (".git/info/exclude", "kept.log\n"),
+            ("kept.log", ""),
+            ("new.rs", ""),
+        ];
+        put(&root, &files);
+        assert_eq!(git_changed(&root, Host::Local), ["a.rs", "new.rs"]);
     }
 
     /// A repository with a name for its committer and no commit.
@@ -1643,8 +1682,8 @@ mod tests {
     fn a_ci_checkout_cut_off_from_its_parent_cannot_say_what_changed() {
         let root = repo("vcs-changed-shallow");
         // What `fetch-depth: 1` leaves: the commit is there, and git may not read past it.
-        let head = exec::run("git", &["rev-parse", "HEAD"], &root).unwrap();
-        std::fs::write(root.join(".git/shallow"), &head.stdout).unwrap();
+        let head = git(&root, &["rev-parse", "HEAD"]);
+        put(&root, &[(".git/shallow", &head)]);
         let why = changed(&root, Some(Kind::Git), Host::Ci).unwrap_err();
         assert!(why.contains("fetch-depth: 2"), "{why}");
     }
@@ -1653,27 +1692,18 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn in_ci_the_first_commit_of_a_repository_changes_every_file_it_holds() {
         let root = unborn("vcs-changed-first");
-        std::fs::write(root.join("a.rs"), "").unwrap();
-        std::fs::write(root.join("b.rs"), "").unwrap();
-        git(&root, &["add", "a.rs", "b.rs"]);
-        git(&root, &["commit", "--quiet", "-m", "only"]);
-        assert_eq!(
-            changed(&root, Some(Kind::Git), Host::Ci).unwrap(),
-            ["a.rs", "b.rs"]
-        );
+        committed(&root, &[("a.rs", ""), ("b.rs", "")], "only");
+        assert_eq!(git_changed(&root, Host::Ci), ["a.rs", "b.rs"]);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn before_the_first_commit_every_file_is_the_change() {
         let root = unborn("vcs-changed-unborn");
-        std::fs::write(root.join("b.rs"), "").unwrap();
+        put(&root, &[("b.rs", "")]);
         git(&root, &["add", "b.rs"]);
-        std::fs::write(root.join("a.rs"), "").unwrap();
-        assert_eq!(
-            changed(&root, Some(Kind::Git), Host::Local).unwrap(),
-            ["a.rs", "b.rs"]
-        );
+        put(&root, &[("a.rs", "")]);
+        assert_eq!(git_changed(&root, Host::Local), ["a.rs", "b.rs"]);
     }
 
     #[test]
@@ -1686,21 +1716,11 @@ mod tests {
         assert!(!has_parent(""));
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn outpost_changes_are_the_edits_since_head() {
-        // Skipped where outpost is not installed; `read_diff` is held without it.
-        let Some(root) = outpost_repo("vcs-changed-outpost") else {
-            return;
-        };
-        std::fs::write(root.join("a.rs"), "").unwrap();
-        let run = |args: &[&str]| exec::run("outpost", args, &root).unwrap();
-        assert!(run(&["add", "."]).success() && run(&["commit", "-m", "first"]).success());
-        std::fs::write(root.join("a.rs"), "fn f() {}\n").unwrap();
-        assert_eq!(
-            changed(&root, Some(Kind::Outpost), Host::Local).unwrap(),
-            ["a.rs"]
-        );
+    /// Writes `text` to `a.rs` and commits it in the Outpost repository at `root`.
+    fn outpost_commit(root: &Path, text: &str, message: &str) {
+        put(root, &[("a.rs", text)]);
+        let run = |args: &[&str]| exec::run("outpost", args, root).unwrap();
+        assert!(run(&["add", "."]).success() && run(&["commit", "-m", message]).success());
     }
 
     #[test]
@@ -1713,10 +1733,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_branch_with_no_upstream_reports_no_unpushed_commits_rather_than_all_of_them() {
-        assert_eq!(
-            unpushed(&repo("vcs-unpushed"), Some(Kind::Git)).unwrap(),
-            Vec::<(String, String)>::new()
-        );
+        let none = unpushed(&repo("vcs-unpushed"), Some(Kind::Git)).unwrap();
+        assert!(none.is_empty(), "{none:?}");
     }
 
     #[test]
@@ -1727,9 +1745,16 @@ mod tests {
         assert_eq!(holders(&root), Vec::new());
         assert_eq!(live_holder(&root), None);
         // Asked anyway, every question is refused.
-        assert!(tracked(&root, None).is_err());
-        assert!(unpushed(&root, None).is_err());
-        assert!(commits(&root, None).is_err());
+        all_refused(&[
+            tracked(&root, None).err(),
+            unpushed(&root, None).err(),
+            commits(&root, None).err(),
+        ]);
+    }
+
+    /// Asserts that each question was refused.
+    fn all_refused(answers: &[Option<String>]) {
+        assert!(answers.iter().all(Option::is_some), "{answers:?}");
     }
 
     /// A repository `outpost init` made, or `None` where outpost is not installed.
@@ -1762,8 +1787,8 @@ mod tests {
         // Skipped where outpost is not installed.
         if let Some(root) = outpost_repo("vcs-outpost-empty") {
             assert_eq!(holders(&root), vec![Kind::Outpost]);
-            assert!(tracked(&root, Some(Kind::Outpost)).is_err());
-            assert!(commits(&root, Some(Kind::Outpost)).is_err());
+            let held = Some(Kind::Outpost);
+            all_refused(&[tracked(&root, held).err(), commits(&root, held).err()]);
             // No remote and no branch, so there is nothing published to compare against.
             assert_eq!(unpushed(&root, Some(Kind::Outpost)).unwrap(), Vec::new());
             // Nothing declared here, which outpost reports rather than refusing.
@@ -1776,21 +1801,13 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn an_outpost_out_of_reach_refuses_every_question_rather_than_answering_empty() {
         let gone = crate::testdir::make("vcs-outpost-gone").join("gone");
-        assert!(tracked(&gone, Some(Kind::Outpost)).is_err());
-        assert!(changed(&gone, Some(Kind::Outpost), Host::Local).is_err());
-        assert!(unpushed(&gone, Some(Kind::Outpost)).is_err());
+        let held = Some(Kind::Outpost);
+        all_refused(&[
+            tracked(&gone, held).err(),
+            changed(&gone, held, Host::Local).err(),
+            unpushed(&gone, held).err(),
+        ]);
         assert_eq!(declared_hook_standing(&gone), None);
-    }
-
-    /// A sole holder is the answer without counting, so this runs without outpost installed.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_repository_outpost_really_made_is_recognised_by_its_marker() {
-        let root = crate::testdir::make("vcs-outpost-marked");
-        std::fs::create_dir_all(root.join(".outpost")).unwrap();
-        std::fs::write(root.join(".outpost").join(OUTPOST_MARKER), "").unwrap();
-        assert_eq!(holders(&root), vec![Kind::Outpost]);
-        assert_eq!(live_holder(&root), Some(Kind::Outpost));
     }
 
     #[test]
@@ -1825,27 +1842,24 @@ mod tests {
             read_hooks_path(&said(".chock/hooks\n")),
             Some(".chock/hooks".to_string())
         );
-        assert_eq!(read_hooks_path(&said("")), None);
-        assert_eq!(read_hooks_path(&said("   \n")), None);
-        assert_eq!(read_hooks_path(&refused("not a repository")), None);
+        for out in [said(""), said("   \n"), refused("not a repository")] {
+            assert_eq!(read_hooks_path(&out), None, "{out:?}");
+        }
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_real_declared_hook_reaches_machine_health_without_being_executed() {
         let dir = repo("declared-health");
-        git(
-            &dir,
-            &["config", "hook.chock-pre-commit.event", "pre-commit"],
-        );
-        git(
-            &dir,
-            &[
-                "config",
-                "hook.chock-pre-commit.command",
-                "chock-missing-fixture-command",
-            ],
-        );
+        for (key, value) in [
+            ("event", "pre-commit"),
+            ("command", "chock-missing-fixture-command"),
+        ] {
+            git(
+                &dir,
+                &["config", &format!("hook.chock-pre-commit.{key}"), value],
+            );
+        }
         let rows = crate::setup::doctor::machine_health(
             &dir,
             &crate::setup::pins::AdditionalPins::default(),
@@ -1966,14 +1980,14 @@ mod tests {
     /// An unread log also parses as nothing, so only this catches an inverted success check.
     #[test]
     fn a_log_that_succeeded_is_read_rather_than_refused() {
-        let json = log(&[("bbb", &["aaa"], "second"), ("aaa", &[], "first")]);
+        let json = two_commits();
         assert_eq!(
             read_outpost_log(&said(&json), &said("[]"), "aaa").unwrap(),
-            vec![("bbb".to_string(), "second".to_string())]
+            named_commits(&[("bbb", "second")])
         );
         assert_eq!(
             read_git_log(&said("aaa\u{0}Subject\n\u{1}")).unwrap(),
-            vec![("aaa".to_string(), "Subject\n".to_string())]
+            named_commits(&[("aaa", "Subject\n")])
         );
     }
 
@@ -2060,6 +2074,17 @@ mod tests {
         assert!(err.contains("could not reach the remote"), "{err}");
     }
 
+    /// Commits as a log reader answers them: each id with its message.
+    fn named_commits(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned = |(id, message): &(&str, &str)| (id.to_string(), message.to_string());
+        pairs.iter().map(owned).collect()
+    }
+
+    /// The outpost log of `bbb`, "second", on `aaa`, "first".
+    fn two_commits() -> String {
+        log(&[("bbb", &["aaa"], "second"), ("aaa", &[], "first")])
+    }
+
     fn log(commits: &[(&str, &[&str], &str)]) -> String {
         let entries: Vec<String> = commits
             .iter()
@@ -2100,14 +2125,14 @@ mod tests {
 
     #[test]
     fn a_filter_that_answered_with_the_whole_log_is_refused_rather_than_subtracted() {
-        let all = log(&[("bbb", &["aaa"], "second"), ("aaa", &[], "first")]);
+        let all = two_commits();
         let err = since(&all, &all, "aaa").unwrap_err();
         assert!(err.contains("`--only-agent` with the whole log"), "{err}");
     }
 
     #[test]
     fn a_filter_that_named_some_of_the_log_is_still_subtracted() {
-        let all = log(&[("bbb", &["aaa"], "second"), ("aaa", &[], "first")]);
+        let all = two_commits();
         let agent = log(&[("bbb", &["aaa"], "second")]);
         assert_eq!(since(&all, &agent, "aaa").unwrap(), vec![]);
     }
@@ -2121,10 +2146,7 @@ mod tests {
         ]);
         assert_eq!(
             since(&all, "[]", "aaa").unwrap(),
-            vec![
-                ("ccc".to_string(), "third".to_string()),
-                ("bbb".to_string(), "second".to_string()),
-            ]
+            named_commits(&[("ccc", "third"), ("bbb", "second")])
         );
     }
 
@@ -2138,7 +2160,7 @@ mod tests {
         let agent = log(&[("bbb", &["aaa"], "[claude-code] turn 136")]);
         assert_eq!(
             since(&all, &agent, "aaa").unwrap(),
-            vec![("ccc".to_string(), "a person wrote this".to_string())]
+            named_commits(&[("ccc", "a person wrote this")])
         );
     }
 
@@ -2153,10 +2175,10 @@ mod tests {
         let log = "aaa\u{0}Subject one\n\nbody one\n\u{1}\nbbb\u{0}Subject two\n\u{1}";
         assert_eq!(
             split_git_log(log),
-            vec![
-                ("aaa".to_string(), "Subject one\n\nbody one\n".to_string()),
-                ("bbb".to_string(), "Subject two\n".to_string()),
-            ]
+            named_commits(&[
+                ("aaa", "Subject one\n\nbody one\n"),
+                ("bbb", "Subject two\n")
+            ])
         );
     }
 
@@ -2200,21 +2222,19 @@ mod tests {
     fn a_git_checkout_is_answered_by_git_and_an_outpost_one_by_outpost() {
         let git = crate::testdir::make("vcs-git");
         std::fs::create_dir_all(git.join(".git")).unwrap();
-        assert_eq!(Kind::of(&git), Some(Kind::Git));
-        assert_eq!(Kind::of(&git).unwrap().command(), "git");
-
+        // A worktree's `.git` is a file, and it is still a git checkout.
+        let worktree = crate::testdir::make("vcs-worktree");
+        put(&worktree, &[(".git", "gitdir: /elsewhere\n")]);
         let outpost = crate::testdir::make("vcs-outpost");
         pretend_outpost_holds(&outpost);
-        assert_eq!(Kind::of(&outpost), Some(Kind::Outpost));
-        assert_eq!(Kind::of(&outpost).unwrap().command(), "outpost");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_worktree_whose_git_is_a_file_is_still_a_git_checkout() {
-        let dir = crate::testdir::make("vcs-worktree");
-        std::fs::write(dir.join(".git"), "gitdir: /elsewhere\n").unwrap();
-        assert_eq!(Kind::of(&dir), Some(Kind::Git));
+        for (dir, kind, command) in [
+            (&git, Kind::Git, "git"),
+            (&worktree, Kind::Git, "git"),
+            (&outpost, Kind::Outpost, "outpost"),
+        ] {
+            assert_eq!(Kind::of(dir), Some(kind), "{}", dir.display());
+            assert_eq!(kind.command(), command);
+        }
     }
 
     fn ran(stdout: &str, code: Option<i32>) -> exec::Output {

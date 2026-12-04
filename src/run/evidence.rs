@@ -77,7 +77,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_tree_records_only_while_it_holds_the_repository_directory() {
         let root = crate::testdir::make("evidence-tree");
         assert_eq!(Tree::of(&root), Tree::Plain);

@@ -2,21 +2,17 @@
 //! length and line width, and a trailer crediting a tool.
 
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 /// The `commits` gate: the shape of each unpushed commit message.
-pub const GATE: Gate = Gate {
-    name: "commits",
-    about: "every commit not yet upstream has a subject that fits and a body that is not an essay",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(
-        crate::run::verdicts::Reads::tree_and(&[])
-            .and_commits()
-            .versioned("commits-v1"),
-    ),
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "commits",
+    Group::Quality,
+    Kind::Binary(check),
+    "every commit not yet upstream has a subject that fits and a body that is not an essay",
+)
+.reading(Reads::tree_and(&[]).and_commits().versioned("commits-v1"));
 
 /// The widest subject that does not wrap in a terminal or most review interfaces.
 pub const SUBJECT: usize = 72;
@@ -76,10 +72,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
         .iter()
         .flat_map(|(commit, message)| faults(commit, message, ctx.message))
         .collect();
-    if findings.is_empty() {
-        return Ok(Outcome::passed());
-    }
-    Ok(Outcome::failed(findings))
+    Ok(Outcome::of(findings))
 }
 
 /// A hash cut to eight characters; any other label is returned whole.
@@ -94,54 +87,53 @@ fn abbreviated(commit: &str) -> String {
 #[must_use]
 pub fn faults(commit: &str, message: &str, limits: Limits) -> Vec<Finding> {
     let short = abbreviated(commit);
-    let at = |what: &str| Finding::at("", what).item(&short);
+    let fault = |what: &str| Finding::at("", what).item(&short);
     let mut found = Vec::new();
     let mut lines = message.lines();
     let Some(subject) = lines.next() else {
-        found.push(at("the message is empty"));
+        found.push(fault("the message is empty"));
         return found;
     };
     if subject.chars().count() > limits.subject {
-        found.push(at(&format!(
+        found.push(fault(&format!(
             "the subject is {} characters; past {} it wraps where it is read",
             subject.chars().count(),
             limits.subject
         )));
     }
     if subject.ends_with('.') {
-        found.push(at(
+        found.push(fault(
             "the subject ends in a full stop, which reads as half a sentence",
         ));
     }
     let rest: Vec<&str> = lines.collect();
     if rest.first().is_some_and(|line| !line.trim().is_empty()) {
-        found.push(at(
+        found.push(fault(
             "the body starts on the line below the subject, with no blank between",
         ));
     }
     let body = rest.iter().filter(|line| !line.trim().is_empty()).count();
     if body > limits.body {
-        found.push(at(&format!(
+        found.push(fault(&format!(
             "the body is {body} lines; past {} it is recounting the diff, which the diff says",
             limits.body
         )));
     }
     // A body line with no space, such as a URL or a path, has no place to wrap.
-    let wide = rest
-        .iter()
-        .enumerate()
+    let wide = (2..)
+        .zip(rest)
         .filter(|(_, line)| line.chars().count() > limits.width && line.trim().contains(' '));
     found.extend(wide.map(|(line, text)| {
-        at(&format!(
+        fault(&format!(
             "line {} is {} characters; past {} it wraps where it is read",
-            line + 2,
+            line,
             text.chars().count(),
             limits.width
         ))
     }));
     let lowered = message.to_lowercase();
     if TOOL_TRAILERS.iter().any(|mark| lowered.contains(mark)) {
-        found.push(at(
+        found.push(fault(
             "a trailer credits a tool; the person who decided is the author",
         ));
     }
@@ -166,10 +158,7 @@ mod tests {
             "a word ".repeat(13)
         );
         assert_eq!(faults("abcdef1234", &long, theirs), Vec::<Finding>::new());
-        let refused: Vec<String> = faults("abcdef1234", &long, Limits::default())
-            .iter()
-            .map(Finding::render)
-            .collect();
+        let refused = rendered(&long);
         assert_eq!(
             refused,
             vec![
@@ -244,10 +233,13 @@ mod tests {
         );
     }
 
+    /// Blank lines between paragraphs do not count against the body.
     #[test]
     fn a_body_of_exactly_the_limit_is_not_reported() {
-        let at_limit = format!("Fix the walk\n\n{}", "a reason\n".repeat(BODY));
-        assert_eq!(rendered(&at_limit), Vec::<String>::new());
+        for (reason, times) in [("a reason\n", BODY), ("a reason\n\n", 10)] {
+            let message = format!("Fix the walk\n\n{}", reason.repeat(times));
+            assert_eq!(rendered(&message), Vec::<String>::new(), "{message}");
+        }
     }
 
     #[test]
@@ -290,12 +282,6 @@ mod tests {
                 WIDTH + 1
             )]
         );
-    }
-
-    #[test]
-    fn blank_lines_between_paragraphs_do_not_count_against_the_body() {
-        let spaced = format!("Fix the walk\n\n{}", "a reason\n\n".repeat(10));
-        assert_eq!(rendered(&spaced), Vec::<String>::new());
     }
 
     #[test]

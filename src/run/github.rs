@@ -78,7 +78,7 @@ fn about(report: &GateReport, prefix: &str) -> Vec<String> {
         let title = property(&format!("chock {}{what}", report.gate));
         format!("::error {at}title={title}::{}", data(said))
     };
-    let at = |it: &Finding| match (it.file.as_str(), it.line) {
+    let site = |it: &Finding| match (it.file.as_str(), it.line) {
         ("", _) => String::new(),
         (file, line) => {
             let line = line.map(|line| format!("line={line},"));
@@ -91,7 +91,7 @@ fn about(report: &GateReport, prefix: &str) -> Vec<String> {
         None => format!("{}{again}", it.message),
     };
     let findings = report.findings.iter().filter(|f| f.grade == Grade::Finding);
-    let found: Vec<String> = findings.map(|it| error(&at(it), "", &said(it))).collect();
+    let found: Vec<String> = findings.map(|it| error(&site(it), "", &said(it))).collect();
     match report.verdict {
         Verdict::Pass => Vec::new(),
         Verdict::CannotRun => {
@@ -180,10 +180,11 @@ mod tests {
         let lines = annotations(&Run::new("0.6.0", vec![tripped(many)]), "");
         let last =
             "::error file=src/a.rs,line=10,title=chock lint::unused (run again: chock run lint)";
-        assert_eq!(lines[SHOWN - 1], last);
+        let (shown, rest) = lines.split_at(SHOWN);
+        assert_eq!(shown.last().unwrap(), last);
         let notice = "::notice title=chock::3 more finding(s) are in the log, and the job summary \
                       names each gate's command";
-        assert_eq!(lines[SHOWN..], [notice]);
+        assert_eq!(rest, [notice]);
     }
 
     #[test]

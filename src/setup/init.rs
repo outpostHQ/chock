@@ -168,51 +168,42 @@ fn halves(mut scope: Scope) -> Scope {
     reason = "this is the command's report, and a terminal reads it as each part ends"
 )]
 pub fn run(args: &[&str]) -> ExitCode {
-    let scope = match scope_of(args) {
-        Ok(s) => s,
-        Err(e) => {
+    match init(args, &|text| print!("{text}")) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, e)) => {
             eprintln!("chock init: {e}");
-            return ExitCode::from(2);
+            ExitCode::from(code)
         }
-    };
+    }
+}
+
+/// What `run` does, with each part of its report handed to `say` as the part ends. An error stops
+/// it, with the exit code it ends on.
+fn init(args: &[&str], say: &dyn Fn(&str)) -> Result<(), (u8, String)> {
+    let refused = |e: &dyn fmt::Display| (2, e.to_string());
+    let scope = scope_of(args).map_err(|e| refused(&e))?;
     if scope.help {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
+        say(USAGE);
+        return Ok(());
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     // `--global` needs no project: a machine gets its tools before it has one.
     let root = project::find(&cwd);
     if scope.local {
-        let Some(root) = &root else {
-            eprintln!("chock init: {}", Error::NotARustProject);
-            return ExitCode::from(2);
-        };
+        let root = root
+            .as_ref()
+            .ok_or_else(|| refused(&Error::NotARustProject))?;
         let pace = if scope.fast { Pace::Fast } else { Pace::Full };
-        match write_local(root, pace) {
-            Ok(report) => print!("{report}"),
-            Err(e) => {
-                eprintln!("chock init: {e}");
-                return ExitCode::from(2);
-            }
-        }
+        say(&write_local(root, pace).map_err(|e| refused(&e))?);
     }
     if !scope.global {
-        return ExitCode::SUCCESS;
+        return Ok(());
     }
     // Every pin is read and parsed before any install starts.
-    let parsed = match pins_for(root.as_deref()) {
-        Ok((source, text)) => pins::parse(&text)
-            .and_then(|crates| Ok((crates, crate::setup::downloads::parse(&text)?)))
-            .map_err(|e| format!("{source}: {e}")),
-        Err(e) => Err(e.to_string()),
-    };
-    let (parsed, downloads) = match parsed {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("chock init: {e}");
-            return ExitCode::from(2);
-        }
-    };
+    let (source, text) = pins_for(root.as_deref()).map_err(|e| refused(&e))?;
+    let (parsed, downloads) = pins::parse(&text)
+        .and_then(|crates| Ok((crates, crate::setup::downloads::parse(&text)?)))
+        .map_err(|e| refused(&format!("{source}: {e}")))?;
     // A dropped link is common on a laptop, and the next try often gets through.
     let patient = super::network::patiently(&crate::exec::run_env, &std::thread::sleep);
     let installed = if scope.downloads {
@@ -222,13 +213,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     };
     let tools = crate::gates::proofs::Tools::here();
     let failed = fetch_downloads(&downloads, &tools);
-    match joined(installed, failed) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("chock init: {e}");
-            ExitCode::from(1)
-        }
-    }
+    joined(installed, failed).map_err(|e| (1, e.to_string()))
 }
 
 /// Where `--global` finds no pin file, it installs the pins this chock ships.
@@ -240,14 +225,7 @@ fn pins_for(root: Option<&Path>) -> Result<(String, String), Error> {
     let Some(path) = root.map(|r| r.join(project::PIN_FILE)) else {
         return Ok(shipped);
     };
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok((path.display().to_string(), text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(shipped),
-        Err(e) => Err(Error::Unreadable {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        }),
-    }
+    Ok(read_if_there(&path)?.map_or(shipped, |text| (path.display().to_string(), text)))
 }
 
 /// What happened to one file `init --local` was asked to write.
@@ -291,9 +269,14 @@ pub(crate) fn unwritable(path: &Path, e: &std::io::Error) -> Error {
 /// The text of a file chock is about to add to, or empty where there is no file. Any other read
 /// failure is an error, or chock would overwrite the file and lose what it held.
 pub(crate) fn held_or_empty(path: &Path) -> Result<String, Error> {
+    Ok(read_if_there(path)?.unwrap_or_default())
+}
+
+/// The text of the file at `path`, or `None` where there is no file.
+fn read_if_there(path: &Path) -> Result<Option<String>, Error> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::Unreadable {
             path: path.display().to_string(),
             reason: e.to_string(),
@@ -303,10 +286,11 @@ pub(crate) fn held_or_empty(path: &Path) -> Result<String, Error> {
 
 fn free_name(base: &Path) -> PathBuf {
     let mut candidate = base.to_path_buf();
-    let mut n = 1;
-    while candidate.exists() || candidate.is_symlink() {
+    for n in 1_u32.. {
+        if !candidate.exists() && !candidate.is_symlink() {
+            break;
+        }
         candidate = PathBuf::from(format!("{}.{n}", base.display()));
-        n += 1;
     }
     candidate
 }
@@ -541,7 +525,7 @@ fn about_to_measure(pace: Pace, root: &Path) -> String {
         "Measuring {} against this tree. {builds} of them build this project, which on a \
          large workspace is tens of minutes — `chock init --local --fast` switches on only the \
          {quick} that need no compiler.",
-        plural(builds + quick, "gate")
+        plural(builds.saturating_add(quick), "gate")
     )
 }
 
@@ -700,7 +684,7 @@ fn with_ignores(mut text: String) -> (String, usize) {
         if !covers(&text, entry) {
             text.push_str(entry);
             text.push('\n');
-            added += 1;
+            added = usize::saturating_add(added, 1);
         }
     }
     (text, added)
@@ -737,7 +721,8 @@ fn manifest_notes_for(manifest: &str) -> Vec<String> {
     let has_key = |name: &str| {
         lines
             .iter()
-            .any(|l| l.starts_with(name) && l[name.len()..].trim_start().starts_with(['=', '.']))
+            .filter_map(|l| l.strip_prefix(name))
+            .any(|rest| rest.trim_start().starts_with(['=', '.']))
     };
     if !has_section("[package]") {
         return Vec::new();
@@ -804,21 +789,16 @@ fn crap_kept_higher(held: &str, measured: &str, root: &Path) -> Result<String, S
     Ok(crate::gates::coverage::crap::compact(now))
 }
 
-/// Each entry of the report that the record pairs with a score, held to that score.
+/// Each entry of the report that the record pairs with a higher score, held to that score: a
+/// function that improved keeps its floor until `chock baseline --lower crap` records the gain.
 fn raise_each(report: &mut serde_json::Value, floors: &std::collections::BTreeMap<usize, f64>) {
     let entries = report["entries"].as_array_mut().into_iter().flatten();
     for (at, entry) in entries.enumerate() {
-        if let Some(was) = floors.get(&at) {
-            raise(entry, *was);
+        if let Some(was) = floors.get(&at)
+            && entry["crap"].as_f64().is_some_and(|now| now < *was)
+        {
+            entry["crap"] = serde_json::json!(was);
         }
-    }
-}
-
-/// The recorded score where it is the higher one: a function that improved keeps its floor until
-/// `chock baseline --lower crap` records the gain.
-fn raise(entry: &mut serde_json::Value, was: f64) {
-    if entry["crap"].as_f64().is_some_and(|now| now < was) {
-        entry["crap"] = serde_json::json!(was);
     }
 }
 
@@ -858,21 +838,78 @@ fn write_crap(root: &Path, json: &str, did: &str) -> bool {
 mod tests {
     use super::*;
     use crate::setup::pins::{Pin, version_pinned};
-    use std::process::Command;
+    use crate::setup::testing::{git_repo, left_unread};
+
+    /// `--help` says the usage, and nothing else, before it reads a project or a pin.
+    #[test]
+    fn help_says_the_usage_and_nothing_else() {
+        let said = std::cell::RefCell::new(String::new());
+        let ran = init(&["--help"], &|text| said.borrow_mut().push_str(text));
+        assert_eq!(ran, Ok(()));
+        assert_eq!(said.into_inner(), USAGE);
+    }
 
     #[test]
-    fn help_selects_no_installation_and_keeps_both_aliases() {
-        for argument in ["--help", "-h"] {
-            assert_eq!(
-                scope_of(&[argument]).unwrap(),
-                Scope {
-                    global: false,
-                    local: false,
-                    fast: false,
-                    help: true,
-                    downloads: false
-                }
-            );
+    fn each_set_of_flags_selects_its_halves() {
+        let scope = |global, local, fast, help| {
+            let downloads = false;
+            Ok(Scope {
+                global,
+                local,
+                fast,
+                help,
+                downloads,
+            })
+        };
+        let unknown = Err(Error::UnknownOption("--globl".to_string()));
+        for (args, want, why) in [
+            (
+                &[][..],
+                scope(true, true, false, false),
+                "no flag means both halves",
+            ),
+            (
+                &["--global"][..],
+                scope(true, false, false, false),
+                "one flag, one half",
+            ),
+            (
+                &["--local"][..],
+                scope(false, true, false, false),
+                "one flag, one half",
+            ),
+            (
+                &["--global", "--local"][..],
+                scope(true, true, false, false),
+                "both mean both",
+            ),
+            (
+                &["--help"][..],
+                scope(false, false, false, true),
+                "help installs nothing",
+            ),
+            (
+                &["-h"][..],
+                scope(false, false, false, true),
+                "help keeps both aliases",
+            ),
+            (
+                &["--fast"][..],
+                scope(true, true, true, false),
+                "fast names neither half",
+            ),
+            (
+                &["--local", "--fast"][..],
+                scope(false, true, true, false),
+                "fast leaves the half",
+            ),
+            (
+                &["--globl"][..],
+                unknown,
+                "an unknown flag is refused by name",
+            ),
+        ] {
+            assert_eq!(scope_of(args), want, "{why}");
         }
     }
 
@@ -881,41 +918,32 @@ mod tests {
         let gate = &crate::gates::cargo::modcheck::GATE;
         let debt = crate::run::report::Finding::at("src/orphan.rs", "orphan debt");
         let blocked = crate::run::report::Finding::at("src/lib.rs", "missing module");
-        let (decision, report) = debt_adoption(
-            gate,
-            Ok(run::Inspection {
-                debt: vec![debt.clone()],
-                blockers: Vec::new(),
-            }),
-        );
+        let adopted = |blockers| {
+            let debt = vec![debt.clone()];
+            debt_adoption(gate, Ok(run::Inspection { debt, blockers }))
+        };
+        let (decision, report) = adopted(Vec::new());
         assert_eq!(decision, Decision::On("ratchet: 1 finding today".into()));
         assert!(report.is_none());
-        let (_, report) = debt_adoption(
-            gate,
-            Ok(run::Inspection {
-                debt: vec![debt.clone()],
-                blockers: vec![blocked.clone()],
-            }),
-        );
-        let report = report.unwrap();
+        let report = adopted(vec![blocked.clone()]).1.unwrap();
         assert_eq!(report.verdict, crate::run::report::Verdict::Tripped);
         assert_eq!(report.findings, vec![blocked, debt]);
     }
 
+    /// Only a missing file reads as empty. A file that is not UTF-8 is an error, and so is a
+    /// `.gitignore` chock cannot read: read as empty, it lost what it held.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn only_a_missing_file_reads_as_empty_and_one_that_cannot_be_read_is_an_error() {
-        let dir = crate::testdir::make("init-held-or-empty");
+        let dir = crate::testdir::tree("init-held-or-empty", &[("held", "kept\n")]);
         assert_eq!(held_or_empty(&dir.join("absent")), Ok(String::new()));
-        fs::write(dir.join("held"), "kept\n").unwrap();
         assert_eq!(held_or_empty(&dir.join("held")), Ok("kept\n".to_string()));
         let binary = dir.join("binary");
-        fs::write(&binary, [0xff, 0xfe, b'\n']).unwrap();
-        let named = binary.display().to_string();
-        assert!(
-            matches!(held_or_empty(&binary), Err(Error::Unreadable { path, .. }) if path == named),
-            "a file that is not UTF-8 read as text"
-        );
+        left_unread(&binary, &[0xff, 0xfe, b'\n'], || held_or_empty(&binary));
+        let ignores = dir.join(".gitignore");
+        left_unread(&ignores, &[b'/', b't', 0xff, b'\n'], || {
+            add_ignores_to(&ignores)
+        });
     }
 
     /// A config somebody wrote is kept: init names only a gate that passes now and the file lacks.
@@ -924,44 +952,24 @@ mod tests {
     fn a_held_config_is_kept_and_only_a_gate_it_lacks_is_offered() {
         let dir = crate::testdir::make("init-held-config");
         let path = dir.join("config.json");
+        let write = |config: &Config| crate::project::document::render(config);
         let held = Config::of(["lint"]);
-        fs::write(&path, crate::project::document::render(&held)).unwrap();
+        fs::write(&path, write(&held)).unwrap();
         let file = crate::project::config::FILE;
         assert_eq!(
             keep_the_choices_already_made(&path, &held),
             Ok(format!("  unchanged {file}\n"))
         );
         // `wiring` on asks for every passing gate, so the gate is switched on, not offered.
-        fs::write(
-            &path,
-            crate::project::document::render(&Config::of(["lint", "wiring"])),
-        )
-        .unwrap();
+        fs::write(&path, write(&Config::of(["lint", "wiring"]))).unwrap();
+        let measured = Config::of(["lint", "typos", "wiring"]);
         assert_eq!(
-            keep_the_choices_already_made(&path, &Config::of(["lint", "typos", "wiring"])),
+            keep_the_choices_already_made(&path, &measured),
             Ok(format!(
                 "  updated   {file}: switched on typos, which pass here and `wiring` asks to be on\n"
             ))
         );
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            crate::project::document::render(&Config::of(["lint", "typos", "wiring"]))
-        );
-    }
-
-    /// A `.gitignore` chock cannot read was read as empty and rewritten holding only chock's lines.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gitignore_chock_cannot_read_is_left_byte_for_byte_as_it_was() {
-        let dir = crate::testdir::make("init-ignores-unreadable");
-        let path = dir.join(".gitignore");
-        let theirs = [b'/', b't', 0xff, b'\n'];
-        fs::write(&path, theirs).unwrap();
-        assert!(
-            matches!(add_ignores_to(&path), Err(Error::Unreadable { .. })),
-            "it was read"
-        );
-        assert_eq!(fs::read(&path).unwrap(), theirs);
+        assert_eq!(fs::read_to_string(&path).unwrap(), write(&measured));
     }
 
     #[test]
@@ -981,7 +989,7 @@ mod tests {
     /// What `crap_kept_higher` records for a project at `/w/proj`: each function and its score.
     fn scores(held: &str, measured: &str) -> Vec<(String, f64)> {
         let merged = crap_kept_higher(held, measured, Path::new("/w/proj")).unwrap();
-        let merged: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        let merged: &serde_json::Value = &serde_json::from_str(&merged).unwrap();
         let scored = |e: &serde_json::Value| {
             let function = e["function"].as_str().unwrap().to_string();
             (function, e["crap"].as_f64().unwrap())
@@ -1062,53 +1070,43 @@ mod tests {
     fn a_project_keeping_its_own_coverage_script_is_found_without_being_asked() {
         let dir = crate::testdir::make("init-coverage-found");
         write_program(&dir.join("bin/coverage"));
-        assert_eq!(
-            coverage_command(&dir),
-            Some(vec![
-                "bin/coverage".to_string(),
-                "--lcov".to_string(),
-                "{lcov}".to_string()
-            ])
-        );
+        assert_eq!(coverage_command(&dir), Some(script()));
     }
 
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn an_ordinary_project_is_left_on_the_command_cargo_can_run_itself() {
-        let dir = crate::testdir::make("init-coverage-default");
-        assert_eq!(coverage_command(&dir), None);
-    }
-
-    /// A directory carries the execute bit too, and `bin/coverage` being one is not a script chock
-    /// can run: spawning it fails in a way that reads as the project having no coverage command.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_directory_wearing_the_execute_bit_is_not_the_script() {
-        let dir = crate::testdir::make("init-coverage-directory");
-        fs::create_dir_all(dir.join("bin/coverage")).unwrap();
-        assert_eq!(coverage_command(&dir), None);
-    }
-
-    /// A file of that name nobody can execute is not the script, and running it would fail in a way
-    /// that reads as the project having no coverage rather than as chock guessing wrongly.
-    #[cfg(unix)]
-    #[test]
-    fn a_coverage_path_that_is_not_executable_is_not_taken_for_the_script() {
-        let dir = crate::testdir::make("init-coverage-not-a-program");
-        let path = dir.join("bin/coverage");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "notes about coverage").unwrap();
-        assert_eq!(coverage_command(&dir), None);
+    /// The command of the coverage script a project keeps at `bin/coverage`.
+    fn script() -> Vec<String> {
+        ["bin/coverage", "--lcov", "{lcov}"]
+            .map(String::from)
+            .to_vec()
     }
 
     #[cfg(unix)]
     fn write_program(path: &Path) {
-        use std::os::unix::fs::PermissionsExt as _;
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
+        crate::setup::testing::set_mode(path, 0o755);
+    }
+
+    /// Only a program is the script. A directory carries the execute bit too, and a file nobody
+    /// can execute would fail in a way that reads as the project having no coverage command.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_tree_with_no_program_at_the_script_path_stays_on_the_cargo_command() {
+        let unix = (
+            &[("bin/coverage", "notes about coverage")][..],
+            "a file nobody can execute",
+        );
+        let cases = [
+            (&[][..], "an ordinary project"),
+            (
+                &[("bin/coverage/README", "")][..],
+                "a directory wearing the execute bit",
+            ),
+        ];
+        for (files, why) in cases.into_iter().chain(cfg!(unix).then_some(unix)) {
+            let dir = crate::testdir::tree("init-coverage-none", files);
+            assert_eq!(coverage_command(&dir), None, "{why}");
+        }
     }
 
     /// A machine gets its tools before it has a project, or before `--local` wrote its pins.
@@ -1125,106 +1123,66 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_global_install_takes_the_projects_own_pins() {
-        let dir = crate::testdir::make("init-global-own-pins");
-        let path = dir.join(project::PIN_FILE);
-        fs::write(&path, "CARGO_NEXTEST_VERSION=0.9.1\n").unwrap();
-        let own = (
-            path.display().to_string(),
-            "CARGO_NEXTEST_VERSION=0.9.1\n".to_string(),
-        );
-        assert_eq!(pins_for(Some(&dir)), Ok(own));
+        let pins = "CARGO_NEXTEST_VERSION=0.9.1\n";
+        let dir = crate::testdir::tree("init-global-own-pins", &[(project::PIN_FILE, pins)]);
+        let path = dir.join(project::PIN_FILE).display().to_string();
+        assert_eq!(pins_for(Some(&dir)), Ok((path, pins.to_string())));
     }
 
     /// A pin file chock cannot read stops the install; a directory of that name is one.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot open a directory")]
     fn a_global_install_stops_at_a_pin_file_it_cannot_read() {
-        let blocked = crate::testdir::make("init-global-pins-unreadable");
-        fs::create_dir_all(blocked.join(project::PIN_FILE)).unwrap();
-        assert!(matches!(
-            pins_for(Some(&blocked)),
-            Err(Error::Unreadable { .. })
-        ));
+        let inside = format!("{}/README", project::PIN_FILE);
+        let blocked = crate::testdir::tree("init-global-pins-unreadable", &[(&inside, "")]);
+        let read = pins_for(Some(&blocked));
+        assert!(matches!(read, Err(Error::Unreadable { .. })), "{read:?}");
     }
 
-    /// Writing under `data/` once collided with a project's own file of the same name.
+    /// Writing under `data/` once collided with a project's own file of the same name, and a
+    /// record written pretty again once grew by 18,000 lines, one field to a line.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_recorded_baseline_lands_in_chocks_own_directory() {
+    fn the_recorded_baseline_lands_in_chocks_own_directory_one_function_to_a_line() {
         let dir = crate::testdir::make("init-crap-baseline");
         assert!(write_crap(&dir, "{\"entries\":[]}", "recorded"));
-        assert_eq!(written(&dir), serde_json::json!({"entries": []}));
-    }
-
-    /// The record `write_crap` left under `dir`.
-    fn written(dir: &Path) -> serde_json::Value {
-        let held = fs::read_to_string(dir.join(crate::gates::coverage::crap::baseline())).unwrap();
-        serde_json::from_str(&held).unwrap()
-    }
-
-    /// A record written pretty again once grew by 18,000 lines, one field to a line.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_recorded_baseline_keeps_one_function_to_a_line() {
-        let dir = crate::testdir::make("init-crap-compact");
+        let held: serde_json::Value = serde_json::from_str(&written(&dir)).unwrap();
+        assert_eq!(held, serde_json::json!({"entries": []}));
         let entry = serde_json::json!({"file": "src/a.rs", "function": "f", "crap": 2.0});
         let record = crate::gates::coverage::crap::compact(serde_json::json!({"entries": [entry]}));
         assert!(write_crap(&dir, &record, "recorded"));
-        let held = fs::read_to_string(dir.join(crate::gates::coverage::crap::baseline())).unwrap();
-        assert_eq!(held, record);
+        assert_eq!(written(&dir), record);
     }
 
-    /// `.chock` occupied by a file leaves nowhere to put the baseline, and reporting that as a
-    /// recorded baseline would leave the gate comparing against a file that was never written.
+    /// The record `write_crap` left under `dir`.
+    fn written(dir: &Path) -> String {
+        fs::read_to_string(dir.join(crate::gates::coverage::crap::baseline())).unwrap()
+    }
+
+    /// `.chock` occupied by a file, or a directory where the record goes, leaves no record, and
+    /// saying it recorded one would leave the gate comparing against a file never written.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_with_no_room_for_the_baseline_records_nothing() {
-        let dir = crate::testdir::make("init-crap-no-room");
-        fs::write(dir.join(".chock"), "not a directory").unwrap();
-        assert!(!write_crap(&dir, "{}", "recorded"));
-    }
-
-    /// A directory where the record goes cannot be written over, on any system.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_record_path_that_is_a_directory_records_nothing() {
-        let dir = crate::testdir::make("init-crap-is-a-directory");
-        fs::create_dir_all(dir.join(crate::gates::coverage::crap::baseline())).unwrap();
-        assert!(!write_crap(&dir, "{}", "recorded"));
+        let inside = format!("{}/README", crate::gates::coverage::crap::baseline());
+        let cases = [
+            (".chock", "a file where the directory goes"),
+            (inside.as_str(), "a directory where the record goes"),
+        ];
+        for (taken, why) in cases {
+            let dir = crate::testdir::tree("init-crap-no-room", &[(taken, "")]);
+            assert!(!write_crap(&dir, "{}", "recorded"), "{why}");
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn a_baseline_that_cannot_be_written_records_nothing() {
-        let dir = crate::testdir::make("init-crap-unwritable");
-        let inside = dir.join(".chock");
-        fs::create_dir_all(&inside).unwrap();
-        set_access(&inside, Access::ReadOnly);
+        let dir = crate::testdir::tree("init-crap-unwritable", &[(".chock/README", "")]);
+        crate::setup::testing::set_mode(&dir.join(".chock"), 0o555);
         let wrote = write_crap(&dir, "{}", "recorded");
-        set_access(&inside, Access::Writable);
+        crate::setup::testing::set_mode(&dir.join(".chock"), 0o755);
         assert!(!wrote);
-    }
-
-    /// What a test lets the owner of a directory do.
-    #[cfg(unix)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Access {
-        /// Read and enter, but not write.
-        ReadOnly,
-        /// Read, enter and write.
-        Writable,
-    }
-
-    #[cfg(unix)]
-    fn set_access(dir: &Path, access: Access) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = match access {
-            Access::ReadOnly => 0o555,
-            Access::Writable => 0o755,
-        };
-        let mut perms = fs::metadata(dir).unwrap().permissions();
-        perms.set_mode(mode);
-        fs::set_permissions(dir, perms).unwrap();
     }
 
     #[test]
@@ -1234,11 +1192,7 @@ mod tests {
             Some(("cargo", vec!["kani", "--version"]))
         );
         assert_eq!(setup_command("kani"), Some(("kani", vec![])));
-    }
-
-    #[test]
-    fn an_empty_setup_line_names_no_command_to_run() {
-        assert_eq!(setup_command("   "), None);
+        assert_eq!(setup_command("   "), None, "an empty line names no command");
     }
 
     /// What one command gives back.
@@ -1294,23 +1248,27 @@ mod tests {
 
     fn pinned(setup: Option<&str>) -> Pin {
         Pin {
-            key: "EXAMPLE_VERSION".to_string(),
-            crate_name: "example".to_string(),
-            command: "example".to_string(),
-            want: "1.0.0".to_string(),
             setup: setup.map(str::to_string),
-            systems: None,
-            git: None,
+            ..version_pinned("example", "1.0.0")
         }
     }
 
+    /// A command that starts and then exits non-zero is the case that separates "could not run"
+    /// from "ran and refused"; without it the success check can be dropped and nothing notices.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_setup_command_that_cannot_run_fails_the_install() {
-        assert!(!run_setup(
-            &pinned(Some("chock-no-such-command-exists")),
-            &|_| ()
-        ));
+    fn a_setup_command_passes_the_install_only_where_it_runs_and_succeeds() {
+        for (setup, want, why) in [
+            (
+                "chock-no-such-command-exists",
+                false,
+                "a command that cannot run",
+            ),
+            ("true", true, "a command that succeeds"),
+            ("false", false, "a command that runs and fails"),
+        ] {
+            assert_eq!(run_setup(&pinned(Some(setup)), &|_| ()), want, "{why}");
+        }
     }
 
     /// The false red this answers: one 500 from GitHub for a tool's bundle failed the whole install.
@@ -1327,107 +1285,32 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_line_naming_no_command_fails_rather_than_being_skipped() {
-        assert!(!run_setup(&pinned(Some("   ")), &|_| ()));
+    fn a_setup_line_naming_no_command_fails_and_no_line_needs_no_second_step() {
+        assert!(
+            !run_setup(&pinned(Some("   ")), &|_| ()),
+            "a blank line is not skipped"
+        );
+        assert!(run_setup(&pinned(None), &|_| ()), "no setup line");
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_setup_command_that_succeeds_leaves_the_install_good() {
-        assert!(run_setup(&pinned(Some("true")), &|_| ()));
-    }
-
-    /// A command that starts and then exits non-zero is the case that separates "could not run"
-    /// from "ran and refused"; without it the success check can be dropped and nothing notices.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_setup_command_that_runs_and_fails_is_not_a_successful_install() {
-        assert!(!run_setup(&pinned(Some("false")), &|_| ()));
-    }
-
-    #[test]
-    fn a_tool_with_no_setup_line_needs_no_second_step() {
-        assert!(run_setup(&pinned(None), &|_| ()));
-    }
-
+    /// An instrument is never switched on however green the tree is, and a measurable ratchet is
+    /// on from the start because its baseline is this tree.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn an_instrument_is_never_switched_on_however_green_the_tree_is() {
-        let dir = crate::testdir::make("init-decide-instrument");
+    fn each_kind_of_gate_gets_its_own_decision() {
+        let slop = [("src/a.rs", "// a\n// b\n// c\nfn f() {}\n")];
+        let dir = crate::testdir::tree("init-decide", &slop);
         let ctx = Ctx::at(&dir);
-        assert_eq!(
-            judge(&crate::gates::tools::BSIZE, &ctx).0,
-            Decision::Reports
-        );
-        assert_eq!(
-            judge(&crate::gates::tools::MUTEST, &ctx).0,
-            Decision::AskedFor
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_measurable_ratchet_is_on_from_the_start_because_its_baseline_is_this_tree() {
-        let dir = crate::testdir::make("init-decide-ratchet");
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/a.rs"), "// a\n// b\n// c\nfn f() {}\n").unwrap();
-        let ctx = Ctx::at(&dir);
-        assert_eq!(
-            judge(&crate::gates::text::slop::GATE, &ctx).0,
-            Decision::On("ratchet: 1 item today".to_string())
-        );
-    }
-
-    #[test]
-    fn no_flag_means_both_halves() {
-        assert_eq!(
-            scope_of(&[]),
-            Ok(Scope {
-                global: true,
-                local: true,
-                fast: false,
-                help: false,
-                downloads: false,
-            })
-        );
-    }
-
-    #[test]
-    fn one_flag_means_only_that_half() {
-        assert_eq!(
-            scope_of(&["--global"]),
-            Ok(Scope {
-                global: true,
-                local: false,
-                fast: false,
-                help: false,
-                downloads: false,
-            })
-        );
-        assert_eq!(
-            scope_of(&["--local"]),
-            Ok(Scope {
-                global: false,
-                local: true,
-                fast: false,
-                help: false,
-                downloads: false,
-            })
-        );
-    }
-
-    #[test]
-    fn both_flags_together_mean_both() {
-        assert_eq!(
-            scope_of(&["--global", "--local"]),
-            Ok(Scope {
-                global: true,
-                local: true,
-                fast: false,
-                help: false,
-                downloads: false,
-            })
-        );
+        for (gate, want) in [
+            (&crate::gates::tools::BSIZE, Decision::Reports),
+            (&crate::gates::tools::MUTEST, Decision::AskedFor),
+            (
+                &crate::gates::text::slop::GATE,
+                Decision::On("ratchet: 1 item today".into()),
+            ),
+        ] {
+            assert_eq!(judge(gate, &ctx).0, want, "{}", gate.name);
+        }
     }
 
     #[test]
@@ -1437,54 +1320,83 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_flag_is_refused_by_name_rather_than_ignored() {
-        assert_eq!(
-            scope_of(&["--globl"]),
-            Err(Error::UnknownOption("--globl".to_string()))
-        );
+    fn each_outcome_and_error_says_what_a_reader_has_to_do_about_it() {
+        let conflict = Written::Conflict {
+            name: "deny.toml".into(),
+            kept: "deny.toml.chock".into(),
+        };
+        let path = || "a/b".to_string();
+        for (shown, want) in [
+            (
+                Written::Created("deny.toml".into()).to_string(),
+                "  created   deny.toml",
+            ),
+            (
+                Written::Unchanged("deny.toml".into()).to_string(),
+                "  unchanged deny.toml",
+            ),
+            (
+                conflict.to_string(),
+                "  conflict  deny.toml differs — wrote deny.toml.chock, merge it yourself",
+            ),
+            (
+                Error::UnknownOption("--globl".into()).to_string(),
+                "unknown option `--globl`",
+            ),
+            (
+                Error::NotARustProject.to_string(),
+                "no Cargo.toml here or in any parent — chock installs into a Rust project",
+            ),
+            (
+                Error::Unreadable {
+                    path: path(),
+                    reason: "no such file".into(),
+                }
+                .to_string(),
+                "cannot read a/b: no such file",
+            ),
+            (
+                Error::Unwritable {
+                    path: path(),
+                    reason: "read-only".into(),
+                }
+                .to_string(),
+                "cannot write a/b: read-only",
+            ),
+            (
+                Error::NotInstalled(vec!["cargo-deny".into(), "kani".into()]).to_string(),
+                "could not install: cargo-deny, kani",
+            ),
+        ] {
+            assert_eq!(shown, want);
+        }
     }
 
-    #[test]
-    fn each_outcome_says_what_a_reader_has_to_do_about_it() {
-        assert_eq!(
-            Written::Created("deny.toml".into()).to_string(),
-            "  created   deny.toml"
-        );
-        assert_eq!(
-            Written::Unchanged("deny.toml".into()).to_string(),
-            "  unchanged deny.toml"
-        );
-        assert_eq!(
-            Written::Conflict {
-                name: "deny.toml".into(),
-                kept: "deny.toml.chock".into()
-            }
-            .to_string(),
-            "  conflict  deny.toml differs — wrote deny.toml.chock, merge it yourself"
-        );
-    }
-
+    /// A file that is not there is created with our content, and one already holding it is left
+    /// exactly as it was.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_that_is_not_there_is_created_with_our_content() {
+    fn a_file_is_created_once_and_then_left_as_it_is() {
         let dir = crate::testdir::make("init-create");
         let made = install_file(&dir, "deny.toml", "recipe:\n");
         assert_eq!(made, Ok(Written::Created("deny.toml".to_string())));
-        let text = std::fs::read_to_string(dir.join("deny.toml")).unwrap();
-        assert_eq!(text, "recipe:\n");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_already_holding_our_content_is_left_exactly_as_it_was() {
-        let dir = crate::testdir::make("init-unchanged");
-        std::fs::write(dir.join("deny.toml"), "recipe:\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("deny.toml")).unwrap(),
+            "recipe:\n"
+        );
         let kept = install_file(&dir, "deny.toml", "recipe:\n");
         assert_eq!(kept, Ok(Written::Unchanged("deny.toml".to_string())));
-        let held = std::fs::read_dir(&dir)
+        assert_eq!(names(&dir), ["deny.toml"]);
+    }
+
+    /// The name of each file in `dir`, in order.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name());
-        assert_eq!(held.collect::<Vec<_>>(), ["deny.toml"]);
+            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
     }
 
     /// Installs `text` as deny.toml and asserts it lands beside the project's own, as `kept`.
@@ -1494,89 +1406,47 @@ mod tests {
             kept: kept.to_string(),
         };
         assert_eq!(install_file(dir, "deny.toml", text), Ok(written));
-        assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), text);
+        assert_eq!(fs::read_to_string(dir.join(kept)).unwrap(), text);
     }
 
+    /// A file holding something else keeps its content and ours lands beside it; a second conflict
+    /// does not overwrite the first unmerged copy, and a third counts past the copies there.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_holding_something_else_keeps_its_content_and_ours_lands_beside_it() {
-        let dir = crate::testdir::make("init-conflict");
-        std::fs::write(dir.join("deny.toml"), "theirs\n").unwrap();
-        lands_beside(&dir, "ours\n", "deny.toml.chock");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("deny.toml")).unwrap(),
-            "theirs\n"
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_second_conflict_does_not_overwrite_the_first_unmerged_copy() {
-        let dir = crate::testdir::make("init-conflict-twice");
-        std::fs::write(dir.join("deny.toml"), "theirs\n").unwrap();
-        std::fs::write(dir.join("deny.toml.chock"), "first upgrade\n").unwrap();
-        lands_beside(&dir, "second upgrade\n", "deny.toml.chock.1");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("deny.toml.chock")).unwrap(),
-            "first upgrade\n"
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_third_conflict_counts_past_the_copies_already_there() {
-        let dir = crate::testdir::make("init-conflict-thrice");
-        std::fs::write(dir.join("deny.toml"), "theirs\n").unwrap();
-        std::fs::write(dir.join("deny.toml.chock"), "first\n").unwrap();
-        std::fs::write(dir.join("deny.toml.chock.1"), "second\n").unwrap();
-        lands_beside(&dir, "third\n", "deny.toml.chock.2");
-    }
-
-    #[test]
-    fn every_error_says_what_went_wrong_and_which_path() {
-        assert_eq!(
-            Error::UnknownOption("--globl".into()).to_string(),
-            "unknown option `--globl`"
-        );
-        assert_eq!(
-            Error::NotARustProject.to_string(),
-            "no Cargo.toml here or in any parent — chock installs into a Rust project"
-        );
-        assert_eq!(
-            Error::Unreadable {
-                path: "a/b".into(),
-                reason: "no such file".into()
+        let theirs = ("deny.toml", "theirs\n");
+        for (held, ours, kept) in [
+            (&[theirs][..], "ours\n", "deny.toml.chock"),
+            (
+                &[theirs, ("deny.toml.chock", "first upgrade\n")],
+                "second\n",
+                "deny.toml.chock.1",
+            ),
+            (
+                &[
+                    theirs,
+                    ("deny.toml.chock", "first\n"),
+                    ("deny.toml.chock.1", "second\n"),
+                ],
+                "third\n",
+                "deny.toml.chock.2",
+            ),
+        ] {
+            let dir = crate::testdir::tree("init-conflict", held);
+            lands_beside(&dir, ours, kept);
+            for (name, text) in held {
+                assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), *text, "{kept}");
             }
-            .to_string(),
-            "cannot read a/b: no such file"
-        );
-        assert_eq!(
-            Error::Unwritable {
-                path: "a/b".into(),
-                reason: "read-only".into()
-            }
-            .to_string(),
-            "cannot write a/b: read-only"
-        );
-        assert_eq!(
-            Error::NotInstalled(vec!["cargo-deny".into(), "kani".into()]).to_string(),
-            "could not install: cargo-deny, kani"
-        );
+        }
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_conflict_copy_already_holding_our_content_is_reused_so_a_re_run_adds_nothing() {
-        let dir = crate::testdir::make("init-conflict-idempotent");
-        std::fs::write(dir.join("deny.toml"), "theirs\n").unwrap();
+        let dir = crate::testdir::tree("init-conflict-idempotent", &[("deny.toml", "theirs\n")]);
         lands_beside(&dir, "ours\n", "deny.toml.chock");
         lands_beside(&dir, "ours\n", "deny.toml.chock");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
-            .collect();
-        names.sort();
-        assert_eq!(names, ["deny.toml", "deny.toml.chock"]);
+        assert_eq!(names(&dir), ["deny.toml", "deny.toml.chock"]);
     }
 
     #[cfg(unix)]
@@ -1593,15 +1463,6 @@ mod tests {
         );
     }
 
-    fn git_repo(name: &str) -> crate::testdir::Scratch {
-        let dir = crate::testdir::make(name);
-        let _ = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&dir)
-            .status();
-        dir
-    }
-
     #[test]
     fn the_fast_measurement_leaves_out_every_gate_that_needs_a_compiler() {
         for gate in gates::registry() {
@@ -1611,49 +1472,13 @@ mod tests {
     }
 
     #[test]
-    fn fast_names_neither_half_so_it_leaves_that_choice_alone() {
-        assert_eq!(
-            scope_of(&["--fast"]).unwrap(),
-            Scope {
-                global: true,
-                local: true,
-                fast: true,
-                help: false,
-                downloads: false,
-            }
-        );
-        assert_eq!(
-            scope_of(&["--local", "--fast"]).unwrap(),
-            Scope {
-                global: false,
-                local: true,
-                fast: true,
-                help: false,
-                downloads: false,
-            }
-        );
-        assert_eq!(
-            scope_of(&["--local"]).unwrap(),
-            Scope {
-                global: false,
-                local: true,
-                fast: false,
-                help: false,
-                downloads: false,
-            }
-        );
-    }
-
-    #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_ratchet_that_builds_is_switched_on_rather_than_built_twice() {
         let dir = crate::testdir::make("init-ratchet-builds");
-        let building: Vec<&str> = crate::gates::registry()
-            .iter()
-            .filter(|gate| matches!(gate.group, Group::Gates | Group::Quality))
-            .filter(|gate| gate.builds && switched_on_unmeasured(gate, &dir).is_none())
-            .map(|gate| gate.name)
-            .collect();
+        let building = crate::setup::gate_names(|gate| {
+            let checks = matches!(gate.group, Group::Gates | Group::Quality);
+            checks && gate.builds && switched_on_unmeasured(gate, &dir).is_none()
+        });
         for spared in ["binsize", "codeslop", "coverage"] {
             assert!(
                 !building.contains(&spared),
@@ -1686,25 +1511,37 @@ mod tests {
         assert!(!quick.contains("--fast"), "{quick}");
     }
 
+    /// Judges `gate` in an empty tree, and asserts init switches it on for `why` without running it.
+    fn switched_on_unrun(name: &str, gate: &run::Gate, why: &str) -> crate::testdir::Scratch {
+        let dir = crate::testdir::make(name);
+        let (decision, report) = judge(gate, &Ctx::at(&dir));
+        assert_eq!(decision, Decision::On(why.to_string()));
+        assert!(
+            decision.enables(),
+            "{} would be left out of the config",
+            gate.name
+        );
+        assert!(
+            report.is_none(),
+            "{} was run rather than switched on",
+            gate.name
+        );
+        dir
+    }
+
     /// `crap` keeps its own record, and a local run that judges it with none writes the first one.
     /// `init` writes no record, so it switches `crap` on without judging it.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_that_keeps_its_own_baseline_is_on_before_that_baseline_exists() {
-        let dir = crate::testdir::make("init-own-baseline");
         let file = crate::gates::own_baseline("crap").unwrap();
         assert_eq!(file, crate::gates::coverage::crap::baseline());
-        let ctx = crate::run::Ctx::at(&dir);
-        let (decision, report) = judge(&crate::gates::coverage::crap::GATE, &ctx);
-        assert_eq!(
-            decision,
-            Decision::On("its first record is what the first `chock run` writes".to_string())
+        let first = "its first record is what the first `chock run` writes";
+        let dir = switched_on_unrun(
+            "init-own-baseline",
+            &crate::gates::coverage::crap::GATE,
+            first,
         );
-        assert!(
-            decision.enables(),
-            "the first `chock run` would then skip it"
-        );
-        assert!(report.is_none(), "it was built rather than switched on");
         // With the file there the exemption is over. Asserted on the rule and never by judging
         // `crap` again: judging a binary gate runs it, and crap runs coverage, which runs this suite.
         fs::create_dir_all(dir.join(".chock")).unwrap();
@@ -1717,18 +1554,9 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_about_chocks_own_wiring_is_switched_on_without_being_measured() {
-        let setup: Vec<&str> = crate::gates::registry()
-            .iter()
-            .filter(|gate| gate.group == crate::run::Group::Setup)
-            .map(|gate| gate.name)
-            .collect();
+        let setup = crate::setup::gate_names(|gate| gate.group == crate::run::Group::Setup);
         assert_eq!(setup, vec!["wiring"]);
-        let dir = crate::testdir::make("init-setup-group");
-        let ctx = crate::run::Ctx::at(&dir);
-        let (decision, report) = judge(&crate::gates::wiring::GATE, &ctx);
-        assert_eq!(decision, Decision::On(WRITTEN_NOW.to_string()));
-        assert!(decision.enables(), "it would be left out of the config");
-        assert!(report.is_none(), "it was run after all");
+        switched_on_unrun("init-setup-group", &crate::gates::wiring::GATE, WRITTEN_NOW);
     }
 
     /// Every gate that reads the repository has to be measurable while init is choosing, or init
@@ -1736,17 +1564,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn init_chooses_the_gates_that_read_the_repository() {
-        let dir = crate::testdir::make("init-chooses-repo-gates");
-        let done = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&dir)
-            .status()
-            .unwrap();
-        assert!(done.success(), "{done:?}");
         let manifest = "[package]\nname = \"chosen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let files = [("Cargo.toml", manifest), ("src/lib.rs", "pub fn f() {}\n")];
+        let dir = git_repo("init-chooses-repo-gates", &files);
         let (config, said) = choose_gates(&dir, Pace::Fast);
         for gate in ["hygiene", "commits"] {
             assert!(
@@ -1782,24 +1602,15 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn selection_preserves_the_coverage_script_without_running_it() {
-        let dir = git_repo("init-select-coverage");
-        fs::write(
-            dir.join("Cargo.toml"),
-            "[package]\nname = \"probe\"\nversion = \"0.0.0\"\n[workspace]\n",
-        )
-        .unwrap();
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u8 { 1 }\n").unwrap();
+        let manifest = "[package]\nname = \"probe\"\nversion = \"0.0.0\"\n[workspace]\n";
+        let files = [
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", "pub fn answer() -> u8 { 1 }\n"),
+        ];
+        let dir = git_repo("init-select-coverage", &files);
         write_program(&dir.join("bin/coverage"));
         let (config, report) = choose_gates(&dir, Pace::Fast);
-        assert_eq!(
-            config.coverage,
-            Some(vec![
-                "bin/coverage".to_string(),
-                "--lcov".to_string(),
-                "{lcov}".to_string(),
-            ])
-        );
+        assert_eq!(config.coverage, Some(script()));
         assert!(report.contains("coverage  bin/coverage"), "{report}");
         assert!(!dir.join("lcov.info").exists());
     }
@@ -1862,11 +1673,10 @@ mod tests {
         );
         let (_, same) = updated(Config::of(["slop"]), &Config::of(["slop"]));
         assert_eq!(same, None);
-        let dir = crate::testdir::make("init-held-retired");
+        let old = crate::project::document::render(&Config::of(["slop", "links"]));
+        let dir =
+            crate::testdir::tree("init-held-retired", &[(crate::project::config::FILE, &old)]);
         let path = dir.join(crate::project::config::FILE);
-        fs::create_dir_all(dir.join(".chock")).unwrap();
-        let old = Config::of(["slop", "links"]);
-        crate::project::document::write(&path, &crate::project::document::render(&old)).unwrap();
         let report = write_local_with(&dir, &none_pass, &never_measured).unwrap();
         assert!(
             report.contains("updated   .chock/config.json: dropped links"),
@@ -1882,28 +1692,32 @@ mod tests {
         unreachable!("a held config is never measured")
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_project_that_already_says_which_checks_are_on_is_never_measured() {
-        let dir = crate::testdir::make("init-already-chosen");
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-        fs::create_dir_all(dir.join(".chock")).unwrap();
-        let held = Config::of(["slop", "nesting"]);
-        crate::project::document::write(
-            &dir.join(crate::project::config::FILE),
-            &crate::project::document::render(&held),
-        )
-        .unwrap();
+    /// A crate whose config file holds `config`.
+    fn configured(name: &str, config: &str) -> crate::testdir::Scratch {
+        let manifest = ("Cargo.toml", "[package]\nname = \"a\"\n");
+        crate::testdir::tree(name, &[manifest, (crate::project::config::FILE, config)])
+    }
 
-        // The chooser is what runs every gate against the tree, so a chooser that is never called
-        // is a tree that was never measured.
+    /// What `write_local_with` said for `dir`, and whether it measured the tree. The chooser is
+    /// what runs every gate against the tree, so a chooser never called is a tree never measured.
+    fn measured_local(dir: &Path) -> (String, bool) {
         let measured = std::cell::Cell::new(false);
-        let never = |at: &Path| {
+        let counted = |at: &Path| {
             measured.set(true);
             stub_choice(at)
         };
-        let report = write_local_with(&dir, &none_pass, &never).unwrap();
-        assert!(!measured.get(), "the tree was measured:\n{report}");
+        let report = write_local_with(dir, &none_pass, &counted).unwrap();
+        (report, measured.get())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_project_that_already_says_which_checks_are_on_is_never_measured() {
+        let held = Config::of(["slop", "nesting"]);
+        let text = crate::project::document::render(&held);
+        let dir = configured("init-already-chosen", &text);
+        let (report, measured) = measured_local(&dir);
+        assert!(!measured, "the tree was measured:\n{report}");
         assert!(
             report.contains("already says which checks are on"),
             "{report}"
@@ -1922,17 +1736,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_config_that_cannot_be_read_is_measured_past() {
-        let dir = crate::testdir::make("init-unreadable-config");
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-        fs::create_dir_all(dir.join(".chock")).unwrap();
-        fs::write(dir.join(crate::project::config::FILE), "{ not a config").unwrap();
-        let measured = std::cell::Cell::new(false);
-        let counted = |at: &Path| {
-            measured.set(true);
-            stub_choice(at)
-        };
-        let report = write_local_with(&dir, &none_pass, &counted).unwrap();
-        assert!(measured.get(), "the tree was not measured:\n{report}");
+        let (report, measured) =
+            measured_local(&configured("init-unreadable-config", "{ not a config"));
+        assert!(measured, "the tree was not measured:\n{report}");
     }
 
     #[test]
@@ -1960,20 +1766,15 @@ mod tests {
                 dir.display()
             )
         );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("deny.toml")).unwrap(),
-            DENY
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join(project::PIN_FILE)).unwrap(),
-            PIN_FILE
-        );
+        for (file, want) in [("deny.toml", DENY), (project::PIN_FILE, PIN_FILE)] {
+            assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), want, "{file}");
+        }
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn write_local_in_a_git_repository_reports_the_hooks_too() {
-        let dir = git_repo("init-local-git");
+        let dir = git_repo("init-local-git", &[]);
         let report = write_local_with(&dir, &none_pass, &stub_choice).unwrap();
         assert!(report.contains("declared"), "{report}");
         // Declared, so nothing on disk: the hook a repository runs is whichever chock is installed.
@@ -2005,41 +1806,24 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_with_both_draws_no_note() {
-        assert_eq!(
-            manifest_notes_for(
-                "[package]\nlicense = \"MIT\"\n\n[lints.rust]\nunsafe_code = \"deny\"\n\n[workspace]\n"
+    fn a_manifest_that_declares_each_draws_no_note() {
+        let lints = "\nunsafe_code = \"deny\"\n\n[workspace]\n";
+        for (package, why) in [
+            ("license = \"MIT\"\n\n[lints.rust]", "a manifest with both"),
+            (
+                "license.workspace = true",
+                "an inherited license counts as declared",
             ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn an_inherited_license_counts_as_declared() {
-        assert_eq!(
-            manifest_notes_for(
-                "[package]\nlicense.workspace = true\nunsafe_code = \"deny\"\n\n[workspace]\n"
+            (
+                "license-file = \"LICENSE\"",
+                "a license file counts as a license",
             ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_license_file_counts_as_a_license() {
-        assert_eq!(
-            manifest_notes_for(
-                "[package]\nlicense-file = \"LICENSE\"\nunsafe_code = \"deny\"\n\n[workspace]\n"
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_virtual_workspace_root_with_no_package_draws_no_note() {
-        assert_eq!(
-            manifest_notes_for("[workspace]\nmembers = [\"a\"]\n"),
-            Vec::<String>::new()
-        );
+        ] {
+            let notes = manifest_notes_for(&format!("[package]\n{package}{lints}"));
+            assert_eq!(notes, Vec::<String>::new(), "{why}");
+        }
+        let root = manifest_notes_for("[workspace]\nmembers = [\"a\"]\n");
+        assert_eq!(root, Vec::<String>::new(), "a virtual workspace root");
     }
 
     #[test]
@@ -2150,7 +1934,7 @@ mod tests {
         let failing = text.replace("sh -c true", "sh -c false");
         assert_eq!(fetched(&failing, &tools), ["j"]);
         let home = root.join("tools");
-        let set = |text: &str, at: usize| set_up(&pins(text)[at], &home);
+        let set = |text: &str, at: usize| set_up(pins(text).get(at).unwrap(), &home);
         assert_eq!(
             (set(&text, 0), set(&failing, 0), set(&text, 1)),
             (true, false, true)

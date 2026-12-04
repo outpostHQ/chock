@@ -5,21 +5,21 @@ use crate::project::workspace::{Metadata, Package};
 
 use crate::project;
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// Counts the dependencies that run code during a build, by crate and kind.
-pub const GATE: Gate = Gate {
-    name: "supply",
-    about: "dependencies that execute code during a build, by crate and kind",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("supply-v1")),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "supply",
+    Group::Quality,
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "crate(s) running code at build time",
     },
-};
+    "dependencies that execute code during a build, by crate and kind",
+)
+.reading(Reads::cargo("supply-v1"));
 
 fn measure(ctx: &Ctx) -> Result<Series, String> {
     running_code(&project::resolved(&ctx.root)?)

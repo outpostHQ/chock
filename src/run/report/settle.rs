@@ -30,9 +30,10 @@ const NAMED: usize = 10;
 /// The names in full up to `NAMED`, then how many more.
 #[must_use]
 pub fn some_of(names: &[String]) -> String {
+    let first = names.get(..NAMED).unwrap_or(names).join(", ");
     match names.len().saturating_sub(NAMED) {
-        0 => names.join(", "),
-        more => format!("{} and {more} more", names[..NAMED].join(", ")),
+        0 => first,
+        more => format!("{first} and {more} more"),
     }
 }
 
@@ -97,10 +98,6 @@ impl Settled {
         self.record.set(&report.gate, series);
     }
 
-    fn writes(&self) -> bool {
-        !(self.first.is_empty() && self.lowered.is_empty() && self.measures.is_empty())
-    }
-
     /// Writes the record where this run changed it, and says what it did. At a commit the file
     /// goes into the commit, unless it holds a change nobody staged.
     pub(super) fn written(
@@ -123,7 +120,7 @@ impl Settled {
         measured: &[String],
         index: Option<&std::path::Path>,
     ) -> String {
-        if !self.writes() {
+        if self.first.is_empty() && self.lowered.is_empty() && self.measures.is_empty() {
             return self.said();
         }
         // The file names the chock that wrote it, as `chock baseline` leaves it.
@@ -152,7 +149,7 @@ impl Settled {
             (!gates.is_empty()).then(|| format!("{what} {}", gates.join(", ")))
         };
         // `take` and `forgotten` keep both totals of each gate they list.
-        let by = |gates: &[String]| -> Vec<String> {
+        let listed = |gates: &[String]| -> Vec<String> {
             let moved = |gate: &String| {
                 let totals = self.moved.get(gate);
                 let said = totals.map(|(was, now)| format!(" ({was} to {now})"));
@@ -166,7 +163,7 @@ impl Settled {
         } else {
             format!(": {next}")
         };
-        let waiting = part("measured less for", &by(&self.waiting)).map(|said| {
+        let waiting = part("measured less for", &listed(&self.waiting)).map(|said| {
             format!("{said}, and the pre-commit hook lowers the record at the next commit{next}")
         });
         let measures = some_of(&self.measures);
@@ -175,7 +172,7 @@ impl Settled {
         [
             part("wrote the first record for", &self.first),
             measures,
-            part("lowered the record for", &by(&self.lowered)),
+            part("lowered the record for", &listed(&self.lowered)),
             waiting,
         ]
         .into_iter()

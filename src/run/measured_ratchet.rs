@@ -2,8 +2,8 @@
 
 use super::compare::{compared, placed};
 use super::{
-    Ctx, Gate, Kind, Measurement, held_against, newly_measured, numbered, rekeyed, rerun,
-    takes_first, touched,
+    Ctx, Gate, Kind, Measurement, held_against, newly_measured, numbered, rekeyed, takes_first,
+    touched,
 };
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Finding, GateReport, Verdict};
@@ -18,62 +18,74 @@ fn first_notes(gate: &Gate, findings: Vec<Finding>) -> Vec<Finding> {
         .collect()
 }
 
-/// A gate's first local run: what it measured is its record from here on, written whatever the
-/// verdict. A file the change touched is still held to zero where the project asks that.
-fn first_record(gate: &Gate, ctx: &Ctx, read: Measurement, keys: Keys, unit: &str) -> GateReport {
-    let now = read.series;
-    let total = now.summed();
-    let mut report = numbered(gate, Verdict::Pass, total, total, unit);
-    report.findings = first_notes(gate, read.findings);
-    if let Err(why) = touched(&mut report, gate, ctx, &now, &now, keys, &read.details) {
-        return GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &why);
-    }
-    report.tightened = Some(now);
-    report
+/// What a measured gate rules with: the gate, the run, how its rows are keyed, and their unit.
+#[derive(Clone, Copy)]
+pub(super) struct Ruling<'a> {
+    pub(super) gate: &'a Gate,
+    pub(super) ctx: &'a Ctx,
+    pub(super) keys: Keys,
+    pub(super) unit: &'a str,
 }
 
-pub(super) fn measured_ratchet(
-    gate: &Gate,
-    ctx: &Ctx,
-    read: Measurement,
-    keys: Keys,
-    unit: &str,
-) -> GateReport {
-    if let Err(why) = portable(&read.series) {
-        return GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &why);
+impl Ruling<'_> {
+    /// The verdict on `read` against the gate's record, or the reason it cannot rule.
+    pub(super) fn measured(self, read: Measurement) -> Result<GateReport, String> {
+        portable(&read.series)?;
+        if takes_first(self.gate, self.ctx) {
+            return self.first_record(read);
+        }
+        let Self {
+            gate,
+            ctx,
+            keys,
+            unit,
+        } = self;
+        let now = read.series;
+        let total = now.summed();
+        let was = held_against(gate, ctx, &now);
+        let added = newly_measured(gate, ctx, &now, &was);
+        let mut against = was.clone();
+        against.0.extend(added.0.clone());
+        let holds = |file: &str| ctx.root.join(file).is_file();
+        let regroup = regrouped(gate, &now, &against, keys, &holds);
+        let recount = recounted(ctx.baseline.unit(gate.name), unit);
+        if let Some(reason) = regroup.or(recount) {
+            return Err(reason);
+        }
+        let (verdict, findings) = compared(&now, &against, keys, gate.name, unit, &read.details);
+        let mut report = numbered(gate, verdict, total, against.summed(), unit);
+        report.findings = findings;
+        report.findings.extend(read.findings);
+        touched(&mut report, gate, ctx, &now, &against, keys, &read.details)?;
+        lock_in(&mut report, gate, ctx, now.tightened(&was, keys), &was);
+        report.new_measures = added;
+        Ok(report)
     }
-    if takes_first(gate, ctx) {
-        return first_record(gate, ctx, read, keys, unit);
+
+    /// A gate's first local run: what it measured is its record from here on, written whatever
+    /// the verdict. A file the change touched is still held to zero where the project asks that.
+    fn first_record(self, read: Measurement) -> Result<GateReport, String> {
+        let now = read.series;
+        let total = now.summed();
+        let mut report = numbered(self.gate, Verdict::Pass, total, total, self.unit);
+        report.findings = first_notes(self.gate, read.findings);
+        let (gate, ctx, keys) = (self.gate, self.ctx, self.keys);
+        touched(&mut report, gate, ctx, &now, &now, keys, &read.details)?;
+        report.tightened = Some(now);
+        Ok(report)
     }
-    let now = read.series;
-    let total = now.summed();
-    let was = held_against(gate, ctx, &now);
-    let added = newly_measured(gate, ctx, &now, &was);
-    let mut against = was.clone();
-    against.0.extend(added.0.clone());
-    let regroup = regrouped(gate, &now, &against, keys);
-    let recount = recounted(ctx.baseline.unit(gate.name), unit);
-    if let Some(reason) = regroup.or(recount) {
-        return GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &reason);
-    }
-    let (verdict, findings) = compared(&now, &against, keys, gate.name, unit, &read.details);
-    let mut report = numbered(gate, verdict, total, against.summed(), unit);
-    report.findings = findings;
-    report.findings.extend(read.findings);
-    if let Err(why) = touched(&mut report, gate, ctx, &now, &against, keys, &read.details) {
-        return GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &why);
-    }
-    lock_in(&mut report, gate, ctx, now.tightened(&was, keys), &was);
-    report.new_measures = added;
-    report
 }
 
 /// A reader that re-keys makes every old key absent and every new one look like new debt.
-fn regrouped(gate: &Gate, now: &Series, was: &Series, keys: Keys) -> Option<String> {
-    if matches!(gate.kind, Kind::Debt { .. }) {
-        return None;
-    }
-    rekeyed(now, was, keys)
+fn regrouped(
+    gate: &Gate,
+    now: &Series,
+    was: &Series,
+    keys: Keys,
+    holds: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let debt = matches!(gate.kind, Kind::Debt { .. });
+    rekeyed(now, was, keys, holds).filter(|_| !debt)
 }
 
 /// A gate that changes what it counts keeps its keys, so only the unit tells the numbers apart.

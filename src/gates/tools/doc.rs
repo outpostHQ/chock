@@ -10,11 +10,14 @@ use crate::exec;
 use crate::run::{Ctx, Outcome};
 
 pub(super) fn check(ctx: &Ctx) -> Result<Outcome, String> {
-    let scopes = scopes(&crate::project::metadata(&ctx.root)?)?;
+    let text = crate::project::metadata(&ctx.root)?;
+    let members: Option<Metadata> = serde_json::from_str(&text).ok();
     let asked: Vec<String> = ctx.features.iter().chain(&ctx.build).cloned().collect();
-    checked(&ctx.root, &scopes, &asked, &|args| {
-        exec::run_env("cargo", args, &ctx.root, &[("RUSTDOCFLAGS", "-D warnings")])
-            .map_err(|e| e.to_string())
+    let flags = [("RUSTDOCFLAGS", "-D warnings")];
+    checked(&ctx.root, &scopes(&text)?, &asked, &|args| {
+        let args = super::suite::for_named(args, members.as_ref());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        exec::run_env("cargo", &args, &ctx.root, &flags).map_err(|e| e.to_string())
     })
 }
 
@@ -224,7 +227,7 @@ mod tests {
     /// The false green this answers: the first package to fail ended the check before the rest ran.
     #[test]
     fn every_failing_package_is_listed_and_not_only_the_first() {
-        let run = |args: &[&str]| Ok(documented(args[4]));
+        let run = |args: &[&str]| Ok(documented(args.get(4).unwrap()));
         let places = |scopes: &[&str]| {
             let scopes: Vec<Option<String>> = scopes.iter().map(|s| Some((*s).into())).collect();
             let outcome = checked(Path::new("/w"), &scopes, &[], &run).unwrap();

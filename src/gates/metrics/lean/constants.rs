@@ -23,18 +23,28 @@ impl Value {
     /// The value of a literal, its sign included; `None` for any other expression, and for a
     /// `bool`, a `char` or bytes, whose few values repeat by chance.
     fn of(expr: &Expr) -> Option<Self> {
-        match expr {
-            Expr::Lit(lit) => match &lit.lit {
-                Lit::Str(text) => Some(Self::Text(text.value())),
-                Lit::Int(int) => Some(Self::Number(int.base10_digits().to_string())),
-                Lit::Float(float) => Some(Self::Number(float.base10_digits().to_string())),
-                _ => None,
-            },
-            Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => match Self::of(&unary.expr) {
+        if let Expr::Unary(unary) = expr
+            && matches!(unary.op, UnOp::Neg(_))
+        {
+            return match Self::of(&unary.expr) {
                 Some(Self::Number(digits)) => Some(Self::Number(format!("-{digits}"))),
                 _ => None,
-            },
-            _ => None,
+            };
+        }
+        let Expr::Lit(lit) = expr else {
+            return None;
+        };
+        match &lit.lit {
+            Lit::Str(text) => Some(Self::Text(text.value())),
+            Lit::Int(int) => Some(Self::Number(int.base10_digits().to_string())),
+            Lit::Float(float) => Some(Self::Number(float.base10_digits().to_string())),
+            Lit::Bool(_)
+            | Lit::Char(_)
+            | Lit::Byte(_)
+            | Lit::ByteStr(_)
+            | Lit::CStr(_)
+            | Lit::Verbatim(_)
+            | _ => None,
         }
     }
 
@@ -110,16 +120,16 @@ impl Constants {
                 held.entry(text).or_insert(it);
             }
         }
-        let shadow = |(text, it): (&str, &Declared)| {
+        let shadow = |(text, constant): (&str, &Declared)| {
             let mut at = self.written.iter().filter(|written| written.text == text);
             let first = at.next()?;
-            let said = format!("the constant `{}` holds this text", it.name);
+            let said = format!("the constant `{}` holds this text", constant.name);
             let mut finding = Finding::at(&first.file, &said).line(first.line).candidate();
             let others = at.map(|more| Place::at("also written", &more.file, more.line));
-            finding.places = std::iter::once(it.place("constant"))
+            finding.places = std::iter::once(constant.place("constant"))
                 .chain(others)
                 .collect();
-            finding.fix = Some(format!("name `{}` in place of the text", it.name));
+            finding.fix = Some(format!("name `{}` in place of the text", constant.name));
             Some(finding)
         };
         held.into_iter().filter_map(shadow).collect()
@@ -181,12 +191,12 @@ impl Reader<'_> {
     /// A file's or a module's own items; a constant deeper than these is not declared.
     fn items(&mut self, items: &[Item]) {
         for item in items {
-            match item {
-                Item::Const(it) => self.declare(&it.ident, &it.expr, &it.attrs),
-                Item::Static(it) if matches!(it.mutability, StaticMutability::None) => {
-                    self.declare(&it.ident, &it.expr, &it.attrs);
-                }
-                _ => {}
+            if let Item::Const(it) = item {
+                self.declare(&it.ident, &it.expr, &it.attrs);
+            } else if let Item::Static(it) = item
+                && matches!(it.mutability, StaticMutability::None)
+            {
+                self.declare(&it.ident, &it.expr, &it.attrs);
             }
         }
     }
@@ -270,16 +280,16 @@ mod tests {
         for (shown, src) in files {
             constants.add(shown, src);
         }
-        let shown = |it: Finding| {
-            assert_eq!(it.grade, Grade::Candidate);
-            let places: Vec<String> = it.places.iter().map(Place::render).collect();
-            let line = it.line.unwrap_or_default();
-            let item = it.item.unwrap_or_default();
-            let fix = it.fix.unwrap_or_default();
+        let shown = |finding: Finding| {
+            assert_eq!(finding.grade, Grade::Candidate);
+            let places: Vec<String> = finding.places.iter().map(Place::render).collect();
+            let line = finding.line.unwrap_or_default();
+            let item = finding.item.unwrap_or_default();
+            let fix = finding.fix.unwrap_or_default();
             format!(
                 "{}:{line} {item}: {}; {}; {fix}",
-                it.file,
-                it.message,
+                finding.file,
+                finding.message,
                 places.join(", ")
             )
         };

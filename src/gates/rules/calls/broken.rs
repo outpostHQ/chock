@@ -106,9 +106,10 @@ impl Functions {
 
 impl<'ast> Visit<'ast> for Functions {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let owner = match &*node.self_ty {
-            syn::Type::Path(path) => path.path.segments.last().map(|last| last.ident.to_string()),
-            _ => None,
+        let owner = if let syn::Type::Path(path) = &*node.self_ty {
+            path.path.segments.last().map(|last| last.ident.to_string())
+        } else {
+            None
         };
         self.impls.push(owner.unwrap_or_else(|| "impl".to_string()));
         syn::visit::visit_item_impl(self, node);

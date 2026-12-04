@@ -6,21 +6,21 @@ use std::collections::BTreeMap;
 use crate::copies::{At, LIMITS, Tree, copied, groups};
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// The `copies` gate: copied code in every language that chock reads, not only in Rust.
-pub const GATE: Gate = Gate {
-    name: "copies",
-    about: "lines of code that another place in the tree says too, per file, in ten languages",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("copies-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "copies",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "copied line(s) of code",
     },
-};
+    "lines of code that another place in the tree says too, per file, in ten languages",
+)
+.reading(Reads::tree("copies-v1"));
 
 /// How many copies of one file a finding names, and how many places of each.
 const NAMED: usize = 5;
@@ -82,6 +82,11 @@ mod tests {
     const COPY: &str = "let total = add(price, tax);\nif total > limit { refuse(total); }\n\
                         store.put(total + fee * 3);\nfor row in rows { print(row, \"paid\"); }\n";
 
+    /// What the gate measures on a tree of `files`.
+    fn measured_tree(name: &str, files: &[(&str, &str)]) -> Measurement {
+        measure(&Held::tree(name, files)).unwrap()
+    }
+
     fn said(place: &Place) -> String {
         format!(
             "{} {}:{}-{:?}",
@@ -99,8 +104,7 @@ mod tests {
             ("src/c.rs", "x();\n"),
             ("d.py", COPY),
         ];
-        let ctx = Held::tree("gate-copies", &files);
-        let read = measure(&ctx).unwrap();
+        let read = measured_tree("gate-copies", &files);
         let counts = crate::testdir::rows(&read.series);
         assert_eq!(counts, [("src/a.rs", 4), ("src/b.rs", 8)]);
         let detail = read.details.get("src/b.rs").unwrap();
@@ -129,8 +133,7 @@ mod tests {
     fn a_finding_names_some_copies_and_some_places_of_each() {
         let many: Vec<String> = (0..8).map(|at| format!("f{at}.rs")).collect();
         let files: Vec<(&str, &str)> = many.iter().map(|name| (name.as_str(), COPY)).collect();
-        let ctx = Held::tree("gate-copies-places", &files);
-        let read = measure(&ctx).unwrap();
+        let read = measured_tree("gate-copies-places", &files);
         let places = &read.details.get("f0.rs").unwrap().places;
         let roles: Vec<&str> = places.iter().map(|place| place.role.as_str()).collect();
         assert_eq!(
@@ -140,16 +143,15 @@ mod tests {
             ]
         );
         let one = format!("{COPY}k(1);\n").repeat(8);
-        let ctx = Held::tree("gate-copies-own", &[("a.rs", one.as_str()), ("b.rs", COPY)]);
-        let read = measure(&ctx).unwrap();
+        let read = measured_tree("gate-copies-own", &[("a.rs", one.as_str()), ("b.rs", COPY)]);
         let places = &read.details.get("a.rs").unwrap().places;
         let copies = places.iter().filter(|place| place.role == "copy").map(said);
         let lines = [
-            "1-Some(5)",
-            "6-Some(10)",
-            "11-Some(15)",
-            "16-Some(20)",
-            "21-Some(25)",
+            "1-Some(4)",
+            "6-Some(9)",
+            "11-Some(14)",
+            "16-Some(19)",
+            "21-Some(24)",
         ];
         let named: Vec<String> = lines
             .iter()
@@ -166,8 +168,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_with_no_copy_has_no_count_and_one_that_cannot_be_read_has_no_answer() {
-        let ctx = Held::tree("gate-copies-none", &[("a.rs", COPY)]);
-        let read = measure(&ctx).unwrap();
+        let read = measured_tree("gate-copies-none", &[("a.rs", COPY)]);
         assert_eq!(
             (&read.series.0, &read.details),
             (

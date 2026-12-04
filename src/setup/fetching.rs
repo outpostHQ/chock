@@ -96,7 +96,7 @@ pub(super) fn starting(pin: &Pin, how: Fetch) -> String {
 /// What cargo is asked for one pin. binstall never takes a third-party build cache, only the
 /// release the tool publishes itself, and falls back to compiling when there is none.
 pub(super) fn fetch_args(pin: &Pin, how: Fetch) -> Vec<String> {
-    let at = format!("{}@{}", pin.crate_name, pin.want);
+    let versioned = format!("{}@{}", pin.crate_name, pin.want);
     // `--force`: cargo keeps a crates.io build of the same version, and the commit replaces it.
     let args = match &pin.git {
         Some(git) => {
@@ -109,7 +109,7 @@ pub(super) fn fetch_args(pin: &Pin, how: Fetch) -> Vec<String> {
             "--locked",
             "--disable-strategies",
             "quick-install",
-            &at,
+            &versioned,
         ],
         None => vec![
             "install",
@@ -127,19 +127,23 @@ mod tests {
     use super::*;
     use crate::setup::pins::{self, version_pinned};
 
+    /// Each tool is announced before it starts, with how it will arrive.
     #[test]
     fn binstall_takes_the_tools_own_release_and_a_compile_takes_the_crate_at_its_pin() {
-        let pin = &pins::parse("CARGO_DENY_VERSION=0.20.2\n").unwrap()[0];
+        let parsed = pins::parse("CARGO_DENY_VERSION=0.20.2\n").unwrap();
+        let pin = parsed.first().unwrap();
+        assert_eq!(
+            starting(pin, Fetch::Binstall),
+            "  installing cargo-deny 0.20.2 — its own prebuilt release where it has one, else compiled"
+        );
+        assert_eq!(
+            starting(pin, Fetch::Compile),
+            "  installing cargo-deny 0.20.2 — compiled from crates.io"
+        );
+        let binstall = "binstall -y --locked --disable-strategies quick-install cargo-deny@0.20.2";
         assert_eq!(
             fetch_args(pin, Fetch::Binstall),
-            [
-                "binstall",
-                "-y",
-                "--locked",
-                "--disable-strategies",
-                "quick-install",
-                "cargo-deny@0.20.2"
-            ]
+            binstall.split(' ').collect::<Vec<_>>()
         );
         assert_eq!(
             fetch_args(pin, Fetch::Compile),
@@ -153,17 +157,18 @@ mod tests {
             "CARGO_ACL_VERSION=0.9.0\nCARGO_ACL_OS=linux\nOUTPOST_VERSION=0.0.0\nCARGO_SORT_VERSION=2.1.4\n",
         )
         .unwrap();
-        let (acl, outpost, sort) = (&parsed[0], &parsed[1], &parsed[2]);
-        assert_eq!(not_fetched(acl, "linux"), None);
-        assert_eq!(
-            not_fetched(acl, "macos").as_deref(),
-            Some("  skipped   cargo-acl — runs only on linux, so macos has no use for it")
-        );
-        assert_eq!(
-            not_fetched(outpost, "linux").as_deref(),
-            Some("  local     outpost — not on crates.io; build it from its checkout")
-        );
-        assert_eq!(not_fetched(sort, "windows"), None);
+        let [acl, outpost, sort]: &[_; 3] = parsed.as_slice().try_into().unwrap();
+        let skipped = "  skipped   cargo-acl — runs only on linux, so macos has no use for it";
+        let local = "  local     outpost — not on crates.io; build it from its checkout";
+        let cases = [
+            (acl, "linux", None),
+            (acl, "macos", Some(skipped)),
+            (outpost, "linux", Some(local)),
+            (sort, "windows", None),
+        ];
+        for (pin, os, said) in cases {
+            assert_eq!(not_fetched(pin, os).as_deref(), said, "{os}");
+        }
     }
 
     #[test]
@@ -182,19 +187,6 @@ mod tests {
         assert_eq!(
             not_fetched(&version_pinned("cargo-deny", "0.0.1"), "linux"),
             None
-        );
-    }
-
-    #[test]
-    fn each_tool_is_announced_before_it_starts_with_how_it_will_arrive() {
-        let pin = &pins::parse("CARGO_DENY_VERSION=0.20.2\n").unwrap()[0];
-        assert_eq!(
-            starting(pin, Fetch::Binstall),
-            "  installing cargo-deny 0.20.2 — its own prebuilt release where it has one, else compiled"
-        );
-        assert_eq!(
-            starting(pin, Fetch::Compile),
-            "  installing cargo-deny 0.20.2 — compiled from crates.io"
         );
     }
 

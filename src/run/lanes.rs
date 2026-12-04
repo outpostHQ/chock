@@ -19,7 +19,7 @@ pub(super) fn in_lanes(gates: &[&Gate], ctx: &Ctx, told: Told<'_>) -> Vec<Option
 
 /// The MB the lanes may plan for: a quarter stays free for what the record did not see.
 fn room(available_mb: u64) -> u64 {
-    available_mb / 4 * 3
+    (available_mb / 4).saturating_mul(3)
 }
 
 /// The lanes as indexes into `gates`: the gates on the suite's target directory, those that build
@@ -30,33 +30,30 @@ pub(super) fn lanes_of(
     peaks: &[(String, u64)],
     room: u64,
 ) -> Vec<Vec<usize>> {
+    let named = |at: usize| gates.get(at).map_or("", |gate| gate.name);
     let (apart, beside): (Vec<usize>, Vec<usize>) = gates
         .iter()
         .enumerate()
         .filter(|(_, gate)| gate.builds)
         .map(|(at, _)| at)
-        .partition(|&at| crate::gates::builds_apart(gates[at].name, &ctx.build));
+        .partition(|&at| crate::gates::builds_apart(named(at), &ctx.build));
     let peak = |at: &usize| {
         peaks
             .iter()
-            .find(|(name, _)| name == gates[*at].name)
+            .find(|(name, _)| name == named(*at))
             .map(|(_, mb)| *mb)
     };
     let alone = alone(
         &beside,
         &apart,
-        &|at| crate::gates::builds_alone(gates[at].name),
+        &|at| crate::gates::builds_alone(named(at)),
         &peak,
         room,
     );
     // The lane of the gate `at` follows, when that gate runs alone.
     let led = |at: usize| {
-        let (_, leader) =
-            (crate::gates::FOLLOWS.iter()).find(|(gate, _)| *gate == gates[at].name)?;
-        alone
-            .iter()
-            .copied()
-            .find(|&lead| gates[lead].name == *leader)
+        let (_, leader) = (crate::gates::FOLLOWS.iter()).find(|(gate, _)| *gate == named(at))?;
+        alone.iter().copied().find(|&lead| named(lead) == *leader)
     };
     let rest = (beside.iter().copied())
         .filter(|&at| !alone.contains(&at) && led(at).is_none())
@@ -88,7 +85,8 @@ fn alone(
         let tried = [alone.as_slice(), &[at]].concat();
         // With no record there is no lane: the sum is `None`.
         let held = tried.iter().map(peak).sum::<Option<u64>>();
-        if held.is_some_and(|mb| mb + most(beside, &tried) + most(apart, &[]) <= room) {
+        let others = most(beside, &tried).saturating_add(most(apart, &[]));
+        if held.is_some_and(|mb| mb.saturating_add(others) <= room) {
             alone = tried;
         }
     }
@@ -134,9 +132,10 @@ mod tests {
 
     #[test]
     fn a_gate_runs_alone_only_while_every_peak_that_would_run_at_once_fits() {
-        let mb = [Some(30), Some(10), Some(20), Some(5)];
+        let peaks = [Some(30), Some(10), Some(20), Some(5)];
+        let peak = |at: &usize| *peaks.get(*at).unwrap();
         let alone_at = |at: usize| at != 1;
-        let fits = |room| alone(&[0, 1, 2], &[3], &alone_at, &|at: &usize| mb[*at], room);
+        let fits = |room| alone(&[0, 1, 2], &[3], &alone_at, &peak, room);
         assert_eq!(fits(65), [0, 2], "30 + 20 + 10 + 5");
         assert_eq!(
             fits(64),
@@ -144,7 +143,7 @@ mod tests {
             "30 + 20 + 5, the suite's lane holding 20 while 0 runs"
         );
         assert!(fits(54).is_empty(), "either one alone needs 55");
-        let unrecorded = |at: &usize| mb[*at].filter(|_| *at != 0);
+        let unrecorded = |at: &usize| peak(at).filter(|_| *at != 0);
         let free = alone(&[0, 1, 2], &[3], &alone_at, &unrecorded, 1000);
         assert_eq!(free, [2], "a gate with no record stays in its lane");
     }
@@ -160,7 +159,7 @@ mod tests {
         timed.tests_ms.insert("chock a".to_string(), 7);
         report::remember(&dir, &[held, timed], "0.2.0").unwrap();
         assert_eq!(recorded_peaks(&dir), [("mutest".to_string(), 9)]);
-        assert_eq!(recorded_tests(&dir, "miri")["chock a"], 7);
+        assert_eq!(recorded_tests(&dir, "miri").get("chock a"), Some(&7));
         assert!(recorded_tests(&dir, "mutest").is_empty());
     }
 }

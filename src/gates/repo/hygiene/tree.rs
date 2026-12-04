@@ -126,12 +126,12 @@ fn credentials_in(path: &str, text: &str, declared: &[Credential<'_>]) -> Vec<Fi
         let own = || declared.iter().find(|credential| holds(line, credential));
         known.or_else(|| own().map(|credential| credential.name))
     };
-    text.lines()
-        .enumerate()
-        .filter_map(|(index, line)| shape(line).map(|found| (index, found)))
-        .map(|(index, found)| {
+    (1..)
+        .zip(text.lines())
+        .filter_map(|(number, line)| shape(line).map(|found| (number, found)))
+        .map(|(number, found)| {
             Finding::at(path, "a credential literal: remove it and rotate the key")
-                .line(u32::try_from(index + 1).unwrap_or(u32::MAX))
+                .line(u32::try_from(number).unwrap_or(u32::MAX))
                 .item(found)
         })
         .collect()

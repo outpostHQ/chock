@@ -134,7 +134,11 @@ impl Report {
         changed: Option<&Changed>,
     ) -> Self {
         let counts = |shown: &str, line: u32| {
-            let touched = |lines: &Vec<(u32, u32)>| lines.iter().any(|at| holds(*at, line));
+            let touched = |lines: &Vec<(u32, u32)>| {
+                lines
+                    .iter()
+                    .any(|&(first, last)| first <= line && line <= last)
+            };
             changed.is_none_or(|changed| changed.get(shown).is_some_and(touched))
         };
         let mut code_lines = 0;
@@ -231,10 +235,6 @@ const PLACES: usize = 8;
 
 /// How many parameters of a group the text shows; JSON has all of them.
 const PARAMETERS: usize = 8;
-
-fn holds((first, last): (u32, u32), line: u32) -> bool {
-    first <= line && line <= last
-}
 
 /// How much of `whole` the `part` is, out of 100 and rounded to two places.
 pub(crate) fn percent(part: usize, whole: usize) -> f64 {
@@ -464,16 +464,16 @@ mod tests {
             ("c.rs", &other),
             ("d.rs", &other),
         ];
-        let found = report(&files, &["--top", "1"], None);
-        assert_eq!((found.groups, found.rows.len()), (2, 1));
+        let top = |count| report(&files, &["--top", count], None);
+        let (one, all) = (top("1"), top("0"));
+        let more = "\n1 more group(s); `--top 0` shows all of them\n";
+        let text = one.render();
         assert!(
-            found
-                .render()
-                .ends_with("\n1 more group(s); `--top 0` shows all of them\n")
+            text.ends_with(more) && !all.render().contains("more group(s)"),
+            "{text}"
         );
-        let found = report(&files, &["--top", "0"], None);
-        assert_eq!((found.groups, found.rows.len()), (2, 2));
-        assert!(!found.render().contains("more group(s)"));
+        let rows = [one.groups, one.rows.len(), all.groups, all.rows.len()];
+        assert_eq!(rows, [2, 1, 2, 2]);
     }
 
     #[test]

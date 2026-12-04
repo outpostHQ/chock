@@ -18,7 +18,7 @@ const INFORMATION: u8 = 3;
 const PLACES: usize = 10;
 
 /// The command that opens another place of a copy, in an action and in a lens.
-const OPEN: &str = "chock.open";
+pub(super) const OPEN: &str = "chock.open";
 
 /// The protocol's number for a request that the server understood and cannot do.
 const FAILED: i64 = -32803;
@@ -296,7 +296,7 @@ impl Found {
     }
 }
 
-fn able() -> Value {
+pub(super) fn able() -> Value {
     json!({
         "capabilities": {
             "textDocumentSync": {"openClose": true, "change": WHOLE_TEXT, "save": true},

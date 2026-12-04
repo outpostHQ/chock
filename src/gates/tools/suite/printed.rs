@@ -49,7 +49,7 @@ fn under_each(out: &exec::Output) -> BTreeMap<String, Vec<String>> {
             let Some(test) = failed(line) else {
                 continue;
             };
-            let mut below: Vec<String> = (lines[at + 1..].iter())
+            let mut below: Vec<String> = (lines.iter().skip(at.saturating_add(1)))
                 .take_while(|line| !ends(line))
                 .take(UNDER)
                 .cloned()

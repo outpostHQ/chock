@@ -13,21 +13,21 @@ use crate::gates::source::targets::{TARGET_DIRS, join};
 use crate::project;
 use crate::project::{MANIFEST, crate_dir};
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// Fails a declared feature that nothing reaches, or a `cfg(feature)` the package never declares.
-pub const GATE: Gate = Gate {
-    name: "features",
-    about: "every declared feature is reached by something, and every `cfg(feature)` names a \
-            feature the package declares",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("features-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "features",
+    Group::Quality,
+    Kind::Debt {
         inspect,
         unit: "feature declaration issue(s)",
     },
-};
+    "every declared feature is reached by something, and every `cfg(feature)` names a \
+     feature the package declares",
+)
+.reading(Reads::cargo("features-v1"));
 
 const BUILD_SCRIPT: &str = "build.rs";
 
@@ -309,7 +309,7 @@ fn named(tokens: TokenStream, out: &mut Vec<Site>) {
         match tree {
             TokenTree::Literal(value) if follows => out.extend(site_of(value)),
             TokenTree::Group(group) => named(group.stream(), out),
-            _ => {}
+            TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
     }
 }
@@ -317,13 +317,11 @@ fn named(tokens: TokenStream, out: &mut Vec<Site>) {
 /// The feature a string literal names, at its line; `None` for a literal of another kind.
 fn site_of(value: proc_macro2::Literal) -> Option<Site> {
     let line = u32::try_from(value.span().start().line).unwrap_or(u32::MAX);
-    match syn::Lit::new(value) {
-        syn::Lit::Str(text) => Some(Site {
-            feature: text.value(),
-            line,
-        }),
-        _ => None,
-    }
+    let syn::Lit::Str(text) = syn::Lit::new(value) else {
+        return None;
+    };
+    let feature = text.value();
+    Some(Site { feature, line })
 }
 
 /// Finds each `cfg` or `cfg_attr` in loose macro tokens and reads its condition.
@@ -342,16 +340,16 @@ fn gated(tokens: TokenStream, out: &mut Vec<Site>) {
 /// The parenthesised condition after a `cfg` ident, stepping over the `!` of the macro form.
 fn condition(trees: &[TokenTree], at: usize) -> Option<TokenStream> {
     let next = trees.get(at.wrapping_add(1))?;
-    let holder = match next {
-        TokenTree::Punct(bang) if bang.as_char() == '!' => trees.get(at.wrapping_add(2))?,
-        other => other,
+    let bang = matches!(next, TokenTree::Punct(bang) if bang.as_char() == '!');
+    let holder = if bang {
+        trees.get(at.wrapping_add(2))?
+    } else {
+        next
     };
-    match holder {
-        TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis => {
-            Some(group.stream())
-        }
-        _ => None,
-    }
+    let TokenTree::Group(group) = holder else {
+        return None;
+    };
+    (group.delimiter() == Delimiter::Parenthesis).then(|| group.stream())
 }
 
 /// Every `CARGO_FEATURE_…` string literal in a build script. Tokens, not the syntax tree, because
@@ -380,7 +378,6 @@ fn literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::baseline::Baseline;
 
     const ROOT: &str = "/w";
 
@@ -412,11 +409,7 @@ mod tests {
     fn rendered(features: &str, extra: &str, files: &[(&str, &str)]) -> Vec<String> {
         let mut all = vec![(MANIFEST, "")];
         all.extend_from_slice(files);
-        faults(root(), &metadata(features, extra), &tree(&all))
-            .unwrap()
-            .iter()
-            .map(Finding::render)
-            .collect()
+        Finding::rendered(&faults(root(), &metadata(features, extra), &tree(&all)).unwrap())
     }
 
     fn features_of(src: &str) -> Vec<String> {
@@ -435,42 +428,36 @@ mod tests {
         );
     }
 
+    /// Each case declares a feature that a cfg, cargo, a dependency, another feature, a target or a
+    /// build script reaches, so nothing is reported.
     #[test]
-    fn a_feature_a_cfg_reads_is_not_reported() {
-        assert_eq!(
-            rendered(
-                r#""live":[]"#,
-                "",
-                &[("src/lib.rs", "#[cfg(feature = \"live\")]\nfn f() {}\n")]
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn the_default_feature_is_read_by_cargo_itself_and_never_reported() {
-        assert_eq!(
-            rendered(r#""default":[]"#, "", &[("src/lib.rs", "")]),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn an_optional_dependency_is_not_reported_as_an_unreferenced_feature() {
-        let extra = r#","dependencies":[{"name":"serde","optional":true}]"#;
-        assert_eq!(
-            rendered(r#""serde":[]"#, extra, &[("src/lib.rs", "")]),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_renamed_optional_dependency_is_known_by_the_name_the_manifest_uses() {
-        let extra = r#","dependencies":[{"name":"real","optional":true,"rename":"alias"}]"#;
-        assert_eq!(
-            rendered(r#""alias":[]"#, extra, &[("src/lib.rs", "")]),
-            Vec::<String>::new()
-        );
+    fn a_feature_something_reaches_is_not_reported() {
+        let optional = r#","dependencies":[{"name":"serde","optional":true}]"#;
+        let renamed = r#","dependencies":[{"name":"real","optional":true,"rename":"alias"}]"#;
+        let required = r#","targets":[{"required-features":["testkit"]}]"#;
+        let reads_env = "fn main() {\n    let on = std::env::var(\"CARGO_FEATURE_SLOW_TESTS\").is_ok();\n    println!(\"{on}\");\n}\n";
+        let probe = "#[cfg(feature = \"probe\")]\nfn probe() {}\nfn main() {}\n";
+        let live = ("src/lib.rs", "#[cfg(feature = \"live\")]\nfn f() {}\n");
+        let serde = ("src/lib.rs", "#[cfg(feature = \"serde\")]\nfn f() {}\n");
+        let module = ("src/lib.rs", "#[cfg(feature = \"tabular\")]\nmod df;\n");
+        let (empty, plain) = (("src/lib.rs", ""), ("src/lib.rs", "fn f() {}\n"));
+        let cases: [(&str, &str, (&str, &str)); 11] = [
+            (r#""live":[]"#, "", live),
+            (r#""default":[]"#, "", empty),
+            (r#""serde":[]"#, optional, empty),
+            (r#""alias":[]"#, renamed, empty),
+            (r#""tabular":["polars/lazy"]"#, "", plain),
+            (r#""leaf":[],"production":["leaf"]"#, "", empty),
+            (r#""testkit":[]"#, required, empty),
+            (r#""slow-tests":[]"#, "", (BUILD_SCRIPT, reads_env)),
+            ("", optional, serde),
+            (r#""tabular":[]"#, "", module),
+            (r#""probe":[]"#, "", (BUILD_SCRIPT, probe)),
+        ];
+        for (features, extra, file) in cases {
+            let found = rendered(features, extra, &[file]);
+            assert_eq!(found, Vec::<String>::new(), "{features} {extra}");
+        }
     }
 
     #[test]
@@ -487,30 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_that_exists_only_to_turn_a_dependency_feature_on_is_not_reported() {
-        assert_eq!(
-            rendered(
-                r#""tabular":["polars/lazy"]"#,
-                "",
-                &[("src/lib.rs", "fn f() {}\n")]
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_feature_another_feature_activates_is_referenced_by_the_manifest() {
-        assert_eq!(
-            rendered(
-                r#""leaf":[],"production":["leaf"]"#,
-                "",
-                &[("src/lib.rs", "")]
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
     fn a_dep_entry_in_another_features_list_does_not_vouch_for_a_feature_of_that_name() {
         assert_eq!(
             rendered(
@@ -519,24 +482,6 @@ mod tests {
                 &[("src/lib.rs", "")]
             ),
             [format!("Cargo.toml: demo: serde: {DECLARED}")]
-        );
-    }
-
-    #[test]
-    fn a_feature_a_target_cannot_be_built_without_is_referenced() {
-        let extra = r#","targets":[{"required-features":["testkit"]}]"#;
-        assert_eq!(
-            rendered(r#""testkit":[]"#, extra, &[("src/lib.rs", "")]),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_feature_a_build_script_reads_through_its_cargo_variable_is_referenced() {
-        let src = "fn main() {\n    let on = std::env::var(\"CARGO_FEATURE_SLOW_TESTS\").is_ok();\n    println!(\"{on}\");\n}\n";
-        assert_eq!(
-            rendered(r#""slow-tests":[]"#, "", &[(BUILD_SCRIPT, src)]),
-            Vec::<String>::new()
         );
     }
 
@@ -558,19 +503,6 @@ mod tests {
                 &[("src/lib.rs", "#[cfg(feature = \"nightly\")]\nfn f() {}\n")]
             ),
             [format!("src/lib.rs:1: nightly: {UNDECLARED}")]
-        );
-    }
-
-    #[test]
-    fn an_optional_dependency_declares_the_feature_a_cfg_tests() {
-        let extra = r#","dependencies":[{"name":"serde","optional":true}]"#;
-        assert_eq!(
-            rendered(
-                "",
-                extra,
-                &[("src/lib.rs", "#[cfg(feature = \"serde\")]\nfn f() {}\n")]
-            ),
-            Vec::<String>::new()
         );
     }
 
@@ -608,27 +540,6 @@ mod tests {
                 format!("src/a.rs:1: ghost: {UNDECLARED}"),
                 format!("src/b.rs:1: ghost: {UNDECLARED}"),
             ]
-        );
-    }
-
-    #[test]
-    fn a_cfg_on_a_module_declaration_counts_as_reading_the_feature() {
-        assert_eq!(
-            rendered(
-                r#""tabular":[]"#,
-                "",
-                &[("src/lib.rs", "#[cfg(feature = \"tabular\")]\nmod df;\n")]
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_cfg_in_a_build_script_counts_as_reading_the_feature() {
-        let src = "#[cfg(feature = \"probe\")]\nfn probe() {}\nfn main() {}\n";
-        assert_eq!(
-            rendered(r#""probe":[]"#, "", &[(BUILD_SCRIPT, src)]),
-            Vec::<String>::new()
         );
     }
 
@@ -677,10 +588,12 @@ mod tests {
 
     #[test]
     fn a_feature_key_with_no_equals_sign_names_nothing() {
-        assert_eq!(
-            features_of("#[cfg(feature, \"a\")]\nfn f() {}\n"),
-            Vec::<String>::new()
-        );
+        for src in ["#[cfg(feature, \"a\")]", "#[cfg(\"a\")]", "#[cfg(= \"a\")]"] {
+            assert_eq!(
+                features_of(&format!("{src}\nfn f() {{}}\n")),
+                Vec::<String>::new()
+            );
+        }
     }
 
     #[test]
@@ -840,11 +753,7 @@ mod tests {
     }
 
     fn workspace_faults(files: &[(&str, &str)]) -> Vec<String> {
-        faults(root(), &workspace(), &tree(files))
-            .unwrap()
-            .iter()
-            .map(Finding::render)
-            .collect()
+        Finding::rendered(&faults(root(), &workspace(), &tree(files)).unwrap())
     }
 
     #[test]
@@ -911,8 +820,9 @@ mod tests {
         );
     }
 
-    fn ctx_of(files: &[(&str, &str)]) -> crate::testdir::Held {
-        crate::testdir::Held::tree("gate-features", files)
+    /// What the gate finds in a scratch tree of `files`; it must run.
+    fn inspected(files: &[(&str, &str)]) -> Inspection {
+        inspect(&crate::testdir::Held::tree("gate-features", files)).unwrap()
     }
 
     const CRATE: &str = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
@@ -920,54 +830,40 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_gate_runs_cargo_against_a_real_tree_and_reports_what_it_finds() {
-        let ctx = ctx_of(&[
-            (
-                MANIFEST,
-                &format!("{CRATE}\n[features]\nstale = []\n\n[workspace]\n"),
-            ),
-            ("src/lib.rs", "pub fn f() {}\n"),
-        ]);
-        let inspection = inspect(&ctx).unwrap();
+        let manifest = format!("{CRATE}\n[features]\nstale = []\n\n[workspace]\n");
+        let inspection = inspected(&[(MANIFEST, &manifest), ("src/lib.rs", "pub fn f() {}\n")]);
         assert_eq!(inspection.blockers, Vec::new());
-        assert_eq!(inspection.debt[0].file, MANIFEST);
-        assert_eq!(inspection.debt[0].item.as_deref(), Some("probe: stale"));
+        let first = inspection.debt.first().unwrap();
+        assert_eq!(first.file, MANIFEST);
+        assert_eq!(first.item.as_deref(), Some("probe: stale"));
     }
 
+    /// Every feature is read, and the one cfg of a fixture directory is not the crate's own.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_real_tree_whose_features_are_all_read_passes() {
-        let ctx = ctx_of(&[
-            (
-                MANIFEST,
-                &format!("{CRATE}\n[features]\nlive = []\n\n[workspace]\n"),
-            ),
-            ("src/lib.rs", "#[cfg(feature = \"live\")]\npub fn f() {}\n"),
-        ]);
-        assert_eq!(inspect(&ctx).unwrap(), Inspection::default());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_cfg_inside_a_fixture_directory_is_not_the_surrounding_crates_own() {
-        let ctx = ctx_of(&[
-            (MANIFEST, &format!("{CRATE}\n[workspace]\n")),
-            ("src/lib.rs", "pub fn f() {}\n"),
-            (
-                "src/evals/fixtures/before.rs",
-                "#[cfg(feature = \"tree-sitter-tags\")]\nfn g() {}\n",
-            ),
-        ]);
-        assert_eq!(inspect(&ctx).unwrap(), Inspection::default());
+        let live = format!("{CRATE}\n[features]\nlive = []\n\n[workspace]\n");
+        let bare = format!("{CRATE}\n[workspace]\n");
+        let reads = "#[cfg(feature = \"live\")]\npub fn f() {}\n";
+        let fixture = "#[cfg(feature = \"tree-sitter-tags\")]\nfn g() {}\n";
+        let trees: [&[(&str, &str)]; 2] = [
+            &[(MANIFEST, live.as_str()), ("src/lib.rs", reads)],
+            &[
+                (MANIFEST, bare.as_str()),
+                ("src/lib.rs", "pub fn f() {}\n"),
+                ("src/evals/fixtures/before.rs", fixture),
+            ],
+        ];
+        for files in trees {
+            assert_eq!(inspected(files), Inspection::default());
+        }
     }
 
     /// chock declares no feature, so its own tree must come out clean.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn chocks_own_tree_invents_nothing() {
-        let ctx = Ctx::for_root(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-            Baseline::empty("0.1.0"),
-        );
+        let ctx = Ctx::at(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert_eq!(inspect(&ctx).unwrap(), Inspection::default());
     }
 }

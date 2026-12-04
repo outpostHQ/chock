@@ -17,12 +17,42 @@ pub mod splits;
 pub mod testlint;
 pub mod unsafety;
 
-/// The lines where a rule's `hits` found `pattern`; the tests of `blocking` and `clones` read it.
+/// A tree to measure: its directory name, its files as (path, source), and the rows it should give.
 #[cfg(test)]
-fn lines_of(hits: Result<Vec<(&'static str, u32)>, String>, pattern: &str) -> Vec<u32> {
-    let hits = hits.unwrap();
-    hits.into_iter()
-        .filter(|(found, _)| *found == pattern)
-        .map(|(_, line)| line)
-        .collect()
+type TreeCase<'a> = (
+    &'a str,
+    Vec<(&'a str, String)>,
+    crate::gates::testing::Rows<'a>,
+);
+
+/// What a rule's `hits` gives for one source: each pattern it found, at its line.
+#[cfg(test)]
+type Hits = Result<Vec<(&'static str, u32)>, String>;
+
+/// Checks that `measure` reads each case's tree as the rows it expects, and that the tree the
+/// parser rejects stops it with a reason that starts with `failure`.
+#[cfg(test)]
+fn each_tree_measures(
+    measure: fn(&crate::run::Ctx) -> Result<crate::run::Measurement, String>,
+    cases: &[TreeCase<'_>],
+    failure: &str,
+) {
+    let measured = |name: &str, files: &[(&str, &str)]| {
+        let dir = crate::testdir::tree(name, files);
+        measure(&crate::run::Ctx::at(&dir)).map(|read| read.series)
+    };
+    for (name, files, expected) in cases {
+        let series = measured(name, &crate::gates::testing::borrowed(files)).unwrap();
+        assert_eq!(crate::testdir::rows(&series), *expected, "{name}");
+    }
+    let err = measured("unparsable", &crate::testdir::UNPARSABLE).unwrap_err();
+    assert!(err.starts_with(failure), "{err}");
+}
+
+/// Checks that `hits` finds in each source the patterns, at the lines, that it expects.
+#[cfg(test)]
+fn hits_each(hits: fn(&str) -> Hits, cases: &[(&str, &[(&str, u32)])]) {
+    for (src, expected) in cases {
+        assert_eq!(hits(src).unwrap(), *expected, "{src}");
+    }
 }

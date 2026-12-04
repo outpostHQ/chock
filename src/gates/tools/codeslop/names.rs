@@ -73,9 +73,7 @@ impl Names {
         let first = self.bindings.len();
         for ident in idents {
             let name = unraw(ident);
-            let seen = self.bindings[first..]
-                .iter()
-                .any(|bound| bound.name == name);
+            let seen = (self.bindings.iter().skip(first)).any(|bound| bound.name == name);
             if !short(&name) || seen {
                 continue;
             }
@@ -114,19 +112,27 @@ impl Names {
         }
     }
 
+    /// Visits `body` in a scope of its own, where `enter` binds first.
+    fn scoped_block(&mut self, enter: impl FnOnce(&mut Self), body: &syn::Block) {
+        self.scoped(|names| {
+            enter(names);
+            names.visit_block(body);
+        });
+    }
+
     /// The condition of an `if` or a `while`: each `let` in it binds for the rest of the chain and
     /// for the body.
     fn conditions(&mut self, cond: &syn::Expr) {
-        match cond {
-            syn::Expr::Let(binding) => {
-                self.visit_expr(&binding.expr);
-                self.bind(&binding.pat, Site::Elsewhere);
-            }
-            syn::Expr::Binary(chain) if matches!(chain.op, syn::BinOp::And(_)) => {
-                self.conditions(&chain.left);
-                self.conditions(&chain.right);
-            }
-            other => self.visit_expr(other),
+        if let syn::Expr::Let(binding) = cond {
+            self.visit_expr(&binding.expr);
+            self.bind(&binding.pat, Site::Elsewhere);
+        } else if let syn::Expr::Binary(chain) = cond
+            && matches!(chain.op, syn::BinOp::And(_))
+        {
+            self.conditions(&chain.left);
+            self.conditions(&chain.right);
+        } else {
+            self.visit_expr(cond);
         }
     }
 
@@ -201,27 +207,18 @@ impl<'ast> Visit<'ast> for Names {
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         self.visit_expr(&node.expr);
-        self.scoped(|names| {
-            names.bind(&node.pat, Site::ForLoop);
-            names.visit_block(&node.body);
-        });
+        self.scoped_block(|names| names.bind(&node.pat, Site::ForLoop), &node.body);
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        self.scoped(|names| {
-            names.conditions(&node.cond);
-            names.visit_block(&node.then_branch);
-        });
+        self.scoped_block(|names| names.conditions(&node.cond), &node.then_branch);
         if let Some((_, otherwise)) = &node.else_branch {
             self.visit_expr(otherwise);
         }
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.scoped(|names| {
-            names.conditions(&node.cond);
-            names.visit_block(&node.body);
-        });
+        self.scoped_block(|names| names.conditions(&node.cond), &node.body);
     }
 
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
@@ -275,7 +272,15 @@ fn bound<'p>(pat: &'p syn::Pat, out: &mut Vec<&'p syn::Ident>) {
             .for_each(|field| bound(&field.pat, out)),
         // A constant, literal, macro, path, range, rest or wildcard binds nothing, and a shape a
         // later syn adds binds nothing chock can see.
-        _ => {}
+        syn::Pat::Const(_)
+        | syn::Pat::Lit(_)
+        | syn::Pat::Macro(_)
+        | syn::Pat::Path(_)
+        | syn::Pat::Range(_)
+        | syn::Pat::Rest(_)
+        | syn::Pat::Verbatim(_)
+        | syn::Pat::Wild(_)
+        | _ => {}
     }
 }
 
@@ -366,24 +371,20 @@ mod tests {
         assert_eq!(found(source), vec![3]);
     }
 
+    /// A closure, a match arm, an `if let`, a `while let`, each `let` of a chain, a guard, a `let ...
+    /// else`, a `let` with no value and a typed closure input each bind.
     #[test]
-    fn a_closure_a_match_arm_an_if_let_and_a_while_let_each_bind() {
+    fn each_pattern_of_a_closure_an_arm_a_condition_or_a_let_binds() {
         let gap = "        a();\n".repeat(5);
-        let source = format!(
+        let arms = format!(
             "fn f() {{\n    let _ = |x| {{\n{gap}        b(x)\n    }};\n\
              match g() {{\n        Some(m) => {{\n{gap}        b(m)\n        }}\n        None => {{}}\n    }}\n\
              if let Some(n) = g() {{\n{gap}        b(n);\n    }}\n\
              while let Some(w) = g() {{\n{gap}        b(w);\n    }}\n}}\n"
         );
-        assert_eq!(found(&source), vec![2, 11, 21, 29]);
-    }
-
-    /// Each `let` of a chain binds, a guard and a `let ... else` bind, and an `else` reads outside
-    /// the `if`. Mutant: a chain read as one expression binds neither `p` nor `q`.
-    #[test]
-    fn a_let_chain_a_guard_and_a_let_else_each_bind() {
-        let gap = "        a();\n".repeat(5);
-        let source = [
+        // An `else` reads outside the `if`. Mutant: a chain read as one expression binds neither
+        // `p` nor `q`.
+        let chain = [
             "fn f() {\n    let Some(e) = g() else {\n        return;\n    };\n",
             "    if let Some(p) = g() && let Some(q) = h(p) && ready() {\n",
             &gap,
@@ -393,21 +394,20 @@ mod tests {
             "            b(m)\n        }\n        _ => {}\n    }\n}\n",
         ]
         .concat();
-        assert_eq!(found(&source), vec![2, 5, 16]);
-    }
-
-    /// A `let` with no value binds, and so does a typed closure input. Mutant: a typed pattern
-    /// that binds nothing loses `x`.
-    #[test]
-    fn a_let_with_no_value_and_a_typed_input_each_bind() {
-        let gap = "        a();\n".repeat(5);
-        let source = [
+        // Mutant: a typed pattern that binds nothing loses `x`.
+        let typed = [
             "fn f() {\n    let v;\n    let _ = |x: u8| {\n",
             &gap,
             "        b(x)\n    };\n    b(v);\n}\n",
-        ]
-        .concat();
-        assert_eq!(found(&source), vec![2, 3]);
+        ];
+        let cases: [(String, &[u32]); 3] = [
+            (arms, &[2, 11, 21, 29]),
+            (chain, &[2, 5, 16]),
+            (typed.concat(), &[2, 3]),
+        ];
+        for (source, want) in cases {
+            assert_eq!(found(&source), want, "{source}");
+        }
     }
 
     /// Tokens that are no list of expressions are read one by one, into groups and strings, and

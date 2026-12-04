@@ -385,7 +385,7 @@ pub(crate) fn said(values: usize, blocks: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::lex::Lang;
-    use super::super::samples::{COPY, Dice, SEEDS, code};
+    use super::super::samples::{COPY, Dice, SEEDS, assorted, code};
     use super::*;
 
     fn file(source: &str) -> File {
@@ -428,49 +428,53 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_differs_becomes_a_parameter() {
-        let found = compared(
-            COPY,
-            &COPY.replace("limit", "most").replace("\"paid\"", "\"due\""),
-        );
-        assert_eq!(found.likeness, Some(Likeness::Renamed));
-        assert_eq!(found.percent, 96);
-        assert_eq!(
-            values(&found),
-            [
-                ("limit", "most", (2, 2), false),
-                ("\"paid\"", "\"due\"", (4, 4), false)
-            ]
-        );
-        assert_eq!(found.plan(), "keep one; 2 values become parameters");
+    fn a_value_that_differs_becomes_a_parameter_unless_both_places_declare_it() {
+        let due = COPY.replace("limit", "most").replace("\"paid\"", "\"due\"");
+        let sum = COPY
+            .replace("total", "sum")
+            .replace("row ", "line ")
+            .replace("row,", "line,");
+        for (other, percent, said, plan) in [
+            (
+                due,
+                96,
+                [
+                    ("limit", "most", (2, 2), false),
+                    ("\"paid\"", "\"due\"", (4, 4), false),
+                ],
+                "keep one; 2 values become parameters",
+            ),
+            (
+                sum,
+                100,
+                [
+                    ("total", "sum", (1, 1), true),
+                    ("row", "line", (4, 4), true),
+                ],
+                "keep one, and call it from the other places",
+            ),
+        ] {
+            let found = compared(COPY, &other);
+            assert_eq!(
+                (found.likeness, found.percent),
+                (Some(Likeness::Renamed), percent)
+            );
+            assert_eq!(
+                (values(&found), found.plan()),
+                (said.to_vec(), plan.to_string())
+            );
+        }
         let found = compared(COPY, &COPY.replace("limit", "most"));
         assert_eq!(found.plan(), "keep one; 1 value becomes a parameter");
-    }
-
-    #[test]
-    fn a_name_that_both_places_declare_needs_no_parameter() {
-        let found = compared(
-            COPY,
-            &COPY
-                .replace("total", "sum")
-                .replace("row ", "line ")
-                .replace("row,", "line,"),
-        );
-        assert_eq!(found.percent, 100);
-        assert_eq!(
-            values(&found),
-            [
-                ("total", "sum", (1, 1), true),
-                ("row", "line", (4, 4), true)
-            ]
-        );
-        assert_eq!(found.plan(), "keep one, and call it from the other places");
         let other = COPY.replace("let total = add", "total = add");
-        let found = compared(&other, &other.replace("total", "sum"));
-        assert_eq!(found.values.first().map(|value| value.own), Some(false));
-        let half = COPY.replace("let total", "let x, total");
-        let found = compared(&half, &half.replace("total", "sum"));
-        assert_eq!(found.values.first().map(|value| value.own), Some(false));
+        for left in [other, COPY.replace("let total", "let x, total")] {
+            let found = compared(&left, &left.replace("total", "sum"));
+            assert_eq!(
+                found.values.first().map(|value| value.own),
+                Some(false),
+                "{left}"
+            );
+        }
     }
 
     #[test]
@@ -482,46 +486,28 @@ mod tests {
             head.join("\n"),
             tail.join("\n")
         );
-        let found = compared(COPY, &more);
-        assert_eq!(found.likeness, Some(Likeness::Edited));
-        assert_eq!(
-            found.blocks,
-            [Block {
-                left: None,
-                right: Some((4, 4))
-            }]
-        );
-        assert_eq!(found.plan(), "keep the common part; 1 block differs");
-        let back = compared(&more, COPY);
-        assert_eq!(
-            back.blocks,
-            [Block {
-                left: Some((4, 4)),
-                right: None
-            }]
-        );
         let first = format!("log.write(now(), 7);\n{COPY}");
-        let found = compared(&first, COPY);
-        assert_eq!(
-            found.blocks,
-            [Block {
-                left: Some((1, 1)),
-                right: None
-            }]
-        );
-        let last = format!("{COPY}log.write(now(), 7);\nlog.end(now(), 8);\n");
-        let found = compared(&last.replace("limit", "most"), COPY);
-        assert_eq!(
-            found.blocks,
-            [Block {
-                left: Some((6, 7)),
-                right: None
-            }]
-        );
-        assert_eq!(
-            found.plan(),
-            "keep the common part; 1 value becomes a parameter, and 1 block differs"
-        );
+        let last =
+            format!("{COPY}log.write(now(), 7);\nlog.end(now(), 8);\n").replace("limit", "most");
+        let one = "keep the common part; 1 block differs";
+        for (older, newer, (left, right), plan) in [
+            (COPY, more.as_str(), (None, Some((4, 4))), one),
+            (more.as_str(), COPY, (Some((4, 4)), None), one),
+            (first.as_str(), COPY, (Some((1, 1)), None), one),
+            (
+                last.as_str(),
+                COPY,
+                (Some((6, 7)), None),
+                "keep the common part; 1 value becomes a parameter, and 1 block differs",
+            ),
+        ] {
+            let found = compared(older, newer);
+            assert_eq!(
+                (found.likeness, found.plan()),
+                (Some(Likeness::Edited), plan.to_string())
+            );
+            assert_eq!(found.blocks, [Block { left, right }], "{older}");
+        }
     }
 
     #[test]
@@ -577,27 +563,22 @@ mod tests {
     fn the_order_of_the_places_does_not_change_the_answer() {
         for seed in 1..=SEEDS {
             let mut dice = Dice::new(seed);
-            let mut source = || {
-                let parts = (0..3)
-                    .map(|_| code(u64::try_from(dice.roll(3)).unwrap() + 1, 2 + dice.roll(3)));
-                parts.collect::<String>()
-            };
-            let (x, y) = (source(), source());
+            let (x, y) = (assorted(&mut dice, 3, 3), assorted(&mut dice, 3, 3));
             assert_eq!(compared(&x, &y), compared(&y, &x).flipped(), "{x}\n{y}");
         }
     }
 
     #[test]
     fn of_two_alignments_that_weigh_the_same_the_order_of_the_places_picks_one() {
-        let (x, y) = ("+ + + + +\n- - - - -\n", "- - - - -\n+ + + + +\n");
-        let found = compared(x, y);
+        let (ups, downs) = ("+ + + + +\n- - - - -\n", "- - - - -\n+ + + + +\n");
+        let found = compared(ups, downs);
         let only = |left, right| Block { left, right };
         let blocks = [only(None, Some((1, 1))), only(Some((2, 2)), None)];
         assert_eq!(
             found.blocks, blocks,
             "the lines of `+` stand for each other"
         );
-        assert_eq!(compared(y, x), found.flipped());
+        assert_eq!(compared(downs, ups), found.flipped());
     }
 
     #[test]

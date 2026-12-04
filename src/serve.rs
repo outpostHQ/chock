@@ -8,7 +8,7 @@ use std::io::{BufRead, Read as _, Write};
 
 use serde_json::{Value, json};
 
-pub(crate) use lsp::lsp;
+pub(crate) use lsp::{bridged, lsp};
 pub(crate) use mcp::mcp;
 
 /// The most bytes of one message: a client that sends more does not speak this protocol.

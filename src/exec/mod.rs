@@ -5,6 +5,7 @@ pub mod budget;
 pub mod fixed;
 mod holding;
 mod marked;
+mod paced;
 pub(crate) mod peak;
 mod process;
 mod tree;
@@ -17,6 +18,9 @@ use std::process::{Command, Stdio};
 use holding::Holding;
 use marked::last_line;
 pub(crate) use marked::{marked, marked_at};
+#[cfg(test)]
+use paced::never;
+use paced::{Paced, pacing, waits};
 use process::Process;
 
 /// The most output kept per stream. The rest is drained and dropped, since a full pipe would block
@@ -246,6 +250,15 @@ fn diagnostic(stream: &str, text: &str) -> String {
     )
 }
 
+/// A server that speaks over its stdin and stdout for as long as its client does, so no limit.
+/// # Errors
+/// When the program cannot start.
+pub fn served(program: &str, args: &[&str], cwd: &Path) -> std::io::Result<std::process::Child> {
+    let mut started = Command::new(program);
+    started.args(args).current_dir(cwd);
+    started.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
+}
+
 /// The text with terminal colour escapes removed, each from `\x1b` to the next letter.
 #[must_use]
 pub fn strip_colour(line: &str) -> String {
@@ -389,6 +402,41 @@ impl Watchdog for () {
     }
 }
 
+/// A test's watchdog with fixed answers, which stops a run at `stage`.
+#[cfg(test)]
+pub(crate) struct Answering {
+    pub(crate) poll: Result<(), String>,
+    pub(crate) complete: Result<(), String>,
+    pub(crate) stage: Stage,
+}
+
+#[cfg(test)]
+impl Answering {
+    /// Refuses `poll` and `complete` with the words given for each, and passes the other.
+    pub(crate) fn new(poll: Option<&str>, complete: Option<&str>) -> Self {
+        let refused = |said: Option<&str>| said.map_or(Ok(()), |said| Err(said.to_string()));
+        let (poll, complete) = (refused(poll), refused(complete));
+        Self {
+            poll,
+            complete,
+            stage: Stage::Hung,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Watchdog for Answering {
+    fn poll(&mut self) -> Result<(), String> {
+        self.poll.clone()
+    }
+    fn complete(&mut self) -> Result<(), String> {
+        self.complete.clone()
+    }
+    fn stage(&self) -> Stage {
+        self.stage
+    }
+}
+
 /// `run_paced` with the caller's watchdog polled as well.
 #[cfg(target_os = "linux")]
 pub(crate) fn run_watched(
@@ -421,77 +469,6 @@ pub fn run_paced(
     pace: Pace,
 ) -> Result<Output, ExecError> {
     run_full(program, args, cwd, ALL, env, &mut (), Some(pace))
-}
-
-/// The `Moving` of a tool with a deadline in all: only a wait for a lock restarts it.
-fn never(_line: &str) -> bool {
-    false
-}
-
-/// What restarts the deadline, the deadline, and how a run that passed it is told.
-fn pacing(pace: Option<Pace>) -> (Moving, std::time::Duration, &'static str) {
-    match pace {
-        Some((moving, idle)) => (moving, idle, "no progress for"),
-        None => (never, deadline(), "still running after"),
-    }
-}
-
-/// Whether cargo says that it waits for a lock another run holds. The deadline starts again when
-/// that wait begins and when it ends, so two runs that wait for each other still end.
-fn waits(line: &str) -> bool {
-    strip_colour(line)
-        .trim_start()
-        .starts_with("Blocking waiting for file lock")
-}
-
-/// The caller's watchdog, and a deadline that each line showing progress restarts.
-struct Paced<'a> {
-    inner: &'a mut dyn Watchdog,
-    moved: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    seen: u64,
-    since: std::time::Instant,
-    limit: std::time::Duration,
-    told: &'static str,
-}
-
-impl<'a> Paced<'a> {
-    fn new(
-        inner: &'a mut dyn Watchdog,
-        moved: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        (limit, told): (std::time::Duration, &'static str),
-    ) -> Self {
-        Self {
-            inner,
-            moved,
-            seen: 0,
-            since: std::time::Instant::now(),
-            limit,
-            told,
-        }
-    }
-}
-
-impl Watchdog for Paced<'_> {
-    fn poll(&mut self) -> Result<(), String> {
-        self.inner.poll()?;
-        let now = self.moved.load(std::sync::atomic::Ordering::Relaxed);
-        if now != self.seen {
-            self.seen = now;
-            self.since = std::time::Instant::now();
-        }
-        if past(self.since.elapsed(), self.limit) {
-            Err(format!(
-                "{} {}s{RAISED}; cleanup requested",
-                self.told,
-                self.limit.as_secs()
-            ))
-        } else {
-            Ok(())
-        }
-    }
-    fn complete(&mut self) -> Result<(), String> {
-        self.inner.complete()
-    }
 }
 
 /// The first bytes of a line that `Moving` reads: room for colour codes, indent and a status word.
@@ -824,8 +801,8 @@ fn run_full(
         counted(process.child.stderr.take(), counts, &moved),
         held.cap,
     );
-    let mut paced = Paced::new(watchdog, moved, (limit, told));
-    let mut sampled = peak::Sampled::new(&mut paced, process.child.id());
+    let paced = Paced::new(moved, (limit, told));
+    let mut sampled = peak::Sampled::new(watchdog, paced, process.child.id());
     finish_capture(
         &mut process,
         program,
@@ -931,7 +908,9 @@ fn read_capped<R: Read>(
             break;
         }
         holding.take(read);
-        store_tail(tail, read);
+        if let Ok(mut tail) = tail.lock() {
+            remember_tail(&mut tail, read);
+        }
     }
     Ok(holding.finish())
 }
@@ -949,12 +928,6 @@ fn read_chunk(reader: &mut impl Read, chunk: &mut [u8]) -> Result<usize, String>
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             result => return result.map_err(|e| e.to_string()),
         }
-    }
-}
-
-fn store_tail(tail: &std::sync::Mutex<Vec<u8>>, chunk: &[u8]) {
-    if let Ok(mut tail) = tail.lock() {
-        remember_tail(&mut tail, chunk);
     }
 }
 
@@ -1064,7 +1037,8 @@ mod tests {
             details.starts_with("error[E0252]: `r` is defined twice at tests/a.rs:3:5"),
             "{details}"
         );
-        assert!(!details[40..].contains("tests/a.rs"), "{details}");
+        let tail = details.get(40..).unwrap();
+        assert!(!tail.contains("tests/a.rs"), "{details}");
     }
 
     #[test]
@@ -1212,56 +1186,106 @@ mod tests {
         );
     }
 
+    /// What a reader finished is handed over, and what it had to cut is marked as cut.
     #[test]
-    fn output_the_reader_finished_is_handed_over() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Ok(("hello\n".to_string(), false))).unwrap();
-        assert_eq!(
-            drained(&rx, "stdout", std::time::Duration::from_secs(1)),
-            Ok(("hello\n".to_string(), false))
-        );
-    }
-
-    #[test]
-    fn output_the_reader_had_to_cut_is_handed_over_marked_as_cut() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Ok(("part".to_string(), true))).unwrap();
-        assert_eq!(
-            drained(&rx, "stderr", std::time::Duration::from_secs(1)),
-            Ok(("part".to_string(), true))
-        );
+    fn output_the_reader_finished_or_cut_is_handed_over_as_it_was_read() {
+        for (stream, read) in [("stdout", ("hello\n", false)), ("stderr", ("part", true))] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok((read.0.to_string(), read.1))).unwrap();
+            assert_eq!(
+                drained(&rx, stream, std::time::Duration::from_secs(1)),
+                Ok((read.0.to_string(), read.1))
+            );
+        }
     }
 
     fn here() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     }
 
+    /// `program` started with `args`, owned by a `Process`.
+    fn spawned(program: &str, args: &[&str]) -> Process {
+        Process::spawn(Command::new(program).args(args)).unwrap()
+    }
+
+    /// `finish_capture` of a fixture's streams, within `limit` and then `drain`.
+    fn finished(
+        child: &mut Process,
+        (stdout, stderr): (&Capture, &Capture),
+        limit: std::time::Duration,
+        drain: std::time::Duration,
+    ) -> Result<Output, ExecError> {
+        finish_capture(child, "fixture", stdout, stderr, limit, drain, &mut ())
+    }
+
     /// What `yes WORD | head -c N` writes: whole `WORD\n` lines, then a cut-off tail.
     fn repeated(word: &str, bytes: usize) -> String {
         let line = format!("{word}\n");
         let mut out = line.repeat(bytes.checked_div(line.len()).unwrap_or(0));
-        out.push_str(&word[..bytes.checked_rem(line.len()).unwrap_or(0)]);
+        let cut = bytes.checked_rem(line.len()).unwrap_or(0);
+        out.push_str(word.get(..cut).unwrap());
         out
     }
 
+    /// A command that ran is an `Ok` with its code and both streams, whatever the code. `exit`
+    /// reads the same code as `success`, for a reader that wants `Exit` rather than a bool.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_successful_command_reports_its_stdout_and_a_zero_code() {
-        let out = run("echo", &["hello"], &here()).unwrap();
-        assert_eq!(out.code, Some(0));
-        assert_eq!(out.stdout, "hello\n");
-        assert!(out.success());
-        assert!(!out.truncated);
-        assert_eq!(out.exit(), Exit::Success);
-    }
-
-    /// `exit` reads the same code as `success`, for a reader that wants `Exit` rather than a bool.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_failed_command_s_exit_is_failure_not_success() {
-        let out = run("false", &[], &here()).unwrap();
-        assert!(!out.success());
-        assert_eq!(out.exit(), Exit::Failure);
+    fn a_command_that_ran_reports_its_code_and_each_stream_apart() {
+        let here = here();
+        let place = here.as_path();
+        let mut cases = vec![
+            (
+                "its stdout and a zero code",
+                ("echo", vec!["hello"], place),
+                (Some(0), "hello\n", ""),
+            ),
+            (
+                "a failed command is no success",
+                ("false", vec![], place),
+                (Some(1), "", ""),
+            ),
+            (
+                "a failing command carries its code",
+                ("sh", vec!["-c", "exit 3"], place),
+                (Some(3), "", ""),
+            ),
+            (
+                "two streams",
+                ("sh", vec!["-c", "echo o; echo e >&2"], place),
+                (Some(0), "o\n", "e\n"),
+            ),
+            (
+                "in order",
+                ("echo", vec!["one", "two", "three"], place),
+                (Some(0), "one two three\n", ""),
+            ),
+            (
+                "stdin is closed, so a reader ends",
+                ("cat", vec![], place),
+                (Some(0), "", ""),
+            ),
+        ];
+        if cfg!(unix) {
+            // The directory it was given, and a signal, which leaves no code and is never a verdict.
+            let root = Path::new("/");
+            cases.push(("the directory", ("pwd", vec![], root), (Some(0), "/\n", "")));
+            let kill = vec!["-c", "kill -TERM $$"];
+            cases.push(("a signal", ("sh", kill, place), (None, "", "")));
+        }
+        for (why, (program, args, dir), (code, stdout, stderr)) in cases {
+            let out = run(program, &args, dir).unwrap();
+            let read = (out.code, out.stdout.as_str(), out.stderr.as_str());
+            assert_eq!(read, (code, stdout, stderr), "{why}");
+            assert_eq!(out.success(), code == Some(0), "{why}");
+            let exit = if code == Some(0) {
+                Exit::Success
+            } else {
+                Exit::Failure
+            };
+            assert_eq!(out.exit(), exit, "{why}");
+            assert!(!out.truncated, "{why}");
+        }
     }
 
     /// The limit is passed in, since `deadline` reads chock's own environment, not the child's.
@@ -1269,7 +1293,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_tool_that_never_finishes_is_killed_rather_than_waited_on() {
         let started = std::time::Instant::now();
-        let mut child = Process::spawn(Command::new("sleep").arg("600")).unwrap();
+        let mut child = spawned("sleep", &["600"]);
         let (stage, why) =
             wait_until(&mut child, std::time::Duration::from_millis(200), &mut ()).unwrap_err();
         let cleaned = child.finish();
@@ -1289,16 +1313,9 @@ mod tests {
             .stderr(Stdio::piped())).unwrap();
         let stdout = captured(child.child.stdout.take(), 1024);
         let stderr = captured(child.child.stderr.take(), 1024);
-        let why = finish_capture(
-            &mut child,
-            "fixture",
-            &stdout,
-            &stderr,
-            std::time::Duration::from_millis(200),
-            std::time::Duration::from_secs(1),
-            &mut (),
-        )
-        .unwrap_err();
+        let limit = std::time::Duration::from_millis(200);
+        let drain = std::time::Duration::from_secs(1);
+        let why = finished(&mut child, (&stdout, &stderr), limit, drain).unwrap_err();
         assert_eq!(why.stage, Stage::Hung);
         assert!(why.reason.contains("starting fixture"), "{why}");
         assert!(why.reason.contains("fixture stalled"), "{why}");
@@ -1322,17 +1339,10 @@ mod tests {
             )),
         };
         let stderr = captured(None::<std::io::Empty>, 10);
-        let mut child = Process::spawn(Command::new("sh").args(["-c", "exit 0"])).unwrap();
-        let why = finish_capture(
-            &mut child,
-            "fixture",
-            &stdout,
-            &stderr,
-            std::time::Duration::from_secs(1),
-            std::time::Duration::from_millis(1),
-            &mut (),
-        )
-        .unwrap_err();
+        let mut child = spawned("sh", &["-c", "exit 0"]);
+        let limit = std::time::Duration::from_secs(1);
+        let drain = std::time::Duration::from_millis(1);
+        let why = finished(&mut child, (&stdout, &stderr), limit, drain).unwrap_err();
         assert_eq!(why.stage, Stage::Capture);
         assert!(why.reason.contains("fixture still owns this pipe"), "{why}");
         assert_eq!(why.printed, None);
@@ -1417,21 +1427,6 @@ mod tests {
         assert!(why.ends_with("last diagnostic"), "{why}");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn interrupted_exit_observation_does_not_claim_the_child_finished() {
-        use process::observed_child_exit;
-        assert!(!observed_child_exit(Err(rustix::io::Errno::INTR)).unwrap());
-        assert!(!observed_child_exit(Ok(false)).unwrap());
-        assert!(observed_child_exit(Ok(true)).unwrap());
-        assert_eq!(
-            observed_child_exit(Err(rustix::io::Errno::CHILD))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(rustix::io::Errno::CHILD.raw_os_error())
-        );
-    }
-
     #[test]
     fn a_kept_read_holds_each_kept_line_once_and_its_cap_counts_only_what_it_holds() {
         let tail = std::sync::Mutex::new(Vec::new());
@@ -1449,18 +1444,14 @@ mod tests {
     #[test]
     fn direct_capture_distinguishes_exact_capacity_overflow_and_absent_input() {
         let tail = std::sync::Mutex::new(Vec::new());
-        assert_eq!(
-            read_capped(Some(&b"abc"[..]), 3, None, &tail),
-            Ok(("abc".into(), false))
-        );
-        assert_eq!(
-            read_capped(Some(&b"abcd"[..]), 3, None, &tail),
-            Ok(("abc".into(), true))
-        );
-        assert_eq!(
-            read_capped(Some(&b"ab"[..]), 3, None, &tail),
-            Ok(("ab".into(), false))
-        );
+        for (input, kept, cut) in [
+            ("abc", "abc", false),
+            ("abcd", "abc", true),
+            ("ab", "ab", false),
+        ] {
+            let read = read_capped(Some(input.as_bytes()), 3, None, &tail);
+            assert_eq!(read, Ok((kept.into(), cut)), "{input}");
+        }
         assert_eq!(
             read_capped(None::<std::io::Empty>, 0, None, &tail),
             Ok((String::new(), false))
@@ -1497,19 +1488,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_watched_run_that_fails_quotes_the_error_its_tool_marked_above_the_tail() {
-        struct NoRecords;
-        impl Watchdog for NoRecords {
-            fn poll(&mut self) -> Result<(), String> {
-                Ok(())
-            }
-            fn complete(&mut self) -> Result<(), String> {
-                Err("no progress records".into())
-            }
-        }
+        let mut no_records = Answering::new(None, Some("no progress records"));
         let script = "printf 'error: internal compiler error: boom\\n' >&2; \
                       head -c 6000 /dev/zero | tr '\\0' x >&2";
         let failed =
-            run_watched("sh", &["-c", script], &here(), &[], &mut NoRecords, never).unwrap_err();
+            run_watched("sh", &["-c", script], &here(), &[], &mut no_records, never).unwrap_err();
         assert!(
             failed
                 .reason
@@ -1594,49 +1577,28 @@ mod tests {
         assert_eq!(moved.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
-    struct Refusing;
-    impl Watchdog for Refusing {
-        fn poll(&mut self) -> Result<(), String> {
-            Err("refused".into())
-        }
-        fn complete(&mut self) -> Result<(), String> {
-            Err("incomplete".into())
-        }
-    }
-
     #[test]
-    fn a_paced_deadline_restarts_on_progress_and_passes_the_inner_watchdog_on() {
+    fn a_paced_deadline_restarts_on_progress() {
         let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut quiet = ();
         let hour = std::time::Duration::from_secs(3600);
         let told = "no progress for";
-        let mut paced = Paced::new(&mut quiet, std::sync::Arc::clone(&moved), (hour, told));
-        assert_eq!(paced.poll(), Ok(()));
+        let mut paced = Paced::new(std::sync::Arc::clone(&moved), (hour, told));
+        assert_eq!(paced.check(), Ok(()));
         moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(paced.poll(), Ok(()));
+        assert_eq!(paced.check(), Ok(()));
         assert_eq!(paced.seen, 1);
 
         let short = std::time::Duration::from_millis(200);
-        let mut paced = Paced::new(&mut quiet, std::sync::Arc::clone(&moved), (short, told));
+        let mut paced = Paced::new(std::sync::Arc::clone(&moved), (short, told));
         std::thread::sleep(short + short / 2);
         moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(paced.poll(), Ok(()), "progress restarts the deadline");
+        assert_eq!(paced.check(), Ok(()), "progress restarts the deadline");
 
-        let mut paced = Paced::new(
-            &mut quiet,
-            std::sync::Arc::clone(&moved),
-            (std::time::Duration::ZERO, told),
-        );
+        let mut paced = Paced::new(moved, (std::time::Duration::ZERO, told));
         assert_eq!(
-            paced.poll(),
+            paced.check(),
             Err(format!("no progress for 0s{RAISED}; cleanup requested"))
         );
-        assert_eq!(paced.complete(), Ok(()));
-
-        let mut refusing = Refusing;
-        let mut paced = Paced::new(&mut refusing, moved, (hour, told));
-        assert_eq!(paced.poll(), Err("refused".to_string()));
-        assert_eq!(paced.complete(), Err("incomplete".to_string()));
     }
 
     #[test]
@@ -1657,31 +1619,17 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn watchdog_completion_waits_for_the_process_and_the_recursion_depth_increases() {
-        struct MustWait;
-        impl Watchdog for MustWait {
-            fn poll(&mut self) -> Result<(), String> {
-                Ok(())
-            }
-            fn complete(&mut self) -> Result<(), String> {
-                Err("completed too early".into())
-            }
-        }
-        struct OverMemory;
-        impl Watchdog for OverMemory {
-            fn poll(&mut self) -> Result<(), String> {
-                Err("held 9 MB".into())
-            }
-            fn complete(&mut self) -> Result<(), String> {
-                Ok(())
-            }
-            fn stage(&self) -> Stage {
-                Stage::Memory
-            }
-        }
-        let mut child = Process::spawn(Command::new("sleep").arg("60")).unwrap();
-        let stopped = observed_exit(&mut child, &mut OverMemory);
+        let mut over_memory = Answering {
+            stage: Stage::Memory,
+            ..Answering::new(Some("held 9 MB"), None)
+        };
+        let mut child = spawned("sleep", &["60"]);
+        let stopped = observed_exit(&mut child, &mut over_memory);
         assert_eq!(stopped, Err((Stage::Memory, "held 9 MB".to_string())));
-        let status = observed_exit(&mut child, &mut MustWait);
+        let status = observed_exit(
+            &mut child,
+            &mut Answering::new(None, Some("completed too early")),
+        );
         let cleanup = child.finish();
         assert_eq!(status, Ok(false));
         assert!(cleanup.is_ok());
@@ -1724,283 +1672,29 @@ mod tests {
         );
     }
 
-    /// One look after each `POLL`, for at most `turns` looks. The sleep comes first, so each line
-    /// here runs in every call, however fast the child is.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn polled<T>(turns: u32, mut look: impl FnMut() -> Option<T>) -> Option<T> {
-        (0..turns).find_map(|_| {
-            std::thread::sleep(POLL);
-            look()
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    struct Witness {
-        pid: rustix::process::Pid,
-        fd: rustix::fd::OwnedFd,
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Witness {
-        fn open(pid: i32) -> Self {
-            let pid = rustix::process::Pid::from_raw(pid).unwrap();
-            let fd =
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
-            Self { pid, fd }
-        }
-
-        fn stopped(&self) -> bool {
-            let path = format!("/proc/{}/stat", self.pid.as_raw_pid());
-            match std::fs::read_to_string(path) {
-                Ok(stat) => stat.rsplit_once(')').is_some_and(|(_, rest)| {
-                    matches!(rest.split_whitespace().next(), Some("Z" | "X"))
-                }),
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            }
-        }
-
-        fn await_exit(&self) -> bool {
-            polled(100, || self.stopped().then_some(())).is_some()
-        }
-    }
-
-    /// Each arm of `Witness::stopped` in one place, so none waits on how fast another test's child is.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_witness_reads_a_child_as_running_then_dead_then_gone() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let witness = Witness::open(i32::try_from(child.id()).unwrap());
-        assert!(!witness.stopped());
-        child.kill().unwrap();
-        assert!(
-            witness.await_exit(),
-            "a killed child, not yet reaped, reads as stopped"
-        );
-        child.wait().unwrap();
-        assert!(witness.stopped());
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for Witness {
-        fn drop(&mut self) {
-            let _ = rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::KILL);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn ready_children(dir: &Path) -> Vec<Witness> {
-        let ready = polled(150, || {
-            std::fs::read_to_string(dir.join("ready"))
-                .ok()
-                .filter(|text| text.ends_with('\n'))
-        })
-        .unwrap_or_default();
-        assert!(ready.ends_with('\n'), "fixture not ready");
-        ready
-            .split_whitespace()
-            .map(|pid| Witness::open(pid.parse().unwrap()))
-            .collect()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn tree_fixture(dir: &Path, script: &str) -> (Process, Capture, Capture) {
-        let mut child = Process::spawn(
-            Command::new("sh")
-                .args(["-c", script])
-                .current_dir(dir)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )
-        .unwrap();
-        let stdout = captured(child.child.stdout.take(), 1024);
-        let stderr = captured(child.child.stderr.take(), 1024);
-        (child, stdout, stderr)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn timeout_kills_owned_grandchildren_but_not_another_group() {
-        let (failure, stopped) = hung_beside_a_sentinel(
-            "timeout-process-tree",
-            "printf 'stdout marker\\n'; printf 'stderr marker\\n' >&2; sh -c 'sleep 600 & printf \"%s %s\\n\" \"$$\" \"$!\" > ready; wait' & wait",
-        );
-        assert_eq!(failure.stage, Stage::Hung);
-        assert!(failure.reason.contains("stdout marker"), "{failure}");
-        assert!(failure.reason.contains("stderr marker"), "{failure}");
-        assert_eq!(stopped, [true, true]);
-    }
-
-    /// Runs `script` in a fixture that hangs past its timeout, beside a sentinel that must outlive
-    /// it. Gives the failure, and whether each witness the script wrote has exited.
-    #[cfg(target_os = "linux")]
-    fn hung_beside_a_sentinel(name: &str, script: &str) -> (ExecError, Vec<bool>) {
-        let dir = crate::testdir::make(name);
-        let (mut child, stdout, stderr) = tree_fixture(&dir, script);
-        let witnesses = ready_children(&dir);
-        let mut sentinel = Process::spawn(Command::new("sleep").arg("600")).unwrap();
-        let result = finish_capture(
-            &mut child,
-            "fixture",
-            &stdout,
-            &stderr,
-            std::time::Duration::ZERO,
-            std::time::Duration::from_secs(1),
-            &mut (),
-        );
-        let stopped = witnesses.iter().map(Witness::await_exit).collect();
-        assert!(
-            !sentinel.exited().unwrap(),
-            "the sentinel outside the tree was killed"
-        );
-        assert!(sentinel.finish().is_ok());
-        (result.unwrap_err(), stopped)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_stop_takes_a_process_in_a_group_of_its_own_and_spares_one_outside_the_tree() {
-        let script = "setsid sleep 600 & printf '%s\\n' \"$!\" > ready; wait";
-        let (failure, stopped) = hung_beside_a_sentinel("stop-own-group", script);
-        assert_eq!(failure.stage, Stage::Hung);
-        assert_eq!(stopped, [true]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn an_exited_leaders_pipe_holder_is_killed_without_claiming_complete_output() {
-        let dir = crate::testdir::make("exited-pipe-holder");
-        let (mut child, stdout, stderr) = tree_fixture(
-            &dir,
-            "printf 'before exit\\n'; sleep 600 & printf '%s\\n' \"$!\" > ready; exit 0",
-        );
-        let witnesses = ready_children(&dir);
-        let result = finish_capture(
-            &mut child,
-            "fixture",
-            &stdout,
-            &stderr,
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_millis(50),
-            &mut (),
-        );
-        let stopped: Vec<_> = witnesses.iter().map(Witness::await_exit).collect();
-        let failure = result.unwrap_err();
-        assert_eq!(failure.stage, Stage::Capture);
-        assert!(failure.reason.contains("before exit"), "{failure}");
-        assert_eq!(stopped, [true]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_successful_leaders_silent_descendant_is_also_killed() {
-        let dir = crate::testdir::make("silent-descendant");
-        let (mut child, stdout, stderr) = tree_fixture(
-            &dir,
-            "sleep 600 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > ready; printf 'complete\\n'; exit 0",
-        );
-        let witnesses = ready_children(&dir);
-        let result = finish_capture(
-            &mut child,
-            "fixture",
-            &stdout,
-            &stderr,
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(1),
-            &mut (),
-        );
-        let stopped: Vec<_> = witnesses.iter().map(Witness::await_exit).collect();
-        let output = result.unwrap();
-        assert_eq!(output.code, Some(0));
-        assert_eq!(output.stdout, "complete\n");
-        assert_eq!(stopped, [true]);
-        assert!(child.finish().is_err());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn externally_reaped() -> Process {
-        let child = Process::spawn(Command::new("sh").args(["-c", "exit 0"])).unwrap();
-        rustix::process::waitpid(
-            Some(rustix::process::Pid::from_child(&child.child)),
-            rustix::process::WaitOptions::empty(),
-        )
-        .unwrap();
-        child
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn an_external_reaper_invalidates_ownership_before_any_signal() {
-        let mut child = externally_reaped();
-        let failure =
-            wait_until(&mut child, std::time::Duration::from_secs(1), &mut ()).unwrap_err();
-        assert_eq!(failure.0, Stage::Wait);
-        assert!(!child.owned);
-        let reap = reap_until(&mut child.child, std::time::Duration::ZERO).unwrap_err();
-        assert!(reap.starts_with("cannot reap child:"), "{reap}");
-        assert_eq!(
-            child.finish().unwrap_err(),
-            "child ownership is no longer available for cleanup"
-        );
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn finalization_refuses_a_child_reaped_elsewhere_and_does_not_retry() {
-        let mut child = externally_reaped();
-        assert_eq!(
-            child.finish().unwrap_err(),
-            "child was reaped elsewhere; refusing a stale process identity"
-        );
-        assert!(!child.owned);
-        assert!(child.finalized);
-        child.finalized = false;
-        assert_eq!(
-            child.finish().unwrap_err(),
-            "child ownership is no longer available for cleanup"
-        );
-        assert!(child.finalized);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn reaping_is_bounded_and_drop_cleans_an_unfinished_owner() {
-        let mut child = Process::spawn(Command::new("sleep").arg("600")).unwrap();
-        let witness = Witness::open(i32::try_from(child.child.id()).unwrap());
-        let result = reap_until(&mut child.child, std::time::Duration::ZERO);
-        drop(child);
-        let stopped = witness.await_exit();
-        assert_eq!(
-            result.unwrap_err(),
-            "child did not exit within the cleanup deadline"
-        );
-        assert!(stopped);
-    }
-
     /// Reaping looks again after each `POLL` until the limit, on every system: else the loop ran
     /// only when a killed child exited late, and coverage moved between two runs.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_finished_owner_is_final_and_a_second_finish_is_refused() {
-        let mut child = Process::spawn(Command::new("sleep").arg("600")).unwrap();
+        let mut child = spawned("sleep", &["600"]);
         let started = std::time::Instant::now();
         let late = reap_until(&mut child.child, POLL * 3).unwrap_err();
         assert!(started.elapsed() >= POLL * 3, "{late}");
         let first = child.finish();
         assert!(first.is_ok(), "{first:?}");
         assert!(child.finalized);
+        no_longer_owned(&mut child);
+        assert!(child.finalized);
+    }
+
+    /// Asserts that `child` has no ownership left to finish.
+    fn no_longer_owned(child: &mut Process) {
+        let refused = child.finish().unwrap_err();
         assert_eq!(
-            child.finish().unwrap_err(),
+            refused,
             "child ownership is no longer available for cleanup"
         );
-        assert!(child.finalized);
     }
 
     /// The pipe ends only when the tool does, so the reader sees its end only after a drop kills it.
@@ -2031,22 +1725,22 @@ mod tests {
         assert!(!past(std::time::Duration::from_millis(999), secs(1)));
     }
 
+    /// A deadline already reached kills on the first look; a tool that finishes inside the
+    /// deadline returns its exit.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_deadline_already_reached_kills_on_the_first_look() {
-        let mut child = Process::spawn(Command::new("sleep").arg("600")).unwrap();
-        let (stage, _) = wait_until(&mut child, std::time::Duration::ZERO, &mut ()).unwrap_err();
-        let cleaned = child.finish();
-        assert_eq!(stage, Stage::Hung);
-        assert!(cleaned.is_ok(), "{cleaned:?}");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_tool_that_finishes_inside_the_deadline_returns_its_exit() {
-        let mut child = Process::spawn(Command::new("sh").args(["-c", "exit 5"])).unwrap();
-        wait_until(&mut child, std::time::Duration::from_secs(30), &mut ()).unwrap();
-        assert_eq!(child.finish().unwrap().code(), Some(5));
+    fn a_wait_kills_at_the_deadline_and_returns_the_exit_of_a_tool_done_before_it() {
+        let secs = std::time::Duration::from_secs;
+        for (program, args, limit, stage, code) in [
+            ("sleep", &["600"][..], secs(0), Some(Stage::Hung), None),
+            ("sh", &["-c", "exit 5"], secs(30), None, Some(5)),
+        ] {
+            let mut child = spawned(program, args);
+            let waited = wait_until(&mut child, limit, &mut ()).err();
+            let cleaned = child.finish();
+            assert_eq!(waited.map(|(stage, _)| stage), stage, "{program}");
+            assert_eq!(cleaned.map(|status| status.code()), Ok(code), "{program}");
+        }
     }
 
     /// A variable, unlike a flag, also reaches the cargo that the tool spawns in turn.
@@ -2064,45 +1758,6 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_failing_command_is_still_an_ok_result_carrying_its_code() {
-        let out = run("sh", &["-c", "exit 3"], &here()).unwrap();
-        assert_eq!(out.code, Some(3));
-        assert!(!out.success());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn the_two_streams_are_kept_apart() {
-        let out = run("sh", &["-c", "echo o; echo e >&2"], &here()).unwrap();
-        assert_eq!(out.stdout, "o\n");
-        assert_eq!(out.stderr, "e\n");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn arguments_reach_the_program_in_the_order_given() {
-        let out = run("echo", &["one", "two", "three"], &here()).unwrap();
-        assert_eq!(out.stdout, "one two three\n");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn the_command_runs_in_the_directory_it_was_given() {
-        let out = run("pwd", &[], Path::new("/")).unwrap();
-        assert_eq!(out.stdout, "/\n");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn stdin_is_closed_so_a_reader_ends_instead_of_waiting_for_a_terminal() {
-        let out = run("cat", &[], &here()).unwrap();
-        assert_eq!(out.stdout, "");
-        assert!(out.success());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_program_that_is_not_there_names_the_stage_that_failed() {
         let err = run("chock-no-such-program", &[], &here()).unwrap_err();
         assert_eq!(err.stage, Stage::Spawn);
@@ -2113,93 +1768,319 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn both_streams_flooding_at_once_finishes_rather_than_deadlocking() {
-        let out = run(
-            "sh",
-            &[
-                "-c",
-                "yes abcdefgh | head -c 400000; yes zyxwvuts | head -c 400000 >&2",
-            ],
-            &here(),
-        )
-        .unwrap();
-        assert_eq!(out.stdout, repeated("abcdefgh", 400_000));
-        assert_eq!(out.stderr, repeated("zyxwvuts", 400_000));
-        assert!(!out.truncated);
-    }
-
+    /// Output past the cap is a prefix and says so, on either stream, and one exactly at the cap is
+    /// whole. Both streams flooding at once still finish rather than deadlock.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn output_past_the_cap_is_a_prefix_and_says_so() {
-        let out = run_capped("sh", &["-c", "yes abcdefgh | head -c 40000"], &here(), 100).unwrap();
-        assert_eq!(out.stdout, repeated("abcdefgh", 100));
-        assert!(out.truncated);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn output_exactly_at_the_cap_is_not_called_truncated() {
-        let out = run_capped("printf", &["%s", "0123456789"], &here(), 10).unwrap();
-        assert_eq!(out.stdout, "0123456789");
-        assert!(!out.truncated);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_flood_on_stderr_alone_still_marks_the_result_truncated() {
-        let out = run_capped(
-            "sh",
-            &["-c", "yes abcdefgh | head -c 40000 >&2"],
-            &here(),
-            100,
-        )
-        .unwrap();
-        assert_eq!(out.stdout, "");
-        assert!(out.truncated);
+        let both = "yes abcdefgh | head -c 400000; yes zyxwvuts | head -c 400000 >&2";
+        let flooded = Some(repeated("zyxwvuts", 400_000));
+        for (program, args, cap, stdout, stderr, truncated) in [
+            (
+                "sh",
+                ["-c", "yes abcdefgh | head -c 40000"],
+                100,
+                repeated("abcdefgh", 100),
+                None,
+                true,
+            ),
+            (
+                "printf",
+                ["%s", "0123456789"],
+                10,
+                "0123456789".to_string(),
+                None,
+                false,
+            ),
+            (
+                "sh",
+                ["-c", "yes abcdefgh | head -c 40000 >&2"],
+                100,
+                String::new(),
+                None,
+                true,
+            ),
+            (
+                "sh",
+                ["-c", both],
+                MAX_CAPTURE,
+                repeated("abcdefgh", 400_000),
+                flooded,
+                false,
+            ),
+        ] {
+            let out = run_capped(program, &args, &here(), cap).unwrap();
+            let why = args[1];
+            assert_eq!((out.stdout, out.truncated), (stdout, truncated), "{why}");
+            assert!(stderr.is_none_or(|stderr| out.stderr == stderr), "{why}");
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri prints the code of an OS error twice")]
-    fn a_group_of_only_zombies_is_settled_on_either_system_and_any_other_refusal_is_not() {
-        use process::nothing_left;
-        use rustix::io::Errno;
-        assert_eq!(nothing_left(Ok(())), Ok(()));
-        assert_eq!(nothing_left(Err(Errno::SRCH)), Ok(()));
-        let refused = "cannot signal owned process group: Operation not permitted (os error 1)";
-        let darwin = if cfg!(target_os = "macos") {
-            Ok(())
-        } else {
-            Err(refused.to_string())
-        };
-        assert_eq!(nothing_left(Err(Errno::PERM)), darwin);
-        assert!(
-            nothing_left(Err(Errno::INVAL)).is_err(),
-            "anything else is a cleanup that failed"
-        );
-    }
+    mod owned {
+        use super::*;
 
-    /// The leader is kept unreaped until this signal, which is the case Darwin answers with EPERM.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_finished_tool_held_unreaped_is_terminated_cleanly() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "exit 0"]);
-        let mut process = Process::spawn(&mut command).unwrap();
-        let exited = polled(500, || process.exited().unwrap().then_some(()));
-        assert!(exited.is_some(), "the shell never exited");
-        assert_eq!(process.terminate(), Ok(()));
-    }
+        #[test]
+        fn interrupted_exit_observation_does_not_claim_the_child_finished() {
+            use process::observed_child_exit;
+            assert!(!observed_child_exit(Err(rustix::io::Errno::INTR)).unwrap());
+            assert!(!observed_child_exit(Ok(false)).unwrap());
+            assert!(observed_child_exit(Ok(true)).unwrap());
+            assert_eq!(
+                observed_child_exit(Err(rustix::io::Errno::CHILD))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(rustix::io::Errno::CHILD.raw_os_error())
+            );
+        }
 
-    #[cfg(unix)]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_signal_leaves_no_code_which_is_never_a_verdict() {
-        let out = run("sh", &["-c", "kill -TERM $$"], &here()).unwrap();
-        assert_eq!(out.code, None);
-        assert!(!out.success());
+        /// One look after each `POLL`, for at most `turns` looks. The sleep comes first, so each line
+        /// here runs in every call, however fast the child is.
+        fn polled<T>(turns: u32, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+            (0..turns).find_map(|_| {
+                std::thread::sleep(POLL);
+                look()
+            })
+        }
+
+        #[cfg(all(target_os = "linux", not(miri)))]
+        mod tree {
+            use super::*;
+
+            struct Witness {
+                pid: rustix::process::Pid,
+                fd: rustix::fd::OwnedFd,
+            }
+
+            impl Witness {
+                fn open(pid: i32) -> Self {
+                    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+                    let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+                        .unwrap();
+                    Self { pid, fd }
+                }
+
+                fn stopped(&self) -> bool {
+                    let path = format!("/proc/{}/stat", self.pid.as_raw_pid());
+                    match std::fs::read_to_string(path) {
+                        Ok(stat) => stat.rsplit_once(')').is_some_and(|(_, rest)| {
+                            matches!(rest.split_whitespace().next(), Some("Z" | "X"))
+                        }),
+                        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    }
+                }
+
+                fn await_exit(&self) -> bool {
+                    polled(100, || self.stopped().then_some(())).is_some()
+                }
+            }
+
+            /// Each arm of `Witness::stopped` in one place, so none waits on how fast another test's child is.
+            #[test]
+            fn a_witness_reads_a_child_as_running_then_dead_then_gone() {
+                let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+                let witness = Witness::open(i32::try_from(child.id()).unwrap());
+                assert!(!witness.stopped());
+                child.kill().unwrap();
+                assert!(
+                    witness.await_exit(),
+                    "a killed child, not yet reaped, reads as stopped"
+                );
+                child.wait().unwrap();
+                assert!(witness.stopped());
+            }
+
+            impl Drop for Witness {
+                fn drop(&mut self) {
+                    let _ =
+                        rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::KILL);
+                }
+            }
+
+            fn ready_children(dir: &Path) -> Vec<Witness> {
+                let ready = polled(150, || {
+                    std::fs::read_to_string(dir.join("ready"))
+                        .ok()
+                        .filter(|text| text.ends_with('\n'))
+                })
+                .unwrap_or_default();
+                assert!(ready.ends_with('\n'), "fixture not ready");
+                ready
+                    .split_whitespace()
+                    .map(|pid| Witness::open(pid.parse().unwrap()))
+                    .collect()
+            }
+
+            /// Runs `script` in a fixture directory to `finished`, and gives its answer, the child, and
+            /// whether each witness the script wrote to `ready` has exited.
+            fn tree_finished(
+                name: &str,
+                script: &str,
+                limit: std::time::Duration,
+                drain: std::time::Duration,
+            ) -> (Result<Output, ExecError>, Process, Vec<bool>) {
+                let dir = crate::testdir::make(name);
+                let mut child = Process::spawn(
+                    Command::new("sh")
+                        .args(["-c", script])
+                        .current_dir(&dir)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped()),
+                )
+                .unwrap();
+                let stdout = captured(child.child.stdout.take(), 1024);
+                let stderr = captured(child.child.stderr.take(), 1024);
+                let witnesses = ready_children(&dir);
+                let result = finished(&mut child, (&stdout, &stderr), limit, drain);
+                let stopped = witnesses.iter().map(Witness::await_exit).collect();
+                (result, child, stopped)
+            }
+
+            #[test]
+            fn timeout_kills_owned_grandchildren_but_not_another_group() {
+                let (failure, stopped) = hung_beside_a_sentinel(
+                    "timeout-process-tree",
+                    "printf 'stdout marker\\n'; printf 'stderr marker\\n' >&2; sh -c 'sleep 600 & printf \"%s %s\\n\" \"$$\" \"$!\" > ready; wait' & wait",
+                );
+                assert_eq!(failure.stage, Stage::Hung);
+                assert!(failure.reason.contains("stdout marker"), "{failure}");
+                assert!(failure.reason.contains("stderr marker"), "{failure}");
+                assert_eq!(stopped, [true, true]);
+            }
+
+            /// Runs `script` in a fixture that hangs past its timeout, beside a sentinel that must outlive
+            /// it. Gives the failure, and whether each witness the script wrote has exited.
+            fn hung_beside_a_sentinel(name: &str, script: &str) -> (ExecError, Vec<bool>) {
+                let mut sentinel = spawned("sleep", &["600"]);
+                let drain = std::time::Duration::from_secs(1);
+                let (result, _, stopped) =
+                    tree_finished(name, script, std::time::Duration::ZERO, drain);
+                assert!(
+                    !sentinel.exited().unwrap(),
+                    "the sentinel outside the tree was killed"
+                );
+                assert!(sentinel.finish().is_ok());
+                (result.unwrap_err(), stopped)
+            }
+
+            #[test]
+            fn a_stop_takes_a_process_in_a_group_of_its_own_and_spares_one_outside_the_tree() {
+                let script = "setsid sleep 600 & printf '%s\\n' \"$!\" > ready; wait";
+                let (failure, stopped) = hung_beside_a_sentinel("stop-own-group", script);
+                assert_eq!(failure.stage, Stage::Hung);
+                assert_eq!(stopped, [true]);
+            }
+
+            #[test]
+            fn an_exited_leaders_pipe_holder_is_killed_without_claiming_complete_output() {
+                let script =
+                    "printf 'before exit\\n'; sleep 600 & printf '%s\\n' \"$!\" > ready; exit 0";
+                let [limit, drain] = [2000, 50].map(std::time::Duration::from_millis);
+                let (result, _, stopped) =
+                    tree_finished("exited-pipe-holder", script, limit, drain);
+                let failure = result.unwrap_err();
+                assert_eq!(failure.stage, Stage::Capture);
+                assert!(failure.reason.contains("before exit"), "{failure}");
+                assert_eq!(stopped, [true]);
+            }
+
+            #[test]
+            fn a_successful_leaders_silent_descendant_is_also_killed() {
+                let script = "sleep 600 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > ready; \
+                              printf 'complete\\n'; exit 0";
+                let [limit, drain] = [2, 1].map(std::time::Duration::from_secs);
+                let (result, mut child, stopped) =
+                    tree_finished("silent-descendant", script, limit, drain);
+                let output = result.unwrap();
+                assert_eq!(output.code, Some(0));
+                assert_eq!(output.stdout, "complete\n");
+                assert_eq!(stopped, [true]);
+                assert!(child.finish().is_err());
+            }
+
+            #[test]
+            fn reaping_is_bounded_and_drop_cleans_an_unfinished_owner() {
+                let mut child = spawned("sleep", &["600"]);
+                let witness = Witness::open(i32::try_from(child.child.id()).unwrap());
+                let result = reap_until(&mut child.child, std::time::Duration::ZERO);
+                drop(child);
+                let stopped = witness.await_exit();
+                assert_eq!(
+                    result.unwrap_err(),
+                    "child did not exit within the cleanup deadline"
+                );
+                assert!(stopped);
+            }
+        }
+
+        fn externally_reaped() -> Process {
+            let child = spawned("sh", &["-c", "exit 0"]);
+            rustix::process::waitpid(
+                Some(rustix::process::Pid::from_child(&child.child)),
+                rustix::process::WaitOptions::empty(),
+            )
+            .unwrap();
+            child
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+        fn an_external_reaper_invalidates_ownership_before_any_signal() {
+            let mut child = externally_reaped();
+            let failure =
+                wait_until(&mut child, std::time::Duration::from_secs(1), &mut ()).unwrap_err();
+            assert_eq!(failure.0, Stage::Wait);
+            assert!(!child.owned);
+            let reap = reap_until(&mut child.child, std::time::Duration::ZERO).unwrap_err();
+            assert!(reap.starts_with("cannot reap child:"), "{reap}");
+            no_longer_owned(&mut child);
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+        fn finalization_refuses_a_child_reaped_elsewhere_and_does_not_retry() {
+            let mut child = externally_reaped();
+            assert_eq!(
+                child.finish().unwrap_err(),
+                "child was reaped elsewhere; refusing a stale process identity"
+            );
+            assert!(!child.owned);
+            assert!(child.finalized);
+            child.finalized = false;
+            no_longer_owned(&mut child);
+            assert!(child.finalized);
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "Miri prints the code of an OS error twice")]
+        fn a_group_of_only_zombies_is_settled_on_either_system_and_any_other_refusal_is_not() {
+            use process::nothing_left;
+            use rustix::io::Errno;
+            assert_eq!(nothing_left(Ok(())), Ok(()));
+            assert_eq!(nothing_left(Err(Errno::SRCH)), Ok(()));
+            let refused = "cannot signal owned process group: Operation not permitted (os error 1)";
+            let darwin = if cfg!(target_os = "macos") {
+                Ok(())
+            } else {
+                Err(refused.to_string())
+            };
+            assert_eq!(nothing_left(Err(Errno::PERM)), darwin);
+            assert!(
+                nothing_left(Err(Errno::INVAL)).is_err(),
+                "anything else is a cleanup that failed"
+            );
+        }
+
+        /// The leader is kept unreaped until this signal, which is the case Darwin answers with EPERM.
+        #[test]
+        #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+        fn a_finished_tool_held_unreaped_is_terminated_cleanly() {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            let mut process = Process::spawn(&mut command).unwrap();
+            let exited = polled(500, || process.exited().unwrap().then_some(()));
+            assert!(exited.is_some(), "the shell never exited");
+            assert_eq!(process.terminate(), Ok(()));
+        }
     }
 }

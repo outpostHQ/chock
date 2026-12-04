@@ -29,7 +29,7 @@ impl Node {
     pub(super) fn entries(&self) -> &[(String, Self)] {
         match self {
             Self::Map(entries) => entries,
-            _ => &[],
+            Self::Scalar { .. } | Self::List(_) => &[],
         }
     }
 
@@ -37,7 +37,7 @@ impl Node {
     pub(super) fn items(&self) -> &[Self] {
         match self {
             Self::List(items) => items,
-            _ => &[],
+            Self::Scalar { .. } | Self::Map(_) => &[],
         }
     }
 
@@ -45,23 +45,20 @@ impl Node {
     pub(super) fn scalar(&self) -> Option<(&str, u32)> {
         match self {
             Self::Scalar { text, line } => Some((text, *line)),
-            _ => None,
+            Self::List(_) | Self::Map(_) => None,
         }
     }
 
     fn size(&self) -> usize {
-        1 + self.items().iter().map(Self::size).sum::<usize>()
-            + self
-                .entries()
-                .iter()
-                .map(|(_, value)| value.size())
-                .sum::<usize>()
+        let values = self.entries().iter().map(|(_, value)| value);
+        let children = self.items().iter().chain(values);
+        children.map(Self::size).fold(1, usize::saturating_add)
     }
 
     fn relined(self, line: u32) -> Self {
         match self {
             Self::Scalar { text, .. } => Self::Scalar { text, line },
-            other => other,
+            node @ (Self::List(_) | Self::Map(_)) => node,
         }
     }
 }
@@ -131,7 +128,11 @@ impl Fold {
                 let copied = node.size();
                 self.place(0, node.relined(line), copied)?;
             }
-            _ => {}
+            Event::Nothing
+            | Event::StreamStart
+            | Event::StreamEnd
+            | Event::DocumentStart(_)
+            | Event::DocumentEnd => {}
         }
         Ok(())
     }
@@ -139,7 +140,7 @@ impl Fold {
     /// Puts a finished node in the collection open around it, or among the documents. `new` counts
     /// the nodes it adds: a collection's children are counted, and an alias's copy is all new.
     fn place(&mut self, anchor: usize, node: Node, new: usize) -> Result<(), String> {
-        self.made += new;
+        self.made = self.made.saturating_add(new);
         if self.made > self.limit {
             return Err(format!(
                 "more than {} nodes once its aliases are copied",
@@ -188,8 +189,13 @@ mod tests {
         let document = only("a: 1\nb:\n  - x\n  - {c: y}\n");
         assert_eq!(document.get("a"), Some(&scalar("1", 1)));
         let items = document.get("b").map_or_default(Node::items);
-        assert_eq!(items[0], scalar("x", 3));
-        assert_eq!(items[1].get("c"), Some(&scalar("y", 4)));
+        assert_eq!(
+            items,
+            [
+                scalar("x", 3),
+                Node::Map(vec![("c".into(), scalar("y", 4))])
+            ]
+        );
     }
 
     #[test]
@@ -214,7 +220,7 @@ mod tests {
     fn copied(scalars: usize, copies: usize) -> String {
         format!(
             "[&a [{}x]{}]\n",
-            "x, ".repeat(scalars - 1),
+            "x, ".repeat(scalars.saturating_sub(1)),
             ", *a".repeat(copies)
         )
     }

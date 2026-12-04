@@ -3,21 +3,21 @@
 
 use crate::gates::outpost::{Tested, UNKNOWN};
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// Counts production code that is longer than the density of this tree explains.
-pub const GATE: Gate = Gate {
-    name: "padding",
-    about: "production code longer than this tree's own density explains; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "padding",
+    Group::OptIn,
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "line(s) over",
     },
-};
+    "production code longer than this tree's own density explains; needs `outpost`",
+)
+.reading(OUTPOST);
 
 const MEASURE: &str = "excess_lines_production";
 
@@ -78,14 +78,7 @@ fn comparable(scale: Scale, bar: Option<&super::Bar>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn checked_from(json: &str) -> crate::gates::outpost::Check {
-        crate::gates::outpost::checked(&crate::exec::Output::of(Some(0), json, "")).unwrap()
-    }
-
-    fn nothing_tested(_: &str, _: usize) -> bool {
-        false
-    }
+    use crate::gates::outpost::{checked_from, untested};
 
     /// These sides with nothing found, each with its verdict.
     fn sides(verdicts: &[(&str, &str)]) -> crate::gates::outpost::Check {
@@ -117,31 +110,30 @@ mod tests {
         }
     }
 
+    /// A pinned bar is the same yardstick twice and compares, an Outpost that reports no bar at
+    /// all stops the gate, and a measure that is not relative needs no bar.
     #[test]
     fn a_measure_judged_against_an_unpinned_tree_median_cannot_be_ratcheted() {
-        let why = comparable(Scale::Relative, Some(&bar(7.57, Anchor::Median))).unwrap_err();
-        assert!(why.contains("outpost check --pin-bar"), "{why}");
-        assert!(why.contains("7.57"), "{why}");
-        assert!(why.contains("724"), "{why}");
-    }
-
-    #[test]
-    fn a_pinned_bar_is_the_same_yardstick_twice_and_compares() {
-        assert_eq!(
-            comparable(Scale::Relative, Some(&bar(7.57, Anchor::Pinned))),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn an_outpost_that_reports_no_bar_at_all_stops_the_gate() {
-        let why = comparable(Scale::Relative, None).unwrap_err();
-        assert!(why.contains("no density bar"), "{why}");
-    }
-
-    #[test]
-    fn a_measure_that_is_not_relative_needs_no_bar_to_be_comparable() {
-        assert_eq!(comparable(Scale::Absolute, None), Ok(()));
+        let (median, pinned) = (bar(7.57, Anchor::Median), bar(7.57, Anchor::Pinned));
+        let cases = [
+            (
+                Scale::Relative,
+                Some(&median),
+                Some(vec!["outpost check --pin-bar", "7.57", "724"]),
+            ),
+            (Scale::Relative, Some(&pinned), None),
+            (Scale::Relative, None, Some(vec!["no density bar"])),
+            (Scale::Absolute, None, None),
+        ];
+        for (scale, held, refused) in cases {
+            match (comparable(scale, held), refused) {
+                (Ok(()), None) => {}
+                (Err(why), Some(parts)) => {
+                    assert!(parts.iter().all(|part| why.contains(part)), "{why}");
+                }
+                (answer, refused) => panic!("{scale:?}: {answer:?}, not {refused:?}"),
+            }
+        }
     }
 
     #[test]
@@ -153,7 +145,7 @@ mod tests {
                 {"file": "src/gates/profile.rs", "line": 105, "item": "free_wins", "measured": 1}]},
               {"measure": "excess_lines_unknown", "verdict": "passed", "findings": []}]}"#,
         );
-        let series = over_the_bar(&check, &nothing_tested).unwrap();
+        let series = over_the_bar(&check, &untested).unwrap();
         assert_eq!(series.get("src/hooks.rs#hook_bodies"), Some(7));
         assert_eq!(series.get("src/gates/profile.rs#free_wins"), Some(1));
     }
@@ -169,7 +161,7 @@ mod tests {
                    "findings": [{{"file": "src/a.rs", "item": "f", "measured": 4}}]}},
                   {{"measure": "excess_lines_unknown", "verdict": "passed", "findings": []}}]}}"#
             );
-            over_the_bar(&checked_from(&check), &nothing_tested)
+            over_the_bar(&checked_from(&check), &untested)
         };
         let why = over(false).unwrap_err();
         assert!(why.contains("outpost check --pin-bar"), "{why}");
@@ -204,12 +196,12 @@ mod tests {
     #[test]
     fn a_tree_at_its_own_density_records_nothing() {
         let check = sides(&[("production", "passed"), ("unknown", "passed")]);
-        assert_eq!(over_the_bar(&check, &nothing_tested), Ok(Series::new()));
+        assert_eq!(over_the_bar(&check, &untested), Ok(Series::new()));
     }
 
     #[test]
     fn a_side_outpost_stopped_reporting_is_a_gate_that_could_not_run() {
-        let stops = |held: &[(&str, &str)]| over_the_bar(&sides(held), &nothing_tested);
+        let stops = |held: &[(&str, &str)]| over_the_bar(&sides(held), &untested);
         let why = |side: &str| {
             Err(format!(
                 "outpost no longer reports `excess_lines_{side}`, so nothing measured it"
@@ -223,7 +215,7 @@ mod tests {
     fn a_side_that_could_not_run_refuses_rather_than_reading_as_clean() {
         for (shipped, unplaced) in [("cannot_run", "passed"), ("passed", "cannot_run")] {
             let check = sides(&[("production", shipped), ("unknown", unplaced)]);
-            let why = over_the_bar(&check, &nothing_tested).unwrap_err();
+            let why = over_the_bar(&check, &untested).unwrap_err();
             assert!(why.contains("could not open"), "{why}");
         }
     }

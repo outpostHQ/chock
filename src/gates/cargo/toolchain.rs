@@ -2,24 +2,42 @@
 //! every CI run builds with the same one, and a new release cannot change a result unseen.
 
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 /// Fails a rust-toolchain file whose channel moves, such as `stable` or `nightly`.
-pub const GATE: Gate = Gate {
-    name: "toolchain",
-    about: "each rust-toolchain file names an exact release or a dated nightly, not a channel that \
-            moves",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("toolchain-v1")),
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "toolchain",
+    Group::Quality,
+    Kind::Binary(check),
+    "each rust-toolchain file names an exact release or a dated nightly, not a channel that \
+     moves",
+)
+.reading(Reads::tree_and(&[]).versioned("toolchain-v1").only(pins));
 
 /// The names rustup reads a toolchain from, in any directory.
 const FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
 
+/// The toolchain a gate that needs a nightly starts: the project's own where it pins a nightly,
+/// whose flags it may need, else `nightly`.
+#[must_use]
+pub fn nightly(root: &std::path::Path) -> String {
+    let read = FILES
+        .iter()
+        .find_map(|file| std::fs::read_to_string(root.join(file)).ok());
+    let pinned = read.and_then(|text| channel(&meant(&text)));
+    let pinned = pinned.filter(|named| named == "nightly" || named.starts_with("nightly-"));
+    format!("+{}", pinned.as_deref().unwrap_or("nightly"))
+}
+
+/// Whether rustup reads a toolchain from this file.
+fn pins(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| FILES.iter().any(|file| name == *file))
+}
+
 fn check(ctx: &Ctx) -> Result<Outcome, String> {
-    let files = ctx.texts(&|name, _| FILES.contains(&name))?;
+    let files = ctx.texts(&|_, path| pins(path))?;
     if files.is_empty() {
         return Err(
             "no `rust-toolchain.toml` or `rust-toolchain` file here, so nothing pins the toolchain"
@@ -161,6 +179,31 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_that_needs_a_nightly_starts_the_one_the_project_pins() {
+        for (files, want) in [
+            (
+                vec![(
+                    "rust-toolchain.toml",
+                    "[toolchain]\nchannel = \"nightly-2026-11-17\"\n",
+                )],
+                "+nightly-2026-11-17",
+            ),
+            (vec![("rust-toolchain", "nightly\n")], "+nightly"),
+            (
+                vec![(
+                    "rust-toolchain.toml",
+                    "[toolchain]\nchannel = \"1.100.1\"\n",
+                )],
+                "+nightly",
+            ),
+            (vec![], "+nightly"),
+        ] {
+            let dir = crate::testdir::tree("toolchain-nightly", &files);
+            assert_eq!(nightly(&dir), want, "{files:?}");
+        }
+    }
+
+    #[test]
     fn the_channel_is_read_from_either_file_form() {
         let pinned =
             "[toolchain]\nchannel = \"1.99.0\" # the release CI tests\ncomponents = [\"clippy\"]\n";
@@ -198,33 +241,46 @@ mod tests {
         }
     }
 
+    /// A channel that moves fails its file and one under `target` is not read; an exact release
+    /// passes, with a note where it predates a cargo security fix; a tree with none stops the gate.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn each_toolchain_file_in_the_tree_is_held_to_one_compiler() {
-        let ctx = crate::testdir::Held::tree(
-            "gate-toolchain",
-            &[
-                ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n"),
-                (
-                    "probe/rust-toolchain.toml",
-                    "[toolchain]\nchannel = \"nightly\"\n",
-                ),
-                ("target/rust-toolchain", "stable\n"),
-            ],
-        );
-        let outcome = check(&ctx).unwrap();
-        assert!(!outcome.passed);
-        let files: Vec<&str> = outcome.findings.iter().map(|it| it.file.as_str()).collect();
-        assert_eq!(files, ["probe/rust-toolchain.toml"]);
-        let pinned =
-            crate::testdir::Held::tree("gate-toolchain-pinned", &[("rust-toolchain", "1.99.0\n")]);
-        assert!(check(&pinned).unwrap().passed);
-        let old =
-            crate::testdir::Held::tree("gate-toolchain-old", &[("rust-toolchain", "1.95.0\n")]);
-        let noted = check(&old).unwrap();
-        assert!(noted.passed);
-        let items: Vec<_> = noted.findings.iter().map(|it| it.item.as_deref()).collect();
-        assert_eq!(items, [Some("advisory, cargo security fix")]);
+        for (files, passed, found) in [
+            (
+                [
+                    ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n"),
+                    (
+                        "probe/rust-toolchain.toml",
+                        "[toolchain]\nchannel = \"nightly\"\n",
+                    ),
+                    ("target/rust-toolchain", "stable\n"),
+                ]
+                .as_slice(),
+                false,
+                [("probe/rust-toolchain.toml", None)].as_slice(),
+            ),
+            (
+                [("rust-toolchain", "1.99.0\n")].as_slice(),
+                true,
+                [].as_slice(),
+            ),
+            (
+                [("rust-toolchain", "1.95.0\n")].as_slice(),
+                true,
+                [("rust-toolchain", Some("advisory, cargo security fix"))].as_slice(),
+            ),
+        ] {
+            let outcome = check(&crate::testdir::Held::tree("gate-toolchain", files)).unwrap();
+            let held: Vec<(&str, Option<&str>)> = (outcome.findings.iter())
+                .map(|it| (it.file.as_str(), it.item.as_deref()))
+                .collect();
+            assert_eq!(
+                (outcome.passed, held.as_slice()),
+                (passed, found),
+                "{files:?}"
+            );
+        }
         let bare = crate::testdir::Held::tree("gate-toolchain-none", &[("Cargo.toml", "")]);
         assert!(
             check(&bare)

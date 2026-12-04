@@ -33,7 +33,7 @@ fn body_hash(text: &str, fn_token: proc_macro2::Span, block: &syn::Block) -> Str
     let first = text
         .get(..at)
         .and_then(|it| it.rfind('\n'))
-        .map_or(0, |it| it + 1);
+        .map_or(0, |it| it.saturating_add(1));
     let last = block.brace_token.span.close().byte_range().end;
     sha256(text.get(first..last).unwrap_or_default())
 }

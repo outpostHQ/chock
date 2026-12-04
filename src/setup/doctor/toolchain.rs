@@ -51,7 +51,8 @@ pub(super) fn missing_toolchain(want: &str) -> Status {
 
 pub(super) fn toolchain_name(name: &str) -> Option<(&str, Option<&str>)> {
     let (channel, rest) = name.split_once('-').unwrap_or((name, ""));
-    if !toolchain_channel(channel) {
+    let named = matches!(channel, "stable" | "beta" | "nightly");
+    if !named && version::from_version_output(channel).as_deref() != Some(channel) {
         return None;
     }
     let (base, host) = dated_toolchain(name, channel, rest)?;
@@ -59,11 +60,6 @@ pub(super) fn toolchain_name(name: &str) -> Option<(&str, Option<&str>)> {
         return (!name.ends_with('-')).then_some((base, None));
     }
     toolchain_host(host).then_some((base, Some(host)))
-}
-
-fn toolchain_channel(channel: &str) -> bool {
-    matches!(channel, "stable" | "beta" | "nightly")
-        || version::from_version_output(channel).as_deref() == Some(channel)
 }
 
 fn dated_toolchain<'a>(
@@ -86,7 +82,7 @@ fn dated_toolchain<'a>(
         "" => "",
         _ => tail.strip_prefix('-')?,
     };
-    Some((name.get(..channel.len() + 11)?, host))
+    Some((name.get(..channel.len().checked_add(11)?)?, host))
 }
 
 pub(super) fn toolchain_host(host: &str) -> bool {

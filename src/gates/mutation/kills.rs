@@ -166,10 +166,11 @@ mod tests {
         write(&root, kills, Some("abc".to_string()), Worktree::Dirty).unwrap();
         let text = std::fs::read_to_string(root.join(FILE)).unwrap();
         let record: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let head = (&record["version"], &record["commit"], &record["dirty"]);
+        let field = |name: &str| record.get(name).unwrap();
+        let head = (field("version"), field("commit"), field("dirty"));
         assert_eq!(head, (&json!(1), &json!("abc"), &json!(true)));
-        assert_eq!(record["chock"], env!("CARGO_PKG_VERSION"));
-        let rows = record["targets"].as_array().unwrap();
+        assert_eq!(field("chock"), env!("CARGO_PKG_VERSION"));
+        let rows = field("targets").as_array().unwrap();
         let cells = |row: &serde_json::Value| {
             let named = row["function"].as_str().unwrap_or("none").to_string();
             (named, row["verdict"].to_string(), row["tests"].to_string())
@@ -186,7 +187,8 @@ mod tests {
             row("none", "survived", 2),
         ];
         assert_eq!(said, expected);
-        assert!(rows[3]["body_sha256"].is_null());
+        let fourth = rows.get(3).unwrap().get("body_sha256");
+        assert!(fourth.is_none_or(serde_json::Value::is_null));
     }
 
     /// A function's hash changes with its own text and not with another function's, even where that

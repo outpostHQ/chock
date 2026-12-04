@@ -44,28 +44,33 @@ impl Shape {
         let pat = arm.pat.span();
         let (start, end) = (pat.start().line, arm.body.span().end().line);
         let width = pat.source_text().filter(|text| !text.contains('\n'));
-        let alternatives = match &arm.pat {
-            Pat::Or(or) => or.cases.len(),
-            _ => 1,
+        let alternatives = if let Pat::Or(or) = &arm.pat {
+            or.cases.len()
+        } else {
+            1
         };
         let first = start.checked_sub(1).and_then(|at| widths.get(at));
         Self {
             line: line_of(start),
             body,
             width: width.map(|text| text.chars().count()),
-            stacked: line_of(alternatives.max(pat.end().line.saturating_sub(start) + 1)),
-            lines: line_of(end.saturating_sub(start) + 1),
-            tail: line_of(end.saturating_sub(pat.end().line) + 1),
+            stacked: line_of(
+                alternatives.max(pat.end().line.saturating_sub(start).saturating_add(1)),
+            ),
+            lines: line_of(end.saturating_sub(start).saturating_add(1)),
+            tail: line_of(end.saturating_sub(pat.end().line).saturating_add(1)),
             first: first.copied().unwrap_or(WIDTH),
         }
     }
 
     /// The most lines rustfmt gives one arm that holds the patterns of `earlier` and this arm.
     fn joined(&self, earlier: &Self) -> u32 {
-        match (earlier.width, self.width) {
-            (Some(width), Some(_)) if self.first + width + " | ".len() <= WIDTH => self.tail,
-            _ => earlier.stacked + self.stacked + self.tail,
+        let fits =
+            |width: usize| self.first.saturating_add(width).saturating_add(" | ".len()) <= WIDTH;
+        if earlier.width.is_some_and(fits) && self.width.is_some() {
+            return self.tail;
         }
+        (earlier.stacked.saturating_add(self.stacked)).saturating_add(self.tail)
     }
 }
 
@@ -96,15 +101,16 @@ impl<'ast> Visit<'ast> for Lean<'_> {
         if prodlines::is_test_gated(&node.attrs) {
             return;
         }
-        let of = if node.trait_.is_some() {
+        let kind = if node.trait_.is_some() {
             ImplOf::Trait
         } else {
             ImplOf::Type
         };
         for item in &node.items {
-            match item {
-                ImplItem::Fn(method) => self.method(method, of),
-                _ => visit::visit_impl_item(self, item),
+            if let ImplItem::Fn(method) = item {
+                self.method(method, kind);
+            } else {
+                visit::visit_impl_item(self, item);
             }
         }
     }
@@ -204,7 +210,7 @@ impl Lean<'_> {
 
     /// Every use of `name` in the file is a call, and no file below its module names it.
     fn only_called(&self, name: &str) -> bool {
-        let named = count(&self.uses.defs, name) + count(&self.uses.calls, name);
+        let named = count(&self.uses.defs, name).saturating_add(count(&self.uses.calls, name));
         !(self.below)(name) && count(&self.uses.words, name) == named
     }
 
@@ -231,7 +237,7 @@ impl Lean<'_> {
                 .map(|body| Shape::new(arm, body.to_string(), &self.widths));
             if let (Some(earlier), Some(now)) = (&above, &this)
                 && earlier.body == now.body
-                && now.joined(earlier) < earlier.lines + now.lines
+                && now.joined(earlier) < earlier.lines.saturating_add(now.lines)
             {
                 let message = format!(
                     "this arm's body is the same as the arm's at line {}",
@@ -292,29 +298,24 @@ pub(crate) fn forwarded(sig: &Signature, block: &Block) -> Option<String> {
 /// The callee and arguments of a call to another function, or of a method called on `self` with
 /// the receiver first; `None` for any other expression, a turbofish, or a call to `own`.
 fn called<'a>(tail: &'a Expr, own: &Ident) -> Option<(String, Vec<&'a Expr>)> {
-    match tail {
-        Expr::Call(call) => {
-            let Expr::Path(path) = &*call.func else {
-                return None;
-            };
-            let segments = &path.path.segments;
-            let plain = path.qself.is_none() && segments.iter().all(|it| it.arguments.is_none());
-            let first = &segments.first()?.ident;
-            let recursive =
-                segments.last()?.ident == *own && (segments.len() == 1 || *first == "Self");
-            let callee: Vec<String> = segments.iter().map(|it| it.ident.to_string()).collect();
-            (plain && !recursive).then(|| (callee.join("::"), call.args.iter().collect()))
-        }
-        Expr::MethodCall(call)
-            if call.turbofish.is_none()
-                && call.method != *own
-                && is_named(&call.receiver, "self") =>
-        {
-            let args = std::iter::once(&*call.receiver).chain(&call.args);
-            Some((format!("self.{}", call.method), args.collect()))
-        }
-        _ => None,
+    if let Expr::MethodCall(call) = tail {
+        let ours = call.turbofish.is_none() && call.method != *own;
+        let args = std::iter::once(&*call.receiver).chain(&call.args);
+        let named = format!("self.{}", call.method);
+        return (ours && is_named(&call.receiver, "self")).then(|| (named, args.collect()));
     }
+    let Expr::Call(call) = tail else {
+        return None;
+    };
+    let Expr::Path(path) = &*call.func else {
+        return None;
+    };
+    let segments = &path.path.segments;
+    let plain = path.qself.is_none() && segments.iter().all(|it| it.arguments.is_none());
+    let first = &segments.first()?.ident;
+    let recursive = segments.last()?.ident == *own && (segments.len() == 1 || *first == "Self");
+    let callee: Vec<String> = segments.iter().map(|it| it.ident.to_string()).collect();
+    (plain && !recursive).then(|| (callee.join("::"), call.args.iter().collect()))
 }
 
 fn is_named(expr: &Expr, name: &str) -> bool {
@@ -404,7 +405,7 @@ mod tests {
     fn shapes(src: &str) -> Vec<String> {
         let node: ExprMatch = syn::parse_str(src).unwrap();
         let widths: Vec<usize> = src.lines().map(|line| line.chars().count()).collect();
-        let shown = |it: Shape| {
+        let shown = |shape: Shape| {
             let Shape {
                 line,
                 width,
@@ -413,7 +414,7 @@ mod tests {
                 tail,
                 first,
                 ..
-            } = it;
+            } = shape;
             format!("{line} {width:?} {stacked} {lines} {tail} {first}")
         };
         let arms = node.arms.iter();

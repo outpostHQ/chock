@@ -97,11 +97,9 @@ fn defined(
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let read: Value = serde_json::from_str(metadata)
         .map_err(|e| format!("cargo metadata produced something unreadable: {e}"))?;
-    let members = read["workspace_members"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let packages = read["packages"].as_array().into_iter().flatten();
+    let array = |key: &str| read.get(key).and_then(Value::as_array);
+    let members = array("workspace_members").cloned().unwrap_or_default();
+    let packages = array("packages").into_iter().flatten();
     let base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     // cargo prints a path as given (`D:\…`, a link) and `base` is canonical: re-root each member.
     let printed = read.get("workspace_root").and_then(Value::as_str);
@@ -124,14 +122,14 @@ fn defined(
     let mut held: Vec<BTreeSet<String>> = crates.iter().map(|_| BTreeSet::new()).collect();
     for file in files {
         let shown = crate::project::relative(root, file);
-        let holding =
-            (crates.iter().enumerate()).filter(|(_, (_, dir))| Path::new(&shown).starts_with(dir));
-        let Some((at, _)) = holding.max_by_key(|(_, (_, dir))| dir.components().count()) else {
+        let holding = (crates.iter().zip(&mut held))
+            .filter(|((_, dir), _)| Path::new(&shown).starts_with(dir));
+        let Some((_, tests)) = holding.max_by_key(|((_, dir), _)| dir.components().count()) else {
             continue;
         };
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let scanned = crate::gates::metrics::testlint::scan::scan_source(&shown, &text);
-        held[at].extend(scanned.tests.into_iter().map(|test| test.name));
+        tests.extend(scanned.tests.into_iter().map(|test| test.name));
     }
     let mut tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ((name, _), names) in crates.into_iter().zip(held) {

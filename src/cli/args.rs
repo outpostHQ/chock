@@ -7,31 +7,35 @@ use crate::run::report::{Format, Rows};
 use crate::run::{Host, Pace, Scope};
 use crate::usage::{USAGE, VERSION_LINE};
 
+/// What a `run` command line asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFlags<'a> {
+    /// The gates to run; none means every gate the tier and the config run.
+    pub names: Vec<&'a str>,
+    /// The report as JSON on stdout, in place of the text report.
+    pub json: Format,
+    /// Only the gates a commit runs: quick ones, none of which compiles.
+    pub fast: Pace,
+    /// Set in CI, where checks whose tool CI cannot install are left out.
+    pub ci: Host,
+    /// Judges every gate again, with no kept verdict recalled.
+    pub no_cache: bool,
+    /// A row in the text report for every gate, also for one that passed.
+    pub verbose: Rows,
+    /// The part of the Miri suite to run, from `--miri-partition=K/N`.
+    pub miri_part: Option<Part>,
+    /// Gates left out, from `--skip=NAME,...`: CI runs the slow ones in jobs of their own.
+    pub skip: Vec<&'a str>,
+    /// What `--package` and `--filter` narrow the `test` gate to, and `--mutate` the `mutest`
+    /// gate.
+    pub scope: Scope,
+}
+
 /// The parsed command line, kept apart from dispatch so a test can check it without a process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command<'a> {
     /// `run`: judges the named gates, or every gate the tier and the config run.
-    Run {
-        /// The gates to run; none means every gate the tier and the config run.
-        names: Vec<&'a str>,
-        /// The report as JSON on stdout, in place of the text report.
-        json: Format,
-        /// Only the gates a commit runs: quick ones, none of which compiles.
-        fast: Pace,
-        /// Set in CI, where checks whose tool CI cannot install are left out.
-        ci: Host,
-        /// Judges every gate again, with no kept verdict recalled.
-        no_cache: bool,
-        /// A row in the text report for every gate, also for one that passed.
-        verbose: Rows,
-        /// The part of the Miri suite to run, from `--miri-partition=K/N`.
-        miri_part: Option<Part>,
-        /// Gates left out, from `--skip=NAME,...`: CI runs the slow ones in jobs of their own.
-        skip: Vec<&'a str>,
-        /// What `--package` and `--filter` narrow the `test` gate to, and `--mutate` the `mutest`
-        /// gate.
-        scope: Scope,
-    },
+    Run(RunFlags<'a>),
     /// `cache clear`: removes every kept verdict.
     CacheClear,
     /// `gates`: lists every gate, what it measures, and whether it is on.
@@ -97,15 +101,14 @@ fn named<'a>(cmd: &'a str, rest: &'a [&'a str]) -> Command<'a> {
 
 /// Accepts `--json` anywhere after the subcommand.
 pub(super) fn split_json<'a>(args: &[&'a str]) -> (Vec<&'a str>, Format) {
-    let json = if args.contains(&"--json") {
-        Format::Json
-    } else {
-        Format::Text
-    };
-    (
-        args.iter().copied().filter(|a| *a != "--json").collect(),
-        json,
-    )
+    let (rest, json) = taking(args, "--json");
+    (rest, if json { Format::Json } else { Format::Text })
+}
+
+/// `args` without each `flag`, and whether `flag` was among them.
+pub(super) fn taking<'a>(args: &[&'a str], flag: &str) -> (Vec<&'a str>, bool) {
+    let rest = args.iter().copied().filter(|arg| *arg != flag).collect();
+    (rest, args.contains(&flag))
 }
 
 /// A command whose one option is `--json`, and which refuses any other argument.
@@ -114,9 +117,10 @@ fn json_only<'a>(
     rest: &[&str],
     made: impl FnOnce(Format) -> Command<'a>,
 ) -> Command<'a> {
-    match split_json(rest) {
-        (extra, json) if extra.is_empty() => made(json),
-        (extra, _) => Command::Usage(format!("{cmd} takes no argument `{}`", extra[0])),
+    let (extra, json) = split_json(rest);
+    match extra.first() {
+        None => made(json),
+        Some(extra) => Command::Usage(format!("{cmd} takes no argument `{extra}`")),
     }
 }
 
@@ -276,7 +280,7 @@ fn to_run<'a>(rest: &[&'a str]) -> Command<'a> {
         (Ok(part), Ok(scope)) => (part, scope),
     };
     let given = |flag: &str| names.contains(&flag);
-    Command::Run {
+    Command::Run(RunFlags {
         fast: if given("--fast") {
             Pace::Fast
         } else {
@@ -294,7 +298,7 @@ fn to_run<'a>(rest: &[&'a str]) -> Command<'a> {
         json,
         miri_part: part,
         scope,
-    }
+    })
 }
 
 /// The part `flag=K/N` names; the flag given twice or with no value is refused.
@@ -434,17 +438,33 @@ mod tests {
     use crate::project::config::Stage;
 
     /// `run` of `names` as `json` on `ci`, narrowed to `scope`; every other flag at its default.
+    fn usage(said: &str) -> Command<'_> {
+        Command::Usage(said.to_string())
+    }
+
     fn run_of(names: Vec<&str>, json: Format, ci: Host, scope: Scope) -> Command<'_> {
-        Command::Run {
-            names,
+        Command::Run(RunFlags {
             json,
-            fast: Pace::Full,
             ci,
-            no_cache: false,
-            verbose: Rows::NotPassed,
-            miri_part: None,
-            skip: Vec::new(),
             scope,
+            ..RunFlags::of(names)
+        })
+    }
+
+    impl<'a> RunFlags<'a> {
+        /// `run` of `names`, each flag at its default until a test sets it.
+        fn of(names: Vec<&'a str>) -> Self {
+            Self {
+                names,
+                json: Format::Text,
+                fast: Pace::Full,
+                ci: Host::Local,
+                no_cache: false,
+                verbose: Rows::NotPassed,
+                miri_part: None,
+                skip: Vec::new(),
+                scope: Scope::default(),
+            }
         }
     }
 
@@ -487,179 +507,104 @@ mod tests {
         assert_eq!(parse(&["moved", "main", "a.rs"]), moved);
     }
 
+    /// With no name, `run` means every enforced gate, and `--fast` is a flag: the enabled set
+    /// changes, so no hook can list names. A flag counts anywhere; names keep their order.
     #[test]
-    fn run_with_no_name_means_every_enforced_gate() {
-        assert_eq!(
-            parse(&["run"]),
-            Command::Run {
-                names: vec![],
-                json: Format::Text,
-                fast: Pace::Full,
-                ci: Host::Local,
-                no_cache: false,
-                verbose: Rows::NotPassed,
-                miri_part: None,
-                skip: Vec::new(),
-                scope: Scope::default()
-            }
-        );
-    }
-
-    /// A commit hook cannot list gate names, because the enabled set changes.
-    #[test]
-    fn fast_is_a_flag_on_run_rather_than_a_list_of_names() {
-        assert_eq!(
-            parse(&["run", "--fast"]),
-            Command::Run {
-                names: vec![],
-                json: Format::Text,
-                fast: Pace::Fast,
-                ci: Host::Local,
-                no_cache: false,
-                verbose: Rows::NotPassed,
-                miri_part: None,
-                skip: Vec::new(),
-                scope: Scope::default()
-            }
-        );
-        assert_eq!(
-            parse(&["run", "--fast", "--json"]),
-            Command::Run {
-                names: vec![],
-                json: Format::Json,
-                fast: Pace::Fast,
-                ci: Host::Local,
-                no_cache: false,
-                verbose: Rows::NotPassed,
-                miri_part: None,
-                skip: Vec::new(),
-                scope: Scope::default()
-            }
-        );
-    }
-
-    #[test]
-    fn run_keeps_the_gate_names_it_was_given_in_order() {
-        assert_eq!(
-            parse(&["run", "lint", "slop"]),
-            Command::Run {
-                names: vec!["lint", "slop"],
-                json: Format::Text,
-                fast: Pace::Full,
-                ci: Host::Local,
-                no_cache: false,
-                verbose: Rows::NotPassed,
-                miri_part: None,
-                skip: Vec::new(),
-                scope: Scope::default()
-            }
-        );
-    }
-
-    #[test]
-    fn the_json_flag_is_accepted_before_or_after_the_gate_names() {
-        let expected = Command::Run {
-            names: vec!["lint"],
-            json: Format::Json,
-            fast: Pace::Full,
-            ci: Host::Local,
-            no_cache: false,
-            verbose: Rows::NotPassed,
-            miri_part: None,
-            skip: Vec::new(),
-            scope: Scope::default(),
-        };
-        assert_eq!(parse(&["run", "--json", "lint"]), expected);
-        assert_eq!(parse(&["run", "lint", "--json"]), expected);
-    }
-
-    #[test]
-    fn no_cache_is_a_flag_on_run_wherever_it_stands() {
-        let expected = Command::Run {
-            names: vec!["lint"],
-            json: Format::Text,
-            fast: Pace::Full,
-            ci: Host::Ci,
-            no_cache: true,
-            verbose: Rows::NotPassed,
-            miri_part: None,
-            skip: Vec::new(),
-            scope: Scope::default(),
-        };
-        assert_eq!(parse(&["run", "--no-cache", "--ci", "lint"]), expected);
-        assert_eq!(parse(&["run", "lint", "--ci", "--no-cache"]), expected);
-    }
-
-    #[test]
-    fn verbose_is_a_flag_on_run_wherever_it_stands() {
-        let expected = Command::Run {
-            names: vec![],
-            json: Format::Text,
+    fn run_takes_its_flags_wherever_they_stand_and_keeps_its_gate_names_in_order() {
+        let partition = |index, of| Some(Part { index, of });
+        let none = RunFlags::of(vec![]);
+        let lint = RunFlags::of(vec!["lint"]);
+        let fast = RunFlags {
             fast: Pace::Fast,
-            ci: Host::Local,
-            no_cache: false,
-            verbose: Rows::Every,
-            miri_part: None,
-            skip: Vec::new(),
-            scope: Scope::default(),
+            ..none.clone()
         };
-        assert_eq!(parse(&["run", "--verbose", "--fast"]), expected);
-        assert_eq!(parse(&["run", "--fast", "--verbose"]), expected);
-    }
-
-    #[test]
-    fn miri_partition_names_one_part_of_the_suite_wherever_it_stands() {
-        let expected = Command::Run {
-            names: vec!["miri"],
-            json: Format::Text,
-            fast: Pace::Full,
+        let on_ci = |flags: &RunFlags<'static>| RunFlags {
             ci: Host::Ci,
-            no_cache: false,
-            verbose: Rows::NotPassed,
-            miri_part: Some(Part { index: 2, of: 12 }),
-            skip: Vec::new(),
-            scope: Scope::default(),
+            ..flags.clone()
         };
-        assert_eq!(
-            parse(&["run", "--miri-partition=2/12", "--ci", "miri"]),
-            expected
-        );
-        assert_eq!(
-            parse(&["run", "--ci", "miri", "--miri-partition=2/12"]),
-            expected
-        );
-        for (asked, index, of) in [("1/1", 1, 1), ("3/3", 3, 3)] {
-            let flag = format!("--miri-partition={asked}");
-            let whole = Command::Run {
-                names: vec![],
-                json: Format::Text,
-                fast: Pace::Full,
-                ci: Host::Local,
-                no_cache: false,
-                verbose: Rows::NotPassed,
-                miri_part: Some(Part { index, of }),
-                skip: Vec::new(),
-                scope: Scope::default(),
-            };
-            assert_eq!(parse(&["run", &flag]), whole, "{flag}");
+        let miri = RunFlags {
+            miri_part: partition(2, 12),
+            ..on_ci(&RunFlags::of(vec!["miri"]))
+        };
+        let cases: [(&[&[&str]], RunFlags<'static>); 10] = [
+            (&[&["run"]], none.clone()),
+            (&[&["run", "--fast"]], fast.clone()),
+            (
+                &[&["run", "--fast", "--json"]],
+                RunFlags {
+                    json: Format::Json,
+                    ..fast.clone()
+                },
+            ),
+            (
+                &[&["run", "lint", "slop"]],
+                RunFlags::of(vec!["lint", "slop"]),
+            ),
+            (
+                &[&["run", "--json", "lint"], &["run", "lint", "--json"]],
+                RunFlags {
+                    json: Format::Json,
+                    ..lint.clone()
+                },
+            ),
+            (
+                &[
+                    &["run", "--no-cache", "--ci", "lint"],
+                    &["run", "lint", "--ci", "--no-cache"],
+                ],
+                RunFlags {
+                    no_cache: true,
+                    ..on_ci(&lint)
+                },
+            ),
+            (
+                &[
+                    &["run", "--verbose", "--fast"],
+                    &["run", "--fast", "--verbose"],
+                ],
+                RunFlags {
+                    verbose: Rows::Every,
+                    ..fast
+                },
+            ),
+            (
+                &[
+                    &["run", "--miri-partition=2/12", "--ci", "miri"],
+                    &["run", "--ci", "miri", "--miri-partition=2/12"],
+                ],
+                miri,
+            ),
+            (
+                &[&["run", "--miri-partition=1/1"]],
+                RunFlags {
+                    miri_part: partition(1, 1),
+                    ..none
+                },
+            ),
+            (
+                &[&["run", "--miri-partition=3/3"]],
+                RunFlags {
+                    miri_part: partition(3, 3),
+                    ..RunFlags::of(vec![])
+                },
+            ),
+        ];
+        for (orders, want) in cases {
+            for asked in orders {
+                assert_eq!(parse(asked), Command::Run(want.clone()), "{asked:?}");
+            }
         }
     }
 
     #[test]
     fn skip_leaves_out_each_gate_it_lists_wherever_it_stands() {
-        let expected = Command::Run {
-            names: vec!["lint"],
-            json: Format::Text,
-            fast: Pace::Full,
+        let expected = RunFlags {
             ci: Host::Ci,
-            no_cache: false,
-            verbose: Rows::NotPassed,
-            miri_part: None,
             skip: vec!["miri", "mutest", "bsize"],
-            scope: Scope::default(),
+            ..RunFlags::of(vec!["lint"])
         };
         let asked = ["run", "--skip=miri,mutest,", "--ci", "lint", "--skip=bsize"];
-        assert_eq!(parse(&asked), expected);
+        assert_eq!(parse(&asked), Command::Run(expected));
         assert_eq!(
             joined(&["run", "--skip", "miri", "--ci"]),
             ["run", "--skip=miri", "--ci"]
@@ -670,7 +615,7 @@ mod tests {
         );
         assert_eq!(
             parse(&["run", "lint", "--skip"]),
-            Command::Usage("`--skip` names nothing".to_string())
+            usage("`--skip` names nothing")
         );
     }
 
@@ -701,7 +646,6 @@ mod tests {
             two,
             "several packages"
         );
-        let usage = |said: &str| Command::Usage(said.to_string());
         let alone = usage(
             "`--package` and `--filter` narrow the `test` gate alone, so name `test` and no \
              other gate",
@@ -728,7 +672,6 @@ mod tests {
             },
         );
         assert_eq!(narrowed, expected);
-        let usage = |said: &str| Command::Usage(said.to_string());
         let alone =
             usage("`--mutate` narrows the `mutest` gate alone, so name `mutest` and no other gate");
         assert_eq!(parse(&["run", "--mutate=src/a.rs"]), alone);
@@ -751,7 +694,6 @@ mod tests {
             },
         );
         assert_eq!(parted, expected);
-        let usage = |said: &str| Command::Usage(said.to_string());
         let alone = usage(
             "`--mutest-partition` narrows the `mutest` gate alone, so name `mutest` and no other gate",
         );
@@ -788,9 +730,9 @@ mod tests {
             let said = format!("`--miri-partition` takes K/N with K from 1 to N, not `{wrong}`");
             assert_eq!(parse(&["run", &flag]), Command::Usage(said));
         }
-        let bare = Command::Usage("`--miri-partition` names nothing".into());
+        let bare = usage("`--miri-partition` names nothing");
         assert_eq!(parse(&["run", "--miri-partition", "2/3"]), bare);
-        let twice = Command::Usage("`--miri-partition` is given twice".to_string());
+        let twice = usage("`--miri-partition` is given twice");
         let flags = ["run", "--miri-partition=1/2", "--miri-partition=2/2"];
         assert_eq!(parse(&flags), twice);
     }
@@ -798,10 +740,10 @@ mod tests {
     #[test]
     fn cache_takes_the_one_word_clear() {
         assert_eq!(parse(&["cache", "clear"]), Command::CacheClear);
-        let usage = Command::Usage("cache takes one word: clear".to_string());
-        assert_eq!(parse(&["cache"]), usage);
-        assert_eq!(parse(&["cache", "purge"]), usage);
-        assert_eq!(parse(&["cache", "clear", "now"]), usage);
+        let cache = usage("cache takes one word: clear");
+        assert_eq!(parse(&["cache"]), cache);
+        assert_eq!(parse(&["cache", "purge"]), cache);
+        assert_eq!(parse(&["cache", "clear", "now"]), cache);
     }
 
     #[test]
@@ -822,39 +764,32 @@ mod tests {
 
     #[test]
     fn an_unknown_option_to_run_is_named_rather_than_ignored() {
-        assert_eq!(
-            parse(&["run", "--deep"]),
-            Command::Usage("unknown option `--deep`".to_string())
-        );
-        assert_eq!(
-            parse(&["run", "--all"]),
-            Command::Usage("unknown option `--all`".to_string())
-        );
+        assert_eq!(parse(&["run", "--deep"]), usage("unknown option `--deep`"));
+        assert_eq!(parse(&["run", "--all"]), usage("unknown option `--all`"));
     }
 
     #[test]
     fn a_command_that_takes_no_argument_says_so_rather_than_ignoring_one() {
         assert_eq!(
             parse(&["gates", "all"]),
-            Command::Usage("gates takes no argument `all`".to_string())
+            usage("gates takes no argument `all`")
         );
         assert_eq!(
             parse(&["doctor", "--global"]),
-            Command::Usage("doctor takes no argument `--global`".to_string())
+            usage("doctor takes no argument `--global`")
         );
+        let survey = json_only("survey", &["--json"], |json| Command::Survey { json });
+        assert_eq!(survey, Command::Survey { json: Format::Json });
     }
 
     #[test]
     fn no_arguments_and_an_unknown_command_each_say_which_it_was() {
-        assert_eq!(parse(&[]), Command::Usage("no command given".to_string()));
+        assert_eq!(parse(&[]), usage("no command given"));
         assert_eq!(
             parse(&["doctr"]),
-            Command::Usage("unknown command `doctr`; did you mean `chock doctor`?".to_string())
+            usage("unknown command `doctr`; did you mean `chock doctor`?")
         );
-        assert_eq!(
-            parse(&["deploy"]),
-            Command::Usage("unknown command `deploy`".to_string())
-        );
+        assert_eq!(parse(&["deploy"]), usage("unknown command `deploy`"));
     }
 
     #[test]
@@ -890,7 +825,7 @@ mod tests {
         );
         assert_eq!(
             parse(&["enable"]),
-            Command::Usage("enable needs at least one gate name".to_string())
+            usage("enable needs at least one gate name")
         );
     }
 
@@ -914,7 +849,7 @@ mod tests {
         assert_eq!(parse(&["stage", "slop", "typos", "ci,commit"]), both);
         assert_eq!(
             parse(&["stage", "slop", "manual,ci"]),
-            Command::Usage("`manual` is no step, so it cannot go with another".into())
+            usage("`manual` is no step, so it cannot go with another")
         );
         assert_eq!(
             parse(&["stage", "binsize", "later"]),
@@ -922,8 +857,7 @@ mod tests {
                 "`later` is not a stage; the stages are commit, push, ci and manual".into()
             )
         );
-        let short =
-            Command::Usage("stage needs gate names, then commit, push, ci or manual".into());
+        let short = usage("stage needs gate names, then commit, push, ci or manual");
         assert_eq!(parse(&["stage", "ci"]), short);
         assert_eq!(parse(&["stage"]), short);
     }
@@ -931,16 +865,16 @@ mod tests {
     /// The reason is the record of a hand decision, so an empty or a missing one is refused.
     #[test]
     fn a_reason_needs_its_text_and_other_options_are_refused() {
-        let missing = Command::Usage("--reason needs the reason after it".to_string());
+        let missing = usage("--reason needs the reason after it");
         assert_eq!(parse(&["disable", "crap", "--reason"]), missing);
         assert_eq!(parse(&["disable", "crap", "--reason", " "]), missing);
         assert_eq!(
             parse(&["disable", "crap", "--why"]),
-            Command::Usage("unknown option `--why`".to_string())
+            usage("unknown option `--why`")
         );
         assert_eq!(
             parse(&["disable", "--reason", "slow"]),
-            Command::Usage("disable needs at least one gate name".to_string())
+            usage("disable needs at least one gate name")
         );
     }
 
@@ -967,11 +901,11 @@ mod tests {
     fn switching_with_no_gate_named_is_refused() {
         assert_eq!(
             parse(&["enable"]),
-            Command::Usage("enable needs at least one gate name".to_string())
+            usage("enable needs at least one gate name")
         );
         assert_eq!(
             parse(&["disable"]),
-            Command::Usage("disable needs at least one gate name".to_string())
+            usage("disable needs at least one gate name")
         );
     }
 }

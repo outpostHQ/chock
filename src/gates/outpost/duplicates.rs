@@ -4,22 +4,22 @@
 use crate::gates::outpost::{Tested, UNKNOWN};
 use crate::run::baseline::Keys;
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// Counts shipped code that repeats elsewhere in the tree.
-pub const GATE: Gate = Gate {
-    name: "duplicates",
-    about: "shipped code duplicated elsewhere in the tree, by shape rather than by syntax; needs \
-            `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "duplicates",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "duplicated line(s)",
     },
-};
+    "shipped code duplicated elsewhere in the tree, by shape rather than by syntax; needs \
+     `outpost`",
+)
+.reading(OUTPOST);
 
 /// Counted in lines rather than copies, since lines are what folding a duplicate recovers.
 const LINES: &str = "duplicate_lines";
@@ -81,7 +81,7 @@ impl Copies {
             .split_once(" is repeated in ")
             .and_then(|(_, rest)| rest.split_once(" places"))
             .and_then(|(count, _)| count.parse::<usize>().ok());
-        let here = listed.len() + 1;
+        let here = listed.len().saturating_add(1);
         let unlisted = all.map_or(1, |all| all.saturating_sub(here));
         Self { listed, unlisted }
     }
@@ -93,7 +93,8 @@ impl Copies {
             !tested(&place.file, line)
         };
         let here = usize::from(!group.in_tests(tested));
-        here + self.listed.iter().filter(ships).count() + self.unlisted
+        let listed = self.listed.iter().filter(ships).count();
+        (here.saturating_add(listed)).saturating_add(self.unlisted)
     }
 }
 
@@ -114,11 +115,8 @@ fn details(groups: &[&super::Finding]) -> Details {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::outpost::checked_from;
     use crate::run::baseline::Series;
-
-    fn checked_from(json: &str) -> crate::gates::outpost::Check {
-        crate::gates::outpost::checked(&crate::exec::Output::of(Some(0), json, "")).unwrap()
-    }
 
     /// A check with these findings on each side of each measure, as Outpost writes them: every side
     /// is there, and one with nothing to report is empty.

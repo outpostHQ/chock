@@ -15,7 +15,10 @@ pub(super) fn all_written(
     let read: Value = serde_json::from_str(metadata)
         .map_err(|error| format!("cargo metadata printed JSON chock cannot read: {error}"))?;
     // Without it every package is filtered out and the check passes having checked nothing.
-    let members = read["workspace_default_members"].as_array().ok_or(
+    let members = read
+        .get("workspace_default_members")
+        .and_then(Value::as_array);
+    let members = members.ok_or(
         "cargo metadata named no workspace_default_members, so what mutest builds is unknown",
     )?;
     let named = |at: &String| {
@@ -23,8 +26,7 @@ pub(super) fn all_written(
             .iter()
             .any(|name| at.ends_with(&format!("/tests/{}", name.replace('-', "_"))))
     };
-    let missing: Vec<String> = read["packages"]
-        .as_array()
+    let missing: Vec<String> = (read.get("packages").and_then(Value::as_array))
         .into_iter()
         .flatten()
         .filter(|package| members.contains(&package["id"]))
@@ -58,19 +60,19 @@ fn results_of(package: &str, target: &Value) -> Option<String> {
     }
     let crate_name = target["name"].as_str()?.replace('-', "_");
     let kinds = target["kind"].as_array();
-    let is = |kind: &str| kinds.is_some_and(|held| held.iter().any(|one| one == kind));
-    if is("bin") && crate_name == package.replace('-', "_") {
+    let kind_is = |kind: &str| kinds.is_some_and(|held| held.iter().any(|one| one == kind));
+    if kind_is("bin") && crate_name == package.replace('-', "_") {
         return Some(format!("{package}/bin"));
     }
-    if is("bin") {
+    if kind_is("bin") {
         return Some(format!("{package}/bins/{crate_name}"));
     }
-    if is("test") {
+    if kind_is("test") {
         return Some(format!("{package}/tests/{crate_name}"));
     }
     ["lib", "rlib", "dylib", "cdylib", "staticlib"]
         .into_iter()
-        .any(is)
+        .any(kind_is)
         .then(|| format!("{package}/lib"))
 }
 

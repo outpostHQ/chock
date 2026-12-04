@@ -205,11 +205,7 @@ mod tests {
             added: 1,
         };
         assert_eq!(docs, Row::Judged(docs_only));
-        let changed = Verdict::CodeChanged {
-            at: 8,
-            before: Some(Tok::Literal("1".to_string())),
-            after: Some(Tok::Literal("2".to_string())),
-        };
+        let changed = Verdict::changed(8, Some(Tok::literal("1")), Some(Tok::literal("2")));
         let other = Row::of("main", text(code), now("fn f() -> u8 { 2 }\n"));
         assert_eq!(other, Row::Judged(changed));
         let new = Row::of("main", None, now(code));
@@ -227,11 +223,7 @@ mod tests {
 
     #[test]
     fn a_sweep_s_report_names_each_file_counts_each_verdict_and_fails_on_changed_code() {
-        let changed = Verdict::CodeChanged {
-            at: 7,
-            before: Some(Tok::Literal("1".to_string())),
-            after: None,
-        };
+        let changed = Verdict::changed(7, Some(Tok::literal("1")), None);
         let docs = Verdict::DocsOnly {
             removed: 2,
             added: 1,

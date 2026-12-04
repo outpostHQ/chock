@@ -25,22 +25,22 @@ use crate::gates::metrics::{prodlines, splits};
 use crate::project;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Finding, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// The `lean` gate: the lines a file could lose to forwarders and repeated code.
-pub const GATE: Gate = Gate {
-    name: "lean",
-    about: "a file gains lines that a call past a forwarder, or one function, closure or table \
-            for code repeated in one shape, in production code or in tests, would remove",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("lean-v2")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "lean",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "removable line(s)",
     },
-};
+    "a file gains lines that a call past a forwarder, or one function, closure or table \
+     for code repeated in one shape, in production code or in tests, would remove",
+)
+.reading(Reads::tree("lean-v2"));
 
 /// A function that only passes its parameters on, and the call it makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +139,7 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     read.unmeasured = tree.unread;
     let mut files = BTreeMap::new();
     for (shown, it) in &tree.forwarders {
-        let lines = u64::from(it.last + 1 - it.line);
+        let lines = u64::from(it.last.saturating_add(1).saturating_sub(it.line));
         charge(&mut files, shown, lines, it.shows(shown));
     }
     for repeat in tree.corpus.repeats() {
@@ -170,7 +170,7 @@ fn source(ctx: &Ctx, path: &Path) -> Result<Option<(String, String)>, String> {
 /// line is its first place in that file, and a fix not given yet joins the fixes.
 fn charge(files: &mut BTreeMap<String, (u64, Detail)>, shown: &str, lines: u64, added: Detail) {
     let (total, detail) = files.entry(shown.to_string()).or_default();
-    *total += lines;
+    *total = total.saturating_add(lines);
     let here = added.places.iter().find(|place| place.file == shown);
     detail.line = detail.line.or(here.map(|place| place.line));
     detail.places.extend(added.places);
@@ -230,7 +230,8 @@ struct Uses {
 }
 
 fn bump(map: &mut HashMap<String, usize>, word: String) {
-    *map.entry(word).or_default() += 1;
+    let count = map.entry(word).or_default();
+    *count = count.saturating_add(1);
 }
 
 impl<'ast> Visit<'ast> for Uses {
@@ -307,19 +308,18 @@ mod tests {
     }
 
     fn forwarders(src: &str) -> Vec<String> {
-        read(src)
-            .forwarders
-            .iter()
-            .map(|it| format!("{} {} {}-{}", it.name, it.callee, it.line, it.last))
-            .collect()
+        let line = |it: &Forwarder| format!("{} {} {}-{}", it.name, it.callee, it.line, it.last);
+        read(src).forwarders.iter().map(line).collect()
     }
 
     fn candidates(src: &str) -> Vec<String> {
-        read(src)
-            .candidates
-            .iter()
-            .map(|it| format!("{}: {}", it.line.unwrap(), it.message))
-            .collect()
+        said(&read(src))
+    }
+
+    /// Each candidate as `line: message`.
+    fn said(read: &Read) -> Vec<String> {
+        let line = |it: &Finding| format!("{}: {}", it.line.unwrap(), it.message);
+        read.candidates.iter().map(line).collect()
     }
 
     /// A caller for each name, so a forwarder's only use is a call.
@@ -451,14 +451,14 @@ mod tests {
             "\"another_long_kind\"",
             "\"one_more_kind\"",
         ];
-        let a = kinds.join(" | ");
-        let b = a.replace("kind", "sort");
-        let (c, d) = (a.replace("\" | \"", "_"), b.replace("\" | \"", "_"));
+        let one = kinds.join(" | ");
+        let two = one.replace("kind", "sort");
+        let (c, d) = (one.replace("\" | \"", "_"), two.replace("\" | \"", "_"));
         let block = "{\n            g();\n            1\n        }";
         let src = format!(
             "pub fn f(x: &str) -> u8 {{\n    match x {{\n        \"1\" => {block}\n        \
-             \"2\" => {block}\n        \"\" => 0,\n        {a} => {block}\n        \
-             {b} => {block}\n        {c} =>\n            2,\n        {d} =>\n            2,\n        \
+             \"2\" => {block}\n        \"\" => 0,\n        {one} => {block}\n        \
+             {two} => {block}\n        {c} =>\n            2,\n        {d} =>\n            2,\n        \
              _ => 0,\n    }}\n}}\n"
         );
         // Long patterns take a line for each alternative, and the two long arms after them each
@@ -475,7 +475,7 @@ mod tests {
         let read = scan(&src, "src/a.rs", &|name| name == "a");
         assert_eq!(read.forwarders, []);
         assert!(
-            read.candidates[0]
+            (read.candidates.first().unwrap())
                 .message
                 .ends_with("used other than in a call")
         );
@@ -522,16 +522,11 @@ mod tests {
                    3 if x > 0 => g(2),\n        6 => g(2),\n        _ => g(2),\n    };\n    \
                    let b = match y {\n        Some(c) => 0,\n        None => 0,\n    };\n    a + b\n}\n";
         let read = read(src);
-        let said: Vec<String> = read
-            .candidates
-            .iter()
-            .map(|it| format!("{}: {}", it.line.unwrap(), it.message))
-            .collect();
         assert_eq!(
-            said,
+            said(&read),
             ["4: this arm's body is the same as the arm's at line 3"]
         );
-        let told = &read.candidates[0];
+        let told = read.candidates.first().unwrap();
         assert_eq!(told.places, [Place::at("same body", "src/a.rs", 3)]);
         assert_eq!(
             told.fix.as_deref(),
@@ -547,14 +542,9 @@ mod tests {
                    trait Below {}\nimpl Below for E {}\ntrait Unused {}\n\
                    #[cfg(test)]\ntrait T {}\nimpl T for V {}\n";
         let read = scan(src, "src/a.rs", &|name| name == "Below");
-        let said: Vec<String> = read
-            .candidates
-            .iter()
-            .map(|it| format!("{}: {}", it.line.unwrap(), it.message))
-            .collect();
-        assert_eq!(said, ["3: only `V` implements `R`"]);
+        assert_eq!(said(&read), ["3: only `V` implements `R`"]);
         assert_eq!(
-            read.candidates[0].fix.as_deref(),
+            read.candidates.first().unwrap().fix.as_deref(),
             Some("move the methods of `R` into an inherent `impl V`")
         );
     }
@@ -583,14 +573,14 @@ mod tests {
     fn the_gate_counts_forwarders_by_file_and_carries_candidates_as_notes() {
         let src = "fn a(x: u8) { b(x) }\nfn c(x: u8) { b(x) }\npub fn b(_x: u8) {}\n\
                    pub fn entry() { a(1); c(2); }\nfn d(x: u8) { b(x) }\n";
-        let root = Held::tree(
+        let mut read = measure(&Held::tree(
             "lean-gate",
             &[
                 ("src/lib.rs", src),
                 ("src/lib/below.rs", "fn e() { d(1) }\n"),
             ],
-        );
-        let mut read = measure(&root).unwrap();
+        ))
+        .unwrap();
         assert_eq!(read.series.get("src/lib.rs"), Some(2));
         let told = read.details.remove("src/lib.rs").unwrap();
         assert_eq!(told.line, Some(1));
@@ -618,8 +608,11 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_with_no_forwarder_stays_out_of_the_series() {
-        let root = Held::tree("lean-none", &[("src/lib.rs", "pub fn a() {}\n")]);
-        let read = measure(&root).unwrap();
+        let read = measure(&Held::tree(
+            "lean-none",
+            &[("src/lib.rs", "pub fn a() {}\n")],
+        ))
+        .unwrap();
         assert_eq!(read.series, Series::new());
         assert!(read.details.is_empty());
     }
@@ -648,7 +641,7 @@ mod tests {
     }
 
     /// A function holding a six-line run that differs from its copies only in `value`.
-    fn copy(name: &str, value: &str) -> String {
+    pub(super) fn copy(name: &str, value: &str) -> String {
         format!(
             "pub fn {name}() {{\n    let total = items\n        .iter()\n        .map(|item| item.size * 2 + \
              offset)\n        .sum::<u64>();\n    let mean = total / count;\n    log({value}, total, \
@@ -660,7 +653,7 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn tests_are_charged_for_their_own_copies_and_never_merge_with_production_code() {
         let tests = copy("a", "1") + &copy("b", "2") + &copy("c", "3");
-        let root = Held::tree(
+        let read = measure(&Held::tree(
             "lean-tests",
             &[
                 ("src/lib.rs", copy("d", "4").as_str()),
@@ -670,8 +663,8 @@ mod tests {
                 ),
                 ("tests/cli.rs", tests.as_str()),
             ],
-        );
-        let read = measure(&root).unwrap();
+        ))
+        .unwrap();
         let charged = ["src/lib.rs", "src/tests.rs", "tests/cli.rs"].map(|it| read.series.get(it));
         assert_eq!(
             charged,
@@ -684,18 +677,18 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn each_file_is_charged_its_copies_share_of_the_lines_a_merge_removes() {
         let lib = copy("a", "1") + &copy("b", "2");
-        let root = Held::tree(
+        let read = measure(&Held::tree(
             "lean-repeats",
             &[
                 ("src/lib.rs", lib.as_str()),
                 ("src/b.rs", &copy("c", "3")),
                 ("src/generated/d.rs", &copy("d", "4")),
             ],
-        );
-        let read = measure(&root).unwrap();
+        ))
+        .unwrap();
         let (lib, b) = (read.series.get("src/lib.rs"), read.series.get("src/b.rs"));
         assert_eq!((lib, b), (Some(4), Some(2)));
-        let told = &read.details["src/lib.rs"];
+        let told = read.details.get("src/lib.rs").unwrap();
         assert_eq!(told.line, Some(2));
         assert_eq!(
             told.places,
@@ -721,7 +714,7 @@ mod tests {
             };
             charge(&mut files, "src/a.rs", 3, shows);
         }
-        let (total, detail) = &files["src/a.rs"];
+        let (total, detail) = files.get("src/a.rs").unwrap();
         assert_eq!((*total, detail.line), (9, Some(9)));
         assert_eq!(detail.fix.as_deref(), Some("merge x; merge y"));
         let lines: Vec<u32> = detail.places.iter().map(|place| place.line).collect();

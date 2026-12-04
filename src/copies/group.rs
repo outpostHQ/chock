@@ -59,6 +59,12 @@ impl Place {
         self.overlap(other).saturating_mul(5) >= self.len().saturating_mul(4)
     }
 
+    /// How far into this place another starts, in thousandths of this one.
+    fn spot(&self, inner: &Self) -> usize {
+        let into = inner.start.saturating_sub(self.start).saturating_mul(1000);
+        into.checked_div(self.len()).unwrap_or_default()
+    }
+
     /// Whether each of two places is in the other.
     fn is_same(&self, other: &Self) -> bool {
         self.is_in(other) && other.is_in(self)
@@ -77,45 +83,68 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// Whether each place of `inner` is in a place of its own of this group, the first in `at`: two
-    /// in one place are a copy that this group does not say.
+    /// Whether each place of `inner` is in a place of its own of this group, the first in `at`, and
+    /// as far into each: two in one place, or at other spots, are a copy that this group does not say.
     fn holds(&self, inner: &Self, at: usize) -> bool {
         let home = |place: &Place| self.places.iter().position(|outer| place.is_in(outer));
         let homes: Option<Vec<usize>> = inner.places.iter().map(home).collect();
         let homes = homes.unwrap_or_default();
         let own: BTreeSet<&usize> = homes.iter().collect();
-        homes.first() == Some(&at) && own.len() == inner.places.len()
+        let spot = |(place, home): (&Place, &usize)| Some(self.places.get(*home)?.spot(place));
+        let spots: BTreeSet<usize> = inner.places.iter().zip(&homes).filter_map(spot).collect();
+        let near = spots
+            .first()
+            .zip(spots.last())
+            .is_none_or(|(x, y)| y.saturating_sub(*x) <= 200);
+        near && homes.first() == Some(&at) && own.len() == inner.places.len()
     }
 }
 
 /// The groups in some pairs, with the one that removes the most lines first.
 pub(crate) fn groups(tree: &Tree, pairs: &[Pair]) -> Vec<Group> {
+    let (mut found, rest) = grouped(tree, pairs);
+    let apart = |group: &Group| group.places.array_windows().all(|[x, y]| x.overlap(y) == 0);
+    found.extend(grouped(tree, &rest).0.into_iter().filter(apart));
+    let order = |group: &Group| (Reverse(group.lines), group.likeness);
+    found.sort_by(|one, other| (order(one), &one.places).cmp(&(order(other), &other.places)));
+    outermost(found)
+}
+
+/// The groups of some pairs, and the pairs whose places their group does not keep: such a pair
+/// says another copy, as one that spans two places of the group.
+fn grouped(tree: &Tree, pairs: &[Pair]) -> (Vec<Group>, Vec<Pair>) {
     let same = Same::of(pairs);
     let mut together: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for pair in 0..pairs.len() {
         together.entry(same.group_of(pair)).or_default().push(pair);
     }
-    let group = |members: &Vec<usize>| {
+    let (mut found, mut rest) = (Vec::new(), Vec::new());
+    for members in together.values() {
         let all: Vec<&Pair> = members.iter().filter_map(|at| pairs.get(*at)).collect();
         let shared: usize = all.iter().map(|pair| pair.shared()).sum();
         let wide: usize = all.iter().map(|pair| pair.width()).sum();
         let places = places(&same, members, &all);
+        let kept: BTreeSet<&Place> = places.iter().collect();
+        let lost = |at: &&usize| !same.places_of(**at).all(|place| kept.contains(place));
+        let gone: Vec<&Pair> = members
+            .iter()
+            .filter(lost)
+            .filter_map(|at| pairs.get(*at))
+            .collect();
+        if gone.len() < members.len() {
+            rest.extend(gone.into_iter().cloned());
+        }
         let lines = others(tree, &places)
             .saturating_mul(shared)
             .checked_div(wide);
         let likeness = all.iter().map(|pair| pair.likeness).max();
-        let likeness = likeness.unwrap_or(Likeness::Shape);
-        let lines = lines.unwrap_or_default();
-        Group {
-            likeness,
+        found.push(Group {
+            likeness: likeness.unwrap_or(Likeness::Shape),
             places,
-            lines,
-        }
-    };
-    let mut found: Vec<Group> = together.values().map(group).collect();
-    let order = |group: &Group| (Reverse(group.lines), group.likeness);
-    found.sort_by(|one, other| (order(one), &one.places).cmp(&(order(other), &other.places)));
-    outermost(found)
+            lines: lines.unwrap_or_default(),
+        });
+    }
+    (found, rest)
 }
 
 fn both(pair: &Pair) -> [Place; 2] {
@@ -317,6 +346,14 @@ mod tests {
         let kept = |groups: &[&Group]| outermost(groups.iter().copied().cloned().collect());
         assert_eq!(kept(&[&outer, &inner]), std::slice::from_ref(&outer));
         assert_eq!(kept(&[&outer, &outer]), std::slice::from_ref(&outer));
+        let near = group(&[place(0, 10, 30), place(1, 30, 50)]);
+        assert_eq!(kept(&[&outer, &near]), std::slice::from_ref(&outer));
+        assert!(
+            outer.holds(&near, 0) && !outer.holds(&near, 1),
+            "the first is in the place at 0"
+        );
+        assert_eq!(place(0, 100, 200).spot(&place(0, 150, 160)), 500);
+        assert_eq!(place(0, 100, 100).spot(&place(0, 150, 160)), 0);
         for (places, why) in [
             (
                 vec![place(0, 10, 50), place(1, 90, 150)],
@@ -331,6 +368,7 @@ mod tests {
                 vec![place(1, 10, 50), place(1, 60, 100)],
                 "two in one place",
             ),
+            (vec![place(0, 10, 30), place(1, 31, 51)], "at other spots"),
         ] {
             let stays = group(&places);
             assert_eq!(kept(&[&outer, &stays]), [outer.clone(), stays], "{why}");
@@ -350,10 +388,10 @@ mod tests {
         assert_eq!(
             same.sides,
             [0, 1, 0, 3, 2, 4],
-            "0..50 and 5..53 in one file"
+            "0..50 and 5..53 in one file, as the part that both hold"
         );
         let places = [
-            place(0, 0, 50),
+            place(0, 5, 50),
             place(1, 0, 50),
             place(1, 60, 90),
             place(2, 0, 48),
@@ -413,11 +451,43 @@ mod tests {
                 .collect()
         };
         let pairs = [pair((0, 0), 0, 30, 60), pair((0, 0), 10, 60, 60)];
-        assert_eq!(places(&pairs), [vec![place(0, 0, 60), place(0, 60, 120)]]);
+        assert_eq!(places(&pairs), [vec![place(0, 10, 60), place(0, 60, 120)]]);
         let pairs = [pair((0, 0), 0, 60, 60)];
         assert_eq!(places(&pairs), [vec![place(0, 0, 60), place(0, 60, 120)]]);
         let near = [pair((0, 0), 0, 50, 51), pair((0, 0), 50, 0, 60)];
         assert_eq!(places(&near), [vec![place(0, 50, 110), place(0, 0, 60)]]);
+    }
+
+    /// A pair whose place its group drops for two smaller ones is a group of its own.
+    #[test]
+    fn a_pair_that_its_group_cannot_keep_is_a_group_of_its_own() {
+        let tree = tree(&[
+            ("a.rs", &"x(y);\n".repeat(30)),
+            ("b.rs", &"z(w);\n".repeat(30)),
+        ]);
+        let mut spread = pair((0, 1), 0, 100, 20);
+        spread.runs = [0, 10]
+            .map(|at| Run {
+                left: at,
+                right: 100 + 3 * at,
+                len: 10,
+            })
+            .to_vec();
+        let pairs = [
+            pair((0, 1), 0, 0, 20),
+            pair((0, 1), 20, 0, 20),
+            spread,
+            pair((0, 1), 0, 100, 40),
+        ];
+        let found: Vec<Vec<Place>> = groups(&tree, &pairs)
+            .into_iter()
+            .map(|group| group.places)
+            .collect();
+        let held = [(0, 0, 20), (0, 20, 40), (1, 0, 20), (1, 100, 140)]
+            .map(|(file, start, end)| place(file, start, end));
+        let spans = vec![place(0, 0, 40), place(1, 100, 140)];
+        assert_eq!(found, [held.to_vec(), spans], "{found:?}");
+        assert_eq!(grouped(&tree, &pairs).1, [pairs[3].clone()]);
     }
 
     #[test]

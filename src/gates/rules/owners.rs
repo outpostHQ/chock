@@ -13,17 +13,16 @@ use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// The `owners` gate: values that only one file may read.
-pub const GATE: Gate = Gate {
-    name: "owners",
-    about: "a value read through a call listed under `owners` is read in more than one file",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("owners-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "owners",
+    Group::OptIn,
+    Kind::Debt {
         inspect,
         unit: "read(s) of a value another file reads",
     },
-};
+    "a value read through a call listed under `owners` is read in more than one file",
+)
+.reading(crate::run::verdicts::Reads::tree("owners-v1"));
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let patterns = patterns(&ctx.owners)?;
@@ -33,12 +32,7 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
 
 /// Each listed call as a pattern. An entry that names no call or gives no reason is refused.
 fn patterns(owners: &[Owner]) -> Result<Vec<Pattern>, String> {
-    if owners.is_empty() {
-        return Err(format!(
-            "no call is listed under `owners` in {}",
-            crate::project::config::FILE
-        ));
-    }
+    crate::gates::listed(owners, "call", "owners")?;
     owners
         .iter()
         .map(|owner| {
@@ -106,23 +100,27 @@ impl<'ast> Visit<'ast> for Reads<'_> {
 /// The value an argument names: a string literal, shown in quotes, or a constant by its last
 /// segment. A borrow or parentheses around it are looked through.
 fn value(expr: &syn::Expr) -> Option<String> {
-    match expr {
-        syn::Expr::Reference(inner) => value(&inner.expr),
-        syn::Expr::Paren(inner) => value(&inner.expr),
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(text),
-            ..
-        }) => Some(format!("{:?}", text.value())),
-        syn::Expr::Path(path) if path.qself.is_none() => {
-            let last = path.path.segments.last()?.ident.to_string();
-            let constant = last.chars().any(|c| c.is_ascii_uppercase())
-                && last
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-            constant.then_some(last)
-        }
-        _ => None,
+    if let syn::Expr::Reference(syn::ExprReference { expr: inner, .. })
+    | syn::Expr::Paren(syn::ExprParen { expr: inner, .. }) = expr
+    {
+        return value(inner);
     }
+    if let syn::Expr::Lit(literal) = expr {
+        let syn::Lit::Str(text) = &literal.lit else {
+            return None;
+        };
+        return Some(format!("{:?}", text.value()));
+    }
+    let syn::Expr::Path(path) = expr else {
+        return None;
+    };
+    let last = path.path.segments.last().filter(|_| path.qself.is_none())?;
+    let last = last.ident.to_string();
+    let constant = last.chars().any(|c| c.is_ascii_uppercase())
+        && last
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    constant.then_some(last)
 }
 
 /// A finding for each read of a value that two or more files read through the same listed call.
@@ -137,13 +135,13 @@ fn shared(read: &[(String, Vec<Read>)], owners: &[Owner]) -> Vec<Finding> {
         }
     }
     let mut found = Vec::new();
+    let wide = |files: &&BTreeSet<&str>| files.len() >= 2;
     for (shown, reads) in read {
         for (index, value, line) in reads {
-            let files = &readers[&(*index, &**value)];
-            if files.len() < 2 {
+            let files = readers.get(&(*index, &**value)).filter(wide);
+            let (Some(files), Some(owner)) = (files, owners.get(*index)) else {
                 continue;
-            }
-            let owner = &owners[*index];
+            };
             let item = format!("{}({value})", owner.call);
             let told = format!(
                 "`{item}` is read in {} files ({}): {}",
@@ -226,10 +224,7 @@ mod tests {
             read("src/d.rs", vec![(0, path(), 2)]),
             read("src/e.rs", vec![(0, "HOME".into(), 5)]),
         ];
-        let rendered: Vec<String> = shared(&files, &owners)
-            .iter()
-            .map(Finding::render)
-            .collect();
+        let rendered = Finding::rendered(&shared(&files, &owners));
         let path_told = "std::env::var(\"PATH\"): `std::env::var(\"PATH\")` is read in 4 files \
                          (src/a.rs, src/b.rs, src/c.rs and 1 more): one module owns each setting";
         let home_told = "std::env::var(HOME): `std::env::var(HOME)` is read in 2 files \

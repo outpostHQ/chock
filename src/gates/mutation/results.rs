@@ -458,7 +458,8 @@ fn idle(mut tested: Vec<Tested>) -> Vec<Finding> {
     tested.sort();
     let mut detections: BTreeMap<usize, usize> = BTreeMap::new();
     for id in tested.iter().flat_map(|test| &test.detected) {
-        *detections.entry(*id).or_default() += 1;
+        let count = detections.entry(*id).or_default();
+        *count = count.saturating_add(1);
     }
     let shared = |id: &usize| detections.get(id).is_some_and(|count| *count > 1);
     let mut found = Vec::new();
@@ -531,6 +532,23 @@ mod tests {
             r#"{{"format_version":1,"mutations":[{}]}}"#,
             listed.join(",")
         )
+    }
+
+    /// Writes the target `kind` of the `fixture` package under `directory`: its mutations of `ops`
+    /// and, where given, its `evaluated` verdicts.
+    fn target_in(directory: &Path, kind: &str, ops: &[&str], evaluated: Option<String>) {
+        let at = directory.join("fixture").join(kind);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("mutations.json"), mutations(ops)).unwrap();
+        if let Some(evaluated) = evaluated {
+            std::fs::write(at.join("evaluation.json"), evaluated).unwrap();
+        }
+    }
+
+    /// The directory the flag of `results` names.
+    fn flagged(results: &Results) -> PathBuf {
+        let flag = results.flag();
+        PathBuf::from(flag.strip_prefix("--metadata-out-root-dir=").unwrap())
     }
 
     fn evaluation(verdicts: &str) -> String {
@@ -637,14 +655,10 @@ mod tests {
         let results = Results::create(&root)
             .unwrap()
             .reading(Reads::EachTest, &own);
-        let flag = results.flag();
-        let directory = PathBuf::from(flag.strip_prefix("--metadata-out-root-dir=").unwrap());
-        let at = directory.join("fixture").join("lib");
-        std::fs::create_dir_all(&at).unwrap();
-        let ops = mutations(&["call_delete", "eq_op_invert"]);
-        std::fs::write(at.join("mutations.json"), ops).unwrap();
+        let directory = flagged(&results);
+        let ops = ["call_delete", "eq_op_invert"];
         let rows = [("t::idle", "--"), ("t::kills", "D-")];
-        std::fs::write(at.join("evaluation.json"), tested("D-", &rows)).unwrap();
+        target_in(&directory, "lib", &ops, Some(tested("D-", &rows)));
         let plain = Results {
             directory: directory.clone(),
             reads: Reads::VerdictOnly,
@@ -776,7 +790,8 @@ mod tests {
     fn a_survivor_is_named_with_forward_slashes_on_every_system() {
         let windows = mutations(&["bool_expr_negate"]).replace("src/a.rs", r"src\\gates\\a.rs");
         let found = judged(&windows, &evaluation("-")).unwrap();
-        assert_eq!(found.survivors[0].key(), "src/gates/a.rs#bool_expr_negate");
+        let first = found.survivors.first().unwrap();
+        assert_eq!(first.key(), "src/gates/a.rs#bool_expr_negate");
     }
 
     #[test]
@@ -830,15 +845,9 @@ mod tests {
     fn every_evaluated_target_is_read_and_the_directory_goes_with_the_run() {
         let root = crate::testdir::make("mutest-results");
         let results = Results::create(&root).unwrap();
-        let flag = results.flag();
-        let directory = PathBuf::from(flag.strip_prefix("--metadata-out-root-dir=").unwrap());
+        let directory = flagged(&results);
         let target = |kind: &str, ops: &[&str], verdicts: Option<&str>| {
-            let at = directory.join("fixture").join(kind);
-            std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("mutations.json"), mutations(ops)).unwrap();
-            if let Some(verdicts) = verdicts {
-                std::fs::write(at.join("evaluation.json"), evaluation(verdicts)).unwrap();
-            }
+            target_in(&directory, kind, ops, verdicts.map(evaluation));
         };
         target("lib", &["eq_op_invert", "call_delete"], Some("-D"));
         target("tests/cli", &["bool_expr_negate"], Some("-"));
@@ -887,21 +896,19 @@ mod tests {
             "x",
         ];
         let target = |kind: &str, evaluated: String| {
-            let at = each.directory.join("fixture").join(kind);
-            std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("mutations.json"), mutations(&operators)).unwrap();
-            std::fs::write(at.join("evaluation.json"), evaluated).unwrap();
+            target_in(&each.directory, kind, &operators, Some(evaluated));
         };
         target(
             "lib",
             tested("D-T-.", &[("t::a", "D-T-."), ("t::b", "C....")]),
         );
         target("tests/x", tested("-D-..", &[("x::c", "-D-..")]));
+        let index = |id: u32| usize::try_from(id).unwrap().saturating_sub(1);
         let kill = |id: u32, verdict: &'static str, tests: &[&str]| Kill {
             file: "src/a.rs".to_string(),
             line: id,
             column: 5,
-            operator: operators[usize::try_from(id).unwrap() - 1].to_string(),
+            operator: String::from(*operators.get(index(id)).unwrap()),
             mutation: format!("change {id}"),
             verdict,
             tests: tests.iter().map(ToString::to_string).collect(),

@@ -7,21 +7,21 @@ use syn::visit::Visit;
 
 use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust};
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// The `unsafety` gate: the count of `unsafe` uses in each file may only fall.
-pub const GATE: Gate = Gate {
-    name: "unsafety",
-    about: "`unsafe` outside test code, counted per file and shape",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("unsafety-v1")),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "unsafety",
+    Group::Quality,
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "unsafe site(s)",
     },
-};
+    "`unsafe` outside test code, counted per file and shape",
+)
+.reading(Reads::tree("unsafety-v1"));
 
 /// Keyed by file and shape, never by line, so an edit above a site does not read as new debt.
 fn measure(ctx: &Ctx) -> Result<Series, String> {
@@ -71,7 +71,8 @@ struct Count {
 
 impl Count {
     fn note(&mut self, shape: &'static str) {
-        *self.sites.entry(shape).or_default() += 1;
+        let count = self.sites.entry(shape).or_default();
+        *count = count.saturating_add(1);
     }
 }
 

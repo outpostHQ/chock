@@ -6,21 +6,26 @@ use syn::{Attribute, Meta};
 /// The deepest `cfg` nesting followed, so the recursion stays bounded; deeper is not a test gate.
 const CFG_NESTING: usize = 32;
 
-/// The files a test-only `mod x;` in this source names. `#[path]` redirects it, and a module with
-/// a body names no file at all.
+/// The files a test-only `mod x;` in this source names.
 pub(super) fn test_modules(src: &str, path: &str, test_only: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let gated = |held: &syn::ItemMod| test_gate(&held.attrs, test_only);
+    module_files(src, directory(path), &beside(path), &gated)
+}
+
+/// The files each `mod x;` in this source that `keep` passes may name, looked for in `base`.
+/// `#[path]` redirects one from `dir`, and a module with a body names no file at all.
+pub(super) fn module_files(
+    src: &str,
+    dir: &str,
+    base: &str,
+    keep: &dyn Fn(&syn::ItemMod) -> bool,
+) -> Vec<String> {
     let Ok(file) = syn::parse_file(src) else {
         return Vec::new();
     };
-    let (dir, base) = (directory(path), beside(path));
-    file.items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(held) => Some(held),
-            _ => None,
-        })
-        .filter(|held| held.semi.is_some() && test_gate(&held.attrs, test_only))
-        .flat_map(|held| named_files(held, dir, &base))
+    modules(&file.items)
+        .filter(|held| held.semi.is_some() && keep(held))
+        .flat_map(|held| named_files(held, dir, base))
         .collect()
 }
 
@@ -40,7 +45,7 @@ pub(super) fn beside(path: &str) -> String {
 }
 
 /// `x.rs` and `x/mod.rs` under `base` for a `mod x;`, or what its `#[path]` names under `dir`.
-pub(super) fn named_files(held: &syn::ItemMod, dir: &str, base: &str) -> Vec<String> {
+fn named_files(held: &syn::ItemMod, dir: &str, base: &str) -> Vec<String> {
     if let Some(redirect) = path_attribute(&held.attrs) {
         return vec![format!("{dir}/{redirect}")];
     }
@@ -49,17 +54,23 @@ pub(super) fn named_files(held: &syn::ItemMod, dir: &str, base: &str) -> Vec<Str
     vec![format!("{base}/{name}.rs"), format!("{base}/{name}/mod.rs")]
 }
 
+/// The `mod` items among `items`.
+pub(super) fn modules(items: &[syn::Item]) -> impl Iterator<Item = &syn::ItemMod> {
+    items.iter().filter_map(|item| {
+        let syn::Item::Mod(held) = item else {
+            return None;
+        };
+        Some(held)
+    })
+}
+
 /// The single file a `#[path = "…"]` names, which replaces both candidates above.
 pub(super) fn path_attribute(attrs: &[Attribute]) -> Option<String> {
     attrs.iter().find_map(|attr| match &attr.meta {
-        Meta::NameValue(pair) if pair.path.is_ident("path") => match &pair.value {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(text),
-                ..
-            }) => Some(text.value()),
-            _ => None,
-        },
-        _ => None,
+        Meta::NameValue(pair) if pair.path.is_ident("path") => {
+            crate::gates::cargo::modcheck::literal(&pair.value)
+        }
+        Meta::Path(_) | Meta::List(_) | Meta::NameValue(_) => None,
     })
 }
 
@@ -100,10 +111,10 @@ pub(super) fn gates_on_test(
             !arms.is_empty()
                 && if name == "all" {
                     arms.into_iter()
-                        .any(|arm| gates_on_test(arm, depth + 1, test_only))
+                        .any(|arm| gates_on_test(arm, depth.saturating_add(1), test_only))
                 } else {
                     arms.into_iter()
-                        .all(|arm| gates_on_test(arm, depth + 1, test_only))
+                        .all(|arm| gates_on_test(arm, depth.saturating_add(1), test_only))
                 }
         }
         _ => false,
@@ -154,10 +165,10 @@ mod tests {
     }
 
     fn attrs_of(item: &syn::Item) -> Vec<Attribute> {
-        match item {
-            syn::Item::Fn(held) => held.attrs.clone(),
-            _ => Vec::new(),
-        }
+        let syn::Item::Fn(held) = item else {
+            return Vec::new();
+        };
+        held.attrs.clone()
     }
 
     #[test]

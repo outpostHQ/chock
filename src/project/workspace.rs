@@ -155,11 +155,13 @@ mod tests {
                "dependencies":[{"name":"serde","kind":"dev"}]}]}"#,
         )
         .unwrap();
-        let package = &read.packages[0];
+        let package = read.packages.first().unwrap();
         assert_eq!((package.id.as_str(), package.publish.clone()), ("a", None));
-        assert_eq!(package.targets[0].kind, ["lib"]);
-        assert!(package.targets[0].doc);
-        assert_eq!(package.dependencies[0].kind.as_deref(), Some("dev"));
+        let target = package.targets.first().unwrap();
+        assert_eq!(target.kind, ["lib"]);
+        assert!(target.doc);
+        let dependency = package.dependencies.first().unwrap();
+        assert_eq!(dependency.kind.as_deref(), Some("dev"));
         assert_eq!(read.workspace_members, Vec::<String>::new());
     }
 }

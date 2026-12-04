@@ -7,21 +7,21 @@ use crate::gates::metrics::prodlines;
 use crate::gates::outpost::Tested;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// Counts defects that shipped before, and untrusted input that reaches a sink.
-pub const GATE: Gate = Gate {
-    name: "scan",
-    about: "a defect that has shipped before, or untrusted input reaching a sink; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "scan",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "finding(s)",
     },
-};
+    "a defect that has shipped before, or untrusted input reaching a sink; needs `outpost`",
+)
+.reading(OUTPOST);
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     super::spawn(&ctx.root, &["scan", "rules", "--json"]).and_then(|out| judged(ctx, &out))
@@ -65,13 +65,14 @@ fn read_scan(out: &exec::Output, tested: Tested<'_>) -> Result<Measurement, Stri
     if scan.languages.values().all(|read| read.files == 0) {
         return Err(super::nothing_read("rule"));
     }
-    let at = |found: &Found| {
+    let line_of = |found: &Found| {
         found
             .line
             .map_or(0, |line| usize::try_from(line).unwrap_or(usize::MAX))
     };
-    let shipped =
-        |found: &&Found| !prodlines::is_test_path(&found.file) && !tested(&found.file, at(found));
+    let shipped = |found: &&Found| {
+        !prodlines::is_test_path(&found.file) && !tested(&found.file, line_of(found))
+    };
     Ok(keyed(
         scan.findings.iter().chain(&scan.taint).filter(shipped),
     ))
@@ -111,10 +112,7 @@ fn site(details: &mut Details, key: String, found: &Found) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn untested(_: &str, _: usize) -> bool {
-        false
-    }
+    use crate::gates::outpost::untested;
 
     fn scanned(files: u64, findings: &str) -> exec::Output {
         flowed(files, findings, "")
@@ -180,19 +178,60 @@ mod tests {
         assert_eq!(series.get("src/a.rs#unwrap"), Some(1));
     }
 
+    /// Two findings of one rule in one file count twice under one key, findings in different files
+    /// are held apart, a flow is held beside them, and a file only tests build is not counted.
     #[test]
     fn a_finding_is_keyed_by_the_file_and_the_rule_that_found_it() {
-        let out = scanned(51, &found("src/a.rs", "interpolated-command"));
-        let series = read_scan(&out, &untested).unwrap().series;
-        assert_eq!(series.get("src/a.rs#interpolated-command"), Some(1));
-    }
-
-    #[test]
-    fn two_findings_of_one_rule_in_one_file_count_twice_under_one_key() {
-        let series = read_scan(&two("discarded-result", 1, 1), &untested)
-            .unwrap()
-            .series;
-        assert_eq!(series.get("src/a.rs#discarded-result"), Some(2));
+        let unwrap = "unwrap-in-production";
+        let apart = [
+            found("src/a.rs", "half-an-inverse"),
+            found("src/b.rs", "half-an-inverse"),
+        ];
+        let tested = [
+            found("crates/a/tests/contract/model.rs", unwrap),
+            found("site/tests/play.rs", unwrap),
+            found("src/parse_tests.rs", unwrap),
+            found("crates/a/src/parse/tests.rs", unwrap),
+        ];
+        let sink = found("src/cli.rs", "rust-path-traversal");
+        let injected = found("src/cli.rs", "rust-command-injection");
+        let cases: [(exec::Output, &[(&str, u64)]); 7] = [
+            (
+                scanned(51, &found("src/a.rs", "interpolated-command")),
+                &[("src/a.rs#interpolated-command", 1)],
+            ),
+            (
+                two("discarded-result", 1, 1),
+                &[("src/a.rs#discarded-result", 2)],
+            ),
+            (
+                scanned(51, &apart.join(",")),
+                &[
+                    ("src/a.rs#half-an-inverse", 1),
+                    ("src/b.rs#half-an-inverse", 1),
+                ],
+            ),
+            (
+                flowed(55, &found("src/a.rs", "discarded-result"), &sink),
+                &[
+                    ("src/a.rs#discarded-result", 1),
+                    ("src/cli.rs#rust-path-traversal", 1),
+                ],
+            ),
+            (
+                flowed(55, "", &injected),
+                &[("src/cli.rs#rust-command-injection", 1)],
+            ),
+            (
+                flowed(9, &tested.join(","), &found("crates/a/src/lib.rs", unwrap)),
+                &[("crates/a/src/lib.rs#unwrap-in-production", 1)],
+            ),
+            (scanned(51, ""), &[]),
+        ];
+        for (out, want) in cases {
+            let series = read_scan(&out, &untested).unwrap().series;
+            assert_eq!(series, Series::of(want), "{}", out.stdout);
+        }
     }
 
     #[test]
@@ -229,60 +268,6 @@ mod tests {
             .collect();
         assert_eq!(detail.line, Some(3));
         assert_eq!(detail.places, places);
-    }
-
-    #[test]
-    fn findings_in_different_files_are_held_apart() {
-        let both = format!(
-            "{},{}",
-            found("src/a.rs", "half-an-inverse"),
-            found("src/b.rs", "half-an-inverse")
-        );
-        let series = read_scan(&scanned(51, &both), &untested).unwrap().series;
-        assert_eq!(series.get("src/a.rs#half-an-inverse"), Some(1));
-        assert_eq!(series.get("src/b.rs#half-an-inverse"), Some(1));
-    }
-
-    #[test]
-    fn a_flow_from_a_source_to_a_sink_is_held_beside_the_rule_findings() {
-        let out = flowed(
-            55,
-            &found("src/a.rs", "discarded-result"),
-            &found("src/cli.rs", "rust-path-traversal"),
-        );
-        let series = read_scan(&out, &untested).unwrap().series;
-        assert_eq!(series.get("src/a.rs#discarded-result"), Some(1));
-        assert_eq!(series.get("src/cli.rs#rust-path-traversal"), Some(1));
-    }
-
-    #[test]
-    fn a_tree_whose_only_problem_is_a_flow_does_not_read_as_clean() {
-        let out = flowed(55, "", &found("src/cli.rs", "rust-command-injection"));
-        let series = read_scan(&out, &untested).unwrap().series;
-        assert_eq!(series.get("src/cli.rs#rust-command-injection"), Some(1));
-    }
-
-    #[test]
-    fn a_finding_in_a_file_only_tests_build_is_not_counted() {
-        let tested = [
-            found("crates/a/tests/contract/model.rs", "unwrap-in-production"),
-            found("site/tests/play.rs", "unwrap-in-production"),
-            found("src/parse_tests.rs", "unwrap-in-production"),
-            found("crates/a/src/parse/tests.rs", "unwrap-in-production"),
-        ];
-        let shipped = found("crates/a/src/lib.rs", "unwrap-in-production");
-        let out = flowed(9, &tested.join(","), &shipped);
-        let mut only = Series::new();
-        only.set("crates/a/src/lib.rs#unwrap-in-production", 1);
-        assert_eq!(read_scan(&out, &untested).unwrap().series, only);
-    }
-
-    #[test]
-    fn a_tree_with_nothing_wrong_in_it_holds_nothing() {
-        assert_eq!(
-            read_scan(&scanned(51, ""), &untested).unwrap().series,
-            Series::new()
-        );
     }
 
     #[test]

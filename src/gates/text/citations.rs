@@ -4,21 +4,21 @@ use std::path::Path;
 
 use crate::project;
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// The `citations` gate: doc comments that name a file the repository does not have.
-pub const GATE: Gate = Gate {
-    name: "citations",
-    about: "a doc comment naming a file this repository does not have, per file",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("citations-v1")),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "citations",
+    Group::Quality,
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "stale citation(s)",
     },
-};
+    "a doc comment naming a file this repository does not have, per file",
+)
+.reading(Reads::tree("citations-v1"));
 
 /// The extensions a cited path must end in; any other token is prose.
 const EXTENSIONS: [&str; 9] = [
@@ -88,9 +88,9 @@ pub fn absent(src: &str, held: &dyn Fn(&str) -> bool) -> u64 {
 /// notes often name fixtures or test inputs, so they are not read.
 #[must_use]
 pub fn missing(src: &str, held: &dyn Fn(&str) -> bool) -> Vec<(usize, String)> {
-    src.lines()
-        .enumerate()
-        .map(|(index, line)| (index + 1, line.trim()))
+    (1..)
+        .zip(src.lines())
+        .map(|(at, line)| (at, line.trim()))
         .filter(|(_, line)| line.starts_with("///") || line.starts_with("//!"))
         .flat_map(|(at, line)| cited(line).into_iter().map(move |path| (at, path)))
         .filter(|(_, cited)| !run_time_state(cited))

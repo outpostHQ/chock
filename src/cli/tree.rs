@@ -111,17 +111,27 @@ fn copied(rest: &[&str], format: Format) -> Result<u8, Stop> {
 
 /// `chock mcp` and `chock lsp`: a server on stdin and stdout, until the client leaves.
 fn served(name: &str, rest: &[&str]) -> Result<u8, Stop> {
+    // `lsp --with PROGRAM ARG...` puts another server behind chock's: the rest is its command.
+    let at = rest
+        .iter()
+        .position(|word| *word == "--with" && name == "lsp");
+    let (rest, with) = rest.split_at(at.unwrap_or(rest.len()));
     let ([] | [_]) = rest else {
         return Err(Stop::Usage(format!("{name} takes at most one directory")));
     };
     let root = dir_or_here(rest.first().copied())?;
-    let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
+    // The bridge reads stdin on a thread of its own, so it is locked only here.
+    let input = || std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
     if name == "mcp" {
-        serve::mcp(&root, &mut input, &mut output)?;
-    } else {
-        let whole = std::path::absolute(&root);
-        let whole = whole.map_err(|why| format!("cannot read {}: {why}", root.display()))?;
-        serve::lsp(whole, &mut input, &mut output)?;
+        serve::mcp(&root, &mut input(), &mut output)?;
+        return Ok(0);
+    }
+    let whole = std::path::absolute(&root);
+    let whole = whole.map_err(|why| format!("cannot read {}: {why}", root.display()))?;
+    match with.get(1..) {
+        Some(behind) => serve::bridged(whole, behind, &mut output)?,
+        None => serve::lsp(whole, &mut input(), &mut output)?,
     }
     Ok(0)
 }

@@ -7,17 +7,14 @@ use crate::project::workspace::{Metadata, Package, Target};
 use crate::exec;
 use crate::project;
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 /// Holds the size of each release binary, in bytes, to its record.
-pub const GATE: Gate = Gate {
-    name: "binsize",
-    about: "the size of each release binary, in bytes",
-    group: Group::Quality,
-    builds: true,
-    // A release build per package is worth recalling; its inputs are the tree and the toolchain.
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("targets-v1")),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "binsize",
+    Group::Quality,
+    Kind::Ratchet {
         measure,
         keys: Keys::Sizes {
             basis_points: TOLERANCE_BP,
@@ -25,7 +22,11 @@ pub const GATE: Gate = Gate {
         },
         unit: "byte(s)",
     },
-};
+    "the size of each release binary, in bytes",
+)
+// A release build per package is worth recalling; its inputs are the tree and the toolchain.
+.reading(Reads::cargo("targets-v1"))
+.building();
 
 /// What `--message-format=json` says about one artifact, of the fields this gate reads.
 #[derive(Deserialize)]
@@ -60,8 +61,10 @@ const TOLERANCE_FLOOR: u64 = 256 * 1024;
 
 /// The exact size of each shipped binary; the tolerance applies only when comparing.
 fn measure(ctx: &Ctx) -> Result<Series, String> {
-    let packages = shipped(&project::metadata(&ctx.root)?, &ctx.not_shipped)?;
-    union_of(&packages, &|package| build(ctx, package))
+    let text = project::metadata(&ctx.root)?;
+    let packages = shipped(&text, &ctx.not_shipped)?;
+    let members: Option<Metadata> = serde_json::from_str(&text).ok();
+    union_of(&packages, &|package| build(ctx, package, members.as_ref()))
 }
 
 /// Every package's binary sizes in one series, a name two packages share qualified by its package.
@@ -108,13 +111,11 @@ fn build_args<'a>(
     args
 }
 
-fn build(ctx: &Ctx, package: &Package) -> Result<Series, String> {
-    let out = exec::run(
-        "cargo",
-        &build_args(package, &ctx.features, &ctx.build),
-        &ctx.root,
-    )
-    .map_err(|e| e.to_string())?;
+/// One package's build, with the features cut to those it can take.
+fn build(ctx: &Ctx, package: &Package, members: Option<&Metadata>) -> Result<Series, String> {
+    let args = super::suite::for_named(&build_args(package, &ctx.features, &ctx.build), members);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = exec::run("cargo", &args, &ctx.root).map_err(|e| e.to_string())?;
     read_build(&out, package, &|path| {
         std::fs::metadata(path).map(|m| m.len()).ok()
     })
@@ -153,19 +154,15 @@ fn shipped(metadata: &str, not_shipped: &[String]) -> Result<Vec<Package>, Strin
 
 /// Every workspace member with a `[[bin]]` target, sorted, and the workspace root.
 fn binary_members(metadata: &str) -> Result<(std::path::PathBuf, Vec<Package>), String> {
-    let read: Metadata = serde_json::from_str(metadata)
-        .map_err(|e| format!("cargo metadata produced something unreadable: {e}"))?;
-    let mut named: Vec<Package> = read
-        .packages
-        .into_iter()
-        .filter(|package| read.workspace_members.contains(&package.id))
+    let (root, members) = crate::gates::source::shipped::members(metadata)?;
+    let mut named: Vec<Package> = (members.into_iter())
         .filter_map(|mut package| {
             package.targets.retain(Target::binary);
             (!package.targets.is_empty()).then_some(package)
         })
         .collect();
     named.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok((std::path::PathBuf::from(read.workspace_root), named))
+    Ok((root, named))
 }
 
 fn receives(root: &std::path::Path, package: &Package, not_shipped: &[String]) -> bool {
@@ -296,7 +293,8 @@ fn owned_artifact(line: &str, package: &Package) -> Result<Option<Artifact>, Str
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return Ok(None);
     };
-    if value["reason"] != "compiler-artifact" {
+    let reason = value.get("reason");
+    if reason.is_none_or(|reason| reason != "compiler-artifact") {
         return Ok(None);
     }
     let artifact: Artifact = serde_json::from_value(value)
@@ -453,7 +451,11 @@ mod tests {
 {"reason":"compiler-artifact","package_id":"cli","executable":null,"target":{"name":"lib","kind":["lib"]}}
 {"reason":"build-finished","success":true}"#;
 
-    const WORKSPACE: &str = r#"{"workspace_root": "/w", "workspace_members": ["cli 0.1.0", "lib 0.1.0", "fuzz 0.1.0"], "packages": [{"id": "cli 0.1.0", "name": "cli", "manifest_path": "/w/crates/cli/Cargo.toml", "targets": [{"name": "cli", "kind": ["bin"]}, {"name": "cli", "kind": ["lib"]}]}, {"id": "lib 0.1.0", "name": "lib", "manifest_path": "/w/crates/lib/Cargo.toml", "targets": [{"name": "lib", "kind": ["lib"]}]}, {"id": "fuzz 0.1.0", "name": "fuzz", "manifest_path": "/w/conformance/fuzz/Cargo.toml", "targets": [{"name": "fuzz", "kind": ["bin"]}]}, {"id": "other 0.1.0", "name": "other", "manifest_path": "/w/other/Cargo.toml", "targets": [{"name": "other", "kind": ["bin"]}]}]}"#;
+    const WORKSPACE: &str = concat!(
+        r#"{"workspace_root": "/w", "workspace_members": ["cli 0.1.0", "lib 0.1.0", "fuzz 0.1.0"], "packages": [{"id": "cli 0.1.0", "name": "cli", "manifest_path": "/w/crates/cli/Cargo.toml", "targets": [{"name": "cli", "kind": ["bin"]}, {"name": "cli", "kind": ["lib"]}]}, {"id": "lib 0.1.0", "name":"#,
+        r#" "lib", "manifest_path": "/w/crates/lib/Cargo.toml", "targets": [{"name": "lib", "kind": ["lib"]}]}, {"id": "fuzz 0.1.0", "name": "fuzz", "manifest_path": "/w/conformance/fuzz/Cargo.toml", "targets": [{"name": "fuzz", "kind": ["bin"]}]}, {"id": "other 0.1.0", "name": "other", "manifest_pat"#,
+        r#"h": "/w/other/Cargo.toml", "targets": [{"name": "other", "kind": ["bin"]}]}]}"#,
+    );
 
     #[test]
     fn every_workspace_member_that_builds_a_binary_is_sized_on_its_own() {
@@ -463,36 +465,16 @@ mod tests {
         );
     }
 
+    /// Library targets are left out, and so is a member the project says nobody receives: it is
+    /// not built or sized, and a workspace of libraries sizes nothing rather than failing.
     #[test]
     fn every_bin_target_a_shipped_member_builds_is_named_for_the_instrument() {
-        assert_eq!(
-            shipped_binaries(WORKSPACE, &[]).unwrap(),
-            vec!["cli".to_string(), "fuzz".to_string()]
-        );
-        // Library targets and members marked not shipped are left out.
-        assert_eq!(
-            shipped_binaries(WORKSPACE, &["conformance/**".to_string()]).unwrap(),
-            vec!["cli".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_member_the_project_says_nobody_receives_is_not_built_or_sized() {
-        assert_eq!(
-            package_names(WORKSPACE, &["conformance/**".to_string()]),
-            vec!["cli".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_workspace_whose_members_are_all_libraries_sizes_nothing_rather_than_failing() {
-        assert_eq!(
-            package_names(
-                WORKSPACE,
-                &["conformance/**".to_string(), "crates/cli".to_string()]
-            ),
-            Vec::<String>::new()
-        );
+        let conformance = ["conformance/**".to_string()];
+        let both = ["conformance/**".to_string(), "crates/cli".to_string()];
+        assert_eq!(shipped_binaries(WORKSPACE, &[]).unwrap(), ["cli", "fuzz"]);
+        assert_eq!(shipped_binaries(WORKSPACE, &conformance).unwrap(), ["cli"]);
+        assert_eq!(package_names(WORKSPACE, &conformance), ["cli"]);
+        assert_eq!(package_names(WORKSPACE, &both), [""; 0]);
     }
 
     /// Each executable is keyed by its target name, not by the file cargo wrote.
@@ -555,37 +537,21 @@ mod tests {
         assert_eq!(first_error("{\"reason\":\"build-finished\"}\n"), None);
     }
 
-    /// The executable is the last line here.
+    /// A line with nothing to size is stepped over rather than ending the read: the executable is
+    /// the last line of `trailing`.
     #[test]
-    fn a_line_with_nothing_to_size_is_stepped_over_rather_than_ending_the_read() {
+    fn every_executable_cargo_named_is_sized_and_a_library_is_not() {
         let trailing = format!(
             "{{\"reason\":\"build-finished\",\"success\":true}}\n{}\n{}",
             artifact("cli", "build-script-build", "custom-build"),
             artifact("cli", "tool", "bin")
         );
-        let series = sizes(&trailing, &tool_package(), &|path| {
-            (path == "/t/release/tool").then_some(4096)
-        })
-        .unwrap();
-        assert_eq!(series.get("tool"), Some(4096));
-    }
-
-    #[test]
-    fn every_executable_cargo_named_is_sized_and_a_library_is_not() {
-        let series = sizes(BUILT, &tool_package(), &|path| {
-            (path == "/t/release/tool").then_some(4096)
-        })
-        .unwrap();
-        assert_eq!(series.get("tool"), Some(4096));
-        assert_eq!(series.get("lib"), None);
-    }
-
-    fn series(of: &[(&str, u64)]) -> Series {
-        let mut series = Series::new();
-        for (name, bytes) in of {
-            series.set(name, *bytes);
+        for stream in [trailing.as_str(), BUILT] {
+            let size = |path: &str| (path == "/t/release/tool").then_some(4096);
+            let series = sizes(stream, &tool_package(), &size).unwrap();
+            let sized = (series.get("tool"), series.get("lib"));
+            assert_eq!(sized, (Some(4096), None), "{stream}");
         }
-        series
     }
 
     #[test]
@@ -596,8 +562,8 @@ mod tests {
                 package("helper", &["helper", "helper-aux"]),
             ],
             &|package| match package.name.as_str() {
-                "cli" => Ok(series(&[("cli", 4096)])),
-                _ => Ok(series(&[("helper", 8192), ("helper-aux", 512)])),
+                "cli" => Ok(Series::of(&[("cli", 4096)])),
+                _ => Ok(Series::of(&[("helper", 8192), ("helper-aux", 512)])),
             },
         )
         .unwrap();
@@ -613,7 +579,7 @@ mod tests {
                 &[package("cli", &["cli"]), package("helper", &["helper"])],
                 &|package| {
                     match package.name.as_str() {
-                        "cli" => Ok(series(&[("cli", 4096)])),
+                        "cli" => Ok(Series::of(&[("cli", 4096)])),
                         _ => Err(format!("the release build of {} failed", package.name)),
                     }
                 }
@@ -627,11 +593,11 @@ mod tests {
     fn a_binary_may_grow_by_a_percent_or_a_quarter_mebibyte_before_it_trips() {
         let keys = match GATE.kind {
             Kind::Ratchet { keys, .. } => keys,
-            _ => Keys::Items,
+            Kind::Binary(_) | Kind::Debt { .. } | Kind::AnnotatedRatchet { .. } => Keys::Items,
         };
-        let was = series(&[("tool", 3_105_936)]);
+        let was = Series::of(&[("tool", 3_105_936)]);
         assert_eq!(
-            series(&[("tool", 3_105_936 + 256 * 1024)]).regressions(&was, keys),
+            Series::of(&[("tool", 3_105_936 + 256 * 1024)]).regressions(&was, keys),
             Vec::new()
         );
         let big = 100 * 1024 * 1024;
@@ -639,24 +605,50 @@ mod tests {
         assert_eq!(keys.allowed(3_105_936), 3_105_936 + 256 * 1024);
     }
 
+    /// A build that produced no binary, an artifact not on disk, another package's binary, a build
+    /// script, a repeated or unknown binary and a bin with no executable each stop the gate.
     #[test]
     fn a_build_that_produced_no_binary_is_a_gate_that_could_not_run() {
-        assert_eq!(
-            sizes(
+        let foreign = [
+            artifact("dependency", "tool", "bin"),
+            artifact("cli", "tool", "custom-build"),
+        ]
+        .join("\n");
+        let repeated = format!("{BUILT}\n{}", artifact("cli", "tool", "bin"));
+        let unknown = artifact("cli", "unselected", "bin");
+        let missing = r#"{"reason":"compiler-artifact","package_id":"cli","executable":null,"target":{"name":"tool","kind":["bin"]}}"#;
+        let none = "the release build of cli produced no executable for: tool";
+        let again = "cargo reported an unexpected or repeated binary";
+        let cases = [
+            (
                 r#"{"reason":"build-finished","success":true}"#,
-                &tool_package(),
-                &|_| Some(1)
+                Some(1),
+                none.to_string(),
             ),
-            Err("the release build of cli produced no executable for: tool".to_string())
-        );
-    }
-
-    #[test]
-    fn an_artifact_that_is_not_on_disk_stops_the_gate_rather_than_sizing_as_zero() {
-        assert_eq!(
-            sizes(BUILT, &tool_package(), &|_| None),
-            Err("cargo named /t/release/tool but it is not there to size".to_string())
-        );
+            (
+                BUILT,
+                None,
+                "cargo named /t/release/tool but it is not there to size".to_string(),
+            ),
+            (&foreign, Some(4), none.to_string()),
+            (&repeated, Some(4), format!("{again} `tool` for cli")),
+            (&unknown, Some(4), format!("{again} `unselected` for cli")),
+            (
+                missing,
+                Some(4),
+                "cargo reported no executable for cli::tool".to_string(),
+            ),
+        ];
+        for (stream, size, why) in cases {
+            assert_eq!(
+                sizes(stream, &tool_package(), &|_| size),
+                Err(why),
+                "{stream}"
+            );
+        }
+        let bad = format!("{BUILT}\n{{\"reason\":\"compiler-artifact\"}}");
+        let unread = sizes(&bad, &tool_package(), &|_| Some(4)).unwrap_err();
+        assert!(unread.contains("unreadable artifact"), "{unread}");
     }
 
     #[test]
@@ -666,7 +658,7 @@ mod tests {
             package("beta", &["service"]),
         ];
         let all = union_of(&packages, &|package| {
-            Ok(series(&[(
+            Ok(Series::of(&[(
                 "service",
                 if package.name == "alpha" { 11 } else { 22 },
             )]))
@@ -674,7 +666,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             all,
-            series(&[("alpha::service", 11), ("beta::service", 22)])
+            Series::of(&[("alpha::service", 11), ("beta::service", 22)])
         );
     }
 
@@ -731,7 +723,7 @@ mod tests {
               {"name":"admin","kind":["bin"],"required-features":["admin"]}]}]}"#;
         let packages = shipped(metadata, &[]).unwrap();
         assert_eq!(
-            build_args(&packages[0], &[], &[]),
+            build_args(packages.first().unwrap(), &[], &[]),
             [
                 "build",
                 "-p",
@@ -750,19 +742,6 @@ mod tests {
         assert_eq!(
             sizes(BUILT, &owner, &|_| Some(4)),
             Err("the release build of cli produced no executable for: admin".to_string())
-        );
-    }
-
-    #[test]
-    fn another_packages_binary_and_a_build_script_are_not_this_packages_executable() {
-        let stream = [
-            artifact("dependency", "tool", "bin"),
-            artifact("cli", "tool", "custom-build"),
-        ]
-        .join("\n");
-        assert_eq!(
-            sizes(&stream, &tool_package(), &|_| Some(4)),
-            Err("the release build of cli produced no executable for: tool".to_string())
         );
     }
 
@@ -786,35 +765,6 @@ mod tests {
             assert_eq!(bsize_args("app", &features),
                 Err("cargo bsize cannot size `app` with the configured feature selection: this tool has no feature flags; use binsize for that build".to_string()));
         }
-    }
-
-    #[test]
-    fn repeated_or_unreadable_artifacts_never_overwrite_a_valid_size() {
-        let repeated = format!("{BUILT}\n{}", artifact("cli", "tool", "bin"));
-        assert_eq!(
-            sizes(&repeated, &tool_package(), &|_| Some(4)),
-            Err("cargo reported an unexpected or repeated binary `tool` for cli".to_string())
-        );
-        let bad = format!("{BUILT}\n{{\"reason\":\"compiler-artifact\"}}");
-        assert!(
-            sizes(&bad, &tool_package(), &|_| Some(4))
-                .unwrap_err()
-                .contains("unreadable artifact")
-        );
-        let unknown = artifact("cli", "unselected", "bin");
-        assert_eq!(
-            sizes(&unknown, &tool_package(), &|_| Some(4)),
-            Err("cargo reported an unexpected or repeated binary `unselected` for cli".to_string())
-        );
-    }
-
-    #[test]
-    fn a_named_bin_artifact_without_an_executable_is_not_measured() {
-        let missing = r#"{"reason":"compiler-artifact","package_id":"cli","executable":null,"target":{"name":"tool","kind":["bin"]}}"#;
-        assert_eq!(
-            sizes(missing, &tool_package(), &|_| Some(4)),
-            Err("cargo reported no executable for cli::tool".to_string())
-        );
     }
 
     #[test]

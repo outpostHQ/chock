@@ -21,12 +21,8 @@ pub(super) fn recording<'a>(asked: &[&'a str]) -> Result<Recording<'a>, String> 
     let mut parts = asked.splitn(2, |word| *word == "--keys");
     let before = parts.next().unwrap_or_default();
     let keys = parts.next().map(<[&str]>::to_vec);
-    let keep = if before.contains(&"--lower") {
-        Keep::Lower
-    } else {
-        Keep::Record
-    };
-    let names: Vec<&str> = before.iter().copied().filter(|a| *a != "--lower").collect();
+    let (names, lower) = super::args::taking(before, "--lower");
+    let keep = if lower { Keep::Lower } else { Keep::Record };
     let crap = crate::gates::coverage::crap::GATE.name;
     let refused = match &keys {
         Some(keys) if keys.is_empty() => "`--keys` names no key: put each key to write after it",
@@ -200,6 +196,13 @@ mod tests {
     use super::*;
     use crate::run::baseline::Series;
 
+    /// The `admits` gate, a tree whose `B.lean` admits one `sorry`, and an empty record.
+    fn admitting(name: &str) -> (&'static run::Gate, crate::testdir::Held, Baseline) {
+        let tree = crate::testdir::Held::tree(name, &[("B.lean", "def b := sorry\n")]);
+        let gate = &crate::gates::metrics::admits::GATE;
+        (gate, tree, Baseline::empty("0.1.0"))
+    }
+
     #[test]
     fn only_a_gate_recorded_whole_and_without_failing_counts_as_measured() {
         let gates = [
@@ -251,9 +254,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn each_key_a_gate_knows_is_written_and_an_unknown_key_or_a_raise_writes_nothing() {
-        let gate = &crate::gates::metrics::admits::GATE;
-        let ctx = crate::testdir::Held::tree("cli-keys", &[("B.lean", "def b := sorry\n")]);
-        let mut held = Baseline::empty("0.1.0");
+        let (gate, ctx, mut held) = admitting("cli-keys");
         let mut was = Series::new();
         was.set("A.lean#sorry", 1);
         held.record(gate.name, unit_of(gate), was);
@@ -356,9 +357,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_whole_record_is_written_and_a_gate_that_cannot_measure_writes_no_key() {
-        let gate = &crate::gates::metrics::admits::GATE;
-        let proofs = crate::testdir::Held::tree("cli-whole", &[("B.lean", "def b := sorry\n")]);
-        let mut held = Baseline::empty("0.1.0");
+        let (gate, proofs, mut held) = admitting("cli-whole");
         let whole = Recording {
             names: vec![gate.name],
             keep: Keep::Record,

@@ -2,7 +2,7 @@
 //! `cfg(any(test, feature = "f"))` is test-only when nothing shipped turns `f` on.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::project::workspace::{Metadata, Package};
 
@@ -15,15 +15,8 @@ pub type Reached = BTreeMap<String, BTreeSet<String>>;
 /// # Errors
 /// When `metadata` is not the JSON that `cargo metadata` writes.
 pub fn reached(metadata: &str, not_shipped: &[String]) -> Result<Reached, String> {
-    let read: Metadata = serde_json::from_str(metadata)
-        .map_err(|e| format!("cargo metadata produced something unreadable: {e}"))?;
-    let root = Path::new(&read.workspace_root);
-    let members: Vec<&Package> = read
-        .packages
-        .iter()
-        .filter(|package| read.workspace_members.contains(&package.id))
-        .collect();
-
+    let (root, members) = members(metadata)?;
+    let root = root.as_path();
     let mut seeds: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for package in &members {
         let manifest = crate::project::relative(root, Path::new(&package.manifest_path));
@@ -55,6 +48,16 @@ pub fn reached(metadata: &str, not_shipped: &[String]) -> Result<Reached, String
         Some((dir, closure(&from, &package.features)))
     }));
     Ok(reached)
+}
+
+/// The workspace root and its members, read from the JSON that `cargo metadata` writes.
+pub(crate) fn members(metadata: &str) -> Result<(PathBuf, Vec<Package>), String> {
+    let read: Metadata = serde_json::from_str(metadata)
+        .map_err(|e| format!("cargo metadata produced something unreadable: {e}"))?;
+    let members = (read.packages.into_iter())
+        .filter(|package| read.workspace_members.contains(&package.id))
+        .collect();
+    Ok((PathBuf::from(read.workspace_root), members))
 }
 
 /// Everything the seeds reach through the package's own feature table. An entry naming another
@@ -104,7 +107,7 @@ mod tests {
     #[test]
     fn a_feature_only_a_dev_dependency_turns_on_never_reaches_shipped_code() {
         let held = reached(WORKSPACE, &["crates/outpost-agent-canary".to_string()]).unwrap();
-        let core = &held["crates/core"];
+        let core = held.get("crates/core").unwrap();
         assert!(!core.contains("test-utils"), "{core:?}");
         assert!(!core.contains("fixtures"), "{core:?}");
         // What a normal edge and the package's own default do reach.
@@ -115,9 +118,9 @@ mod tests {
     #[test]
     fn a_feature_a_shipped_member_turns_on_reaches_shipped_code() {
         let held = reached(WORKSPACE, &[]).unwrap();
-        assert!(held["crates/core"].contains("test-utils"));
+        assert!(held.get("crates/core").unwrap().contains("test-utils"));
         // And whatever that feature itself enables, through the package's own table.
-        assert!(held["crates/core"].contains("fixtures"));
+        assert!(held.get("crates/core").unwrap().contains("fixtures"));
     }
 
     #[test]
@@ -130,14 +133,14 @@ mod tests {
              "dependencies": [
                {"name": "a", "kind": null, "features": [], "uses_default_features": true}]}]}"#;
         let held = reached(tree, &[]).unwrap();
-        assert!(held["a"].contains("wire"));
-        assert!(!held["a"].contains("helper"));
+        assert!(held.get("a").unwrap().contains("wire"));
+        assert!(!held.get("a").unwrap().contains("helper"));
     }
 
     #[test]
     fn a_feature_no_edge_and_no_default_names_is_test_only() {
         let held = reached(WORKSPACE, &[]).unwrap();
-        assert!(!held["crates/core"].contains("loom-tests"));
+        assert!(!held.get("crates/core").unwrap().contains("loom-tests"));
     }
 
     #[test]
@@ -146,8 +149,8 @@ mod tests {
           {"id": "a 0.1.0", "name": "a", "manifest_path": "/w/Cargo.toml",
            "features": {"default": ["shipped"], "shipped": [], "helper": []}, "dependencies": []}]}"#;
         let held = reached(alone, &[]).unwrap();
-        assert!(held[""].contains("shipped"));
-        assert!(!held[""].contains("helper"));
+        let root = held.get("").unwrap();
+        assert!(root.contains("shipped") && !root.contains("helper"));
     }
 
     #[test]

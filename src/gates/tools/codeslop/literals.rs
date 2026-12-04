@@ -55,12 +55,15 @@ impl Literals {
             doc = match &tree {
                 TokenTree::Ident(ident) if ident == "doc" => 1,
                 TokenTree::Punct(punct) if punct.as_char() == '=' && doc == 1 => 2,
-                _ => 0,
+                TokenTree::Group(_)
+                | TokenTree::Ident(_)
+                | TokenTree::Punct(_)
+                | TokenTree::Literal(_) => 0,
             };
             match tree {
                 TokenTree::Group(group) => self.tokens(&group.stream()),
                 TokenTree::Literal(literal) if !documents => self.literal(&literal),
-                _ => {}
+                TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
             }
         }
     }
@@ -101,75 +104,64 @@ impl<'ast> Visit<'ast> for Literals {
 mod tests {
     use super::*;
 
-    fn found(source: &str) -> Vec<u32> {
-        lines(&syn::parse_file(source).unwrap())
-    }
-
     /// Contract: a literal of 301 characters on one line counts once, and one of 300 does not.
     /// Mutant: `> MOST` as `>= MOST` counts the 300 too.
     #[test]
-    fn a_literal_one_character_over_the_most_counts_once_and_one_at_the_most_does_not() {
+    fn a_literal_counts_once_at_its_line_with_more_characters_than_the_most() {
         let over = "a".repeat(MOST + 1);
         let most = "b".repeat(MOST);
-        let source = format!("const A: &str = \"{over}\";\nconst B: &str = \"{most}\";\n");
-        assert_eq!(found(&source), vec![1]);
-    }
-
-    #[test]
-    fn a_number_or_a_character_in_a_macro_is_no_string() {
-        let source = "made! {\n    1, b'\"', '\"'\n}\n";
-        assert_eq!(found(source), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn raw_byte_and_c_strings_count_as_plain_ones_do() {
-        let over = "a".repeat(MOST + 1);
-        let source = format!(
-            "const A: &str = r#\"{over}\"#;\nconst B: &[u8] = b\"{over}\";\n\
-             const C: &[u8] = br\"{over}\";\nconst D: &CStr = c\"{over}\";\n"
-        );
-        assert_eq!(found(&source), vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn a_literal_inside_a_macro_call_counts_once_however_deep() {
-        let over = "a".repeat(MOST + 1);
-        let source = format!("fn f() {{\n    let _ = vec![format!(\"{over}\")];\n}}\n");
-        assert_eq!(found(&source), vec![2]);
-    }
-
-    #[test]
-    fn a_doc_comment_never_counts_even_inside_a_macro() {
-        let over = "a".repeat(MOST + 1);
-        let source = format!(
-            "//! {over}\n/// {over}\n#[doc = \"{over}\"]\nfn f() {{}}\n\
-             made! {{\n    /// {over}\n    struct S;\n}}\n"
-        );
-        assert_eq!(found(&source), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn characters_are_counted_and_not_bytes() {
-        let wide = "é".repeat(MOST);
-        let over = "é".repeat(MOST + 1);
-        let source = format!("const A: &str = \"{wide}\";\nconst B: &str = \"{over}\";\n");
-        assert_eq!(found(&source), vec![2]);
-    }
-
-    #[test]
-    fn a_literal_over_many_lines_counts_on_its_long_line_and_only_once() {
-        let over = "a".repeat(MOST + 1);
-        let short = "b".repeat(MOST);
-        let source =
-            format!("const A: &str = \"{short}\n{over}\n{over}\";\nconst B: &str = \"x\";\n");
-        assert_eq!(found(&source), vec![2]);
-    }
-
-    #[test]
-    fn a_literal_in_an_attribute_counts_but_a_number_or_a_character_never_does() {
-        let over = "a".repeat(MOST + 1);
+        let (wide, wide_over) = ("é".repeat(MOST), "é".repeat(MOST + 1));
         let digits = "1".repeat(MOST + 1);
-        let source = format!("#[deprecated(note = \"{over}\")]\nconst A: u128 = {digits};\n");
-        assert_eq!(found(&source), vec![1]);
+        let cases: [(&str, String, &[u32]); 8] = [
+            (
+                "301 counts, 300 does not",
+                format!("const A: &str = \"{over}\";\nconst B: &str = \"{most}\";\n"),
+                &[1],
+            ),
+            (
+                "a number or a character in a macro is no string",
+                "made! {\n    1, b'\"', '\"'\n}\n".to_string(),
+                &[],
+            ),
+            (
+                "raw, byte and C strings count as plain ones do",
+                format!(
+                    "const A: &str = r#\"{over}\"#;\nconst B: &[u8] = b\"{over}\";\n\
+                     const C: &[u8] = br\"{over}\";\nconst D: &CStr = c\"{over}\";\n"
+                ),
+                &[1, 2, 3, 4],
+            ),
+            (
+                "inside a macro call, however deep",
+                format!("fn f() {{\n    let _ = vec![format!(\"{over}\")];\n}}\n"),
+                &[2],
+            ),
+            (
+                "a doc comment never, even inside a macro",
+                format!(
+                    "//! {over}\n/// {over}\n#[doc = \"{over}\"]\nfn f() {{}}\n\
+                     made! {{\n    /// {over}\n    struct S;\n}}\n"
+                ),
+                &[],
+            ),
+            (
+                "characters count, not bytes",
+                format!("const A: &str = \"{wide}\";\nconst B: &str = \"{wide_over}\";\n"),
+                &[2],
+            ),
+            (
+                "over many lines: once, on its long line",
+                format!("const A: &str = \"{most}\n{over}\n{over}\";\nconst B: &str = \"x\";\n"),
+                &[2],
+            ),
+            (
+                "in an attribute, but never a number",
+                format!("#[deprecated(note = \"{over}\")]\nconst A: u128 = {digits};\n"),
+                &[1],
+            ),
+        ];
+        for (case, source, want) in cases {
+            assert_eq!(lines(&syn::parse_file(&source).unwrap()), want, "{case}");
+        }
     }
 }

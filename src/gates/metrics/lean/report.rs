@@ -125,7 +125,7 @@ const COUNTED: &str = "each line of a .rs file outside its #[cfg(test)] modules,
 fn forwarders(tree: &Tree) -> Vec<(&str, Cut)> {
     let cut = |it: &super::Forwarder, shown: &str| {
         let fix = it.shows(shown).fix.unwrap_or_default();
-        let lines = u64::from(it.last + 1 - it.line);
+        let lines = u64::from(it.last.saturating_add(1).saturating_sub(it.line));
         let mut cut = Cut::estimate("forwarder", (it.line, it.last), lines, &fix);
         cut.evidence = "exact";
         cut
@@ -196,7 +196,8 @@ fn tally(
     let mut by_kind = BTreeMap::new();
     let mut by_file: BTreeMap<&str, Vec<Cut>> = BTreeMap::new();
     for (shown, cut) in cuts {
-        *by_kind.entry(cut.kind).or_default() += cut.removable_lines;
+        let total = by_kind.entry(cut.kind).or_default();
+        *total = u64::saturating_add(*total, cut.removable_lines);
         by_file.entry(shown).or_default().push(cut);
     }
     let row = |(path, mut places): (&str, Vec<Cut>)| {
@@ -278,16 +279,8 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::metrics::lean::tests::copy;
     use crate::testdir::Held;
-
-    /// A function holding a six-line run that differs from its copies only in `value`.
-    fn copy(name: &str, value: &str) -> String {
-        format!(
-            "pub fn {name}() {{\n    let total = items\n        .iter()\n        .map(|item| \
-             item.size * 2 + offset)\n        .sum::<u64>();\n    let mean = total / count;\n    \
-             log({value}, total, mean);\n    {name}!();\n}}\n"
-        )
-    }
 
     #[test]
     fn the_flags_and_the_path_are_read_in_any_order() {
@@ -318,7 +311,14 @@ mod tests {
     }
 
     fn cut(kind: &'static str, line: u32, removable: u64) -> Cut {
-        Cut::estimate(kind, (line, line + 1), removable, "fix it")
+        Cut::estimate(kind, (line, line.saturating_add(1)), removable, "fix it")
+    }
+
+    /// A tree of `files` and what a survey with nothing asked found in it.
+    fn surveyed(name: &str, files: &[(&str, &str)]) -> (Held, Report) {
+        let root = Held::tree(name, files);
+        let report = survey(&root, Asked::default(), "1").unwrap();
+        (root, report)
     }
 
     fn rows(report: &Report) -> Vec<(&str, u64, u64)> {
@@ -347,7 +347,8 @@ mod tests {
                 ("c.rs", 7, 5)
             ]
         );
-        let placed: Vec<u32> = report.rows[2].places.iter().map(|it| it.line).collect();
+        let row = report.rows.get(2).unwrap();
+        let placed: Vec<u32> = row.places.iter().map(|it| it.line).collect();
         assert_eq!(placed, [4, 9]);
         assert_eq!(
             (report.files, report.lines, report.removable_lines),
@@ -387,15 +388,16 @@ mod tests {
             report.by_kind,
             BTreeMap::from([("forwarder", 1), ("repeat", 6)])
         );
-        let places: Vec<_> = (report.rows[0].places.iter())
-            .map(|it| {
+        let [lib_row, b_row]: &[_; 2] = report.rows.as_slice().try_into().unwrap();
+        let places: Vec<_> = (lib_row.places.iter())
+            .map(|place| {
                 (
-                    it.kind,
-                    it.line,
-                    it.end_line,
-                    it.removable_lines,
-                    it.twin.as_deref(),
-                    it.evidence,
+                    place.kind,
+                    place.line,
+                    place.end_line,
+                    place.removable_lines,
+                    place.twin.as_deref(),
+                    place.evidence,
                 )
             })
             .collect();
@@ -408,11 +410,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            report.rows[1].places[0].twin.as_deref(),
+            b_row.places.first().unwrap().twin.as_deref(),
             Some("src/lib.rs:2")
         );
         assert_eq!(
-            report.rows[0].places[2].fix,
+            lib_row.places.get(2).unwrap().fix,
             "call `g` where `f` is called, then remove `f`"
         );
     }
@@ -425,8 +427,7 @@ mod tests {
             ("src/lib.rs", "pub fn a() {}\n"),
             ("tests/cli.rs", tests.as_str()),
         ];
-        let root = Held::tree("lean-report-tests", &files);
-        let without = survey(&root, Asked::default(), "1").unwrap();
+        let (root, without) = surveyed("lean-report-tests", &files);
         assert!(without.rows.is_empty(), "{:?}", without.rows);
         assert!(!without.tests);
         let with = survey(
@@ -458,16 +459,14 @@ mod tests {
             ),
             ("src/broken.rs", "fn broken( {\n"),
         ];
-        let root = Held::tree("lean-report-shapes", &files);
-        let report = survey(&root, Asked::default(), "1").unwrap();
+        let (_, report) = surveyed("lean-report-shapes", &files);
         assert_eq!(rows(&report), [("src/lib.rs", 4, 3)]);
-        assert_eq!(report.rows[0].places[0].kind, "single_impl_trait");
+        assert_eq!(
+            report.rows.first().unwrap().places.first().unwrap().kind,
+            "single_impl_trait"
+        );
         assert!(matches!(report.unread.as_slice(), [one] if one.starts_with("src/broken.rs: ")));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn an_impl_in_a_test_module_file_keeps_its_trait_out_of_the_report() {
+        // An impl in a test module file keeps its trait out of the report.
         let files = [
             ("Cargo.toml", ""),
             ("src/lib.rs", "pub trait Probe {}\nmod s3;\n"),
@@ -480,8 +479,7 @@ mod tests {
                 "struct Fake;\nimpl crate::Probe for Fake {}\n",
             ),
         ];
-        let root = Held::tree("lean-report-test-impl", &files);
-        let report = survey(&root, Asked::default(), "1").unwrap();
+        let (root, report) = surveyed("lean-report-test-impl", &files);
         assert_eq!(rows(&report), [("", 0, 0); 0]);
         std::fs::write(root.root.join("src/s3/probe_tests.rs"), "").unwrap();
         let alone = survey(&root, Asked::default(), "1").unwrap();
@@ -536,10 +534,10 @@ mod tests {
         let cuts = vec![("a.rs", twin), ("a.rs", cut("forwarder", 8, 1))];
         let report = tally(&BTreeMap::new(), cuts, Asked::default(), &|_| 20);
         let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
-        assert_eq!(json["removable_lines"], 3);
-        assert_eq!(json["by_kind"]["repeat"], 2);
-        assert_eq!(json["lines_counted"], COUNTED);
-        let places = &json["rows"][0]["places"];
+        assert_eq!(json.get("removable_lines").unwrap(), 3);
+        assert_eq!(json.pointer("/by_kind/repeat").unwrap(), 2);
+        assert_eq!(json.get("lines_counted").unwrap(), COUNTED);
+        let places = json.pointer("/rows/0/places").unwrap();
         assert_eq!(
             places[0],
             serde_json::json!({

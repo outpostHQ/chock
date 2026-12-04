@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 use yaml::Node;
@@ -12,19 +13,22 @@ mod pin;
 mod yaml;
 
 /// The `workflows` gate: actions and images that a workflow names by a movable name.
-pub const GATE: Gate = Gate {
-    name: "workflows",
-    about: "a GitHub Actions workflow or action runs an action or an image by a name that its owner \
-            can move",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("workflows-v1")),
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "workflows",
+    Group::Quality,
+    Kind::Binary(check),
+    "a GitHub Actions workflow or action runs an action or an image by a name that its owner \
+     can move",
+)
+.reading(
+    Reads::tree_and(&[])
+        .versioned("workflows-v1")
+        .only(read_by_github),
+);
 
 fn check(ctx: &Ctx) -> Result<Outcome, String> {
     let mut found = Vec::new();
-    for (shown, text) in ctx.texts(&read_by_github)? {
+    for (shown, text) in ctx.texts(&|_, path| read_by_github(path))? {
         found.extend(faults(&shown, &text));
     }
     Ok(if found.is_empty() {
@@ -36,7 +40,9 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
 
 /// Whether GitHub runs the file: a workflow directly in `.github/workflows`, or an action's
 /// metadata file in any directory.
-fn read_by_github(name: &str, path: &std::path::Path) -> bool {
+fn read_by_github(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.unwrap_or_default();
     let yaml = Path::new(name).extension().is_some_and(|ext| ext == "yml")
         || Path::new(name).extension().is_some_and(|ext| ext == "yaml");
     let workflow = path
@@ -129,7 +135,7 @@ fn moved(names: Names, value: &Node) -> Option<(u32, String)> {
                  `docker://image@sha256:<64 hex digits>`"
             )
         }
-        _ => return None,
+        Names::Action | Names::Image | Names::ActionImage => return None,
     };
     Some((line, message))
 }
@@ -152,26 +158,22 @@ mod tests {
             .collect()
     }
 
+    /// A `uses` or an image that is not a scalar names no code and is no finding: GitHub refuses
+    /// such a file, so it runs nothing.
     #[test]
     fn a_step_or_a_job_that_runs_an_action_by_tag_is_a_finding_at_its_line() {
-        let text = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      \
-                    - uses: actions/checkout@v4\n      - run: make\n  call:\n    \
-                    uses: org/repo/.github/workflows/w.yml@main\n";
-        assert_eq!(
-            shown(text),
-            [
-                "6: `actions/checkout@v4` runs code its owner can move",
-                "9: `org/repo/.github/workflows/w.yml@main` runs code its owner can move",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_uses_or_an_image_that_is_not_a_scalar_names_no_code_and_is_no_finding() {
-        // GitHub refuses such a file, so it runs nothing.
-        let text = "jobs:\n  build:\n    container:\n      image: [node]\n    steps:\n      \
-                    - uses: [actions/checkout@v4]\n";
-        assert_eq!(shown(text), Vec::<String>::new());
+        let tagged = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      \
+                      - uses: actions/checkout@v4\n      - run: make\n  call:\n    \
+                      uses: org/repo/.github/workflows/w.yml@main\n";
+        let unscalar = "jobs:\n  build:\n    container:\n      image: [node]\n    steps:\n      \
+                        - uses: [actions/checkout@v4]\n";
+        let moves = [
+            "6: `actions/checkout@v4` runs code its owner can move",
+            "9: `org/repo/.github/workflows/w.yml@main` runs code its owner can move",
+        ];
+        for (text, want) in [(tagged, &moves[..]), (unscalar, &[])] {
+            assert_eq!(shown(text), want, "{text}");
+        }
     }
 
     #[test]
@@ -271,14 +273,7 @@ mod tests {
 
     #[test]
     fn github_reads_workflows_from_one_directory_and_action_files_from_any() {
-        let read = |path: &str| {
-            let path = std::path::Path::new(path);
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            read_by_github(name, path)
-        };
+        let read = |path: &str| read_by_github(Path::new(path));
         assert!(read(".github/workflows/ci.yml"));
         assert!(read(".github/workflows/release.yaml"));
         assert!(read("action.yml"));

@@ -22,15 +22,15 @@ const WAIVER: &str = "waiver-without-reason";
 /// What the tests of one file break; a rule a test waives with a reason is left out.
 pub(super) fn in_file(s: &FileScan) -> Vec<Finding> {
     let mut found = Vec::new();
-    for t in &s.tests {
-        let unreasoned = t.waivers.iter().filter(|w| w.reason.is_empty());
+    for test in &s.tests {
+        let unreasoned = test.waivers.iter().filter(|w| w.reason.is_empty());
         found.extend(unreasoned.map(|w| {
             let detail = format!("`test-lint: allow({})` states no reason", w.rule);
             finding(&s.file, w.line, WAIVER, &detail)
         }));
-        let judged = RULES.iter().filter(|(rule, _)| !waived(t, rule));
-        let broken = judged.filter_map(|(rule, check)| Some((rule, check(s, t)?)));
-        found.extend(broken.map(|(rule, detail)| finding(&s.file, t.line, rule, &detail)));
+        let judged = RULES.iter().filter(|(rule, _)| !waived(test, rule));
+        let broken = judged.filter_map(|(rule, check)| Some((rule, check(s, test)?)));
+        found.extend(broken.map(|(rule, detail)| finding(&s.file, test.line, rule, &detail)));
     }
     found
 }
@@ -49,11 +49,13 @@ fn cannot_fail(name: &str, args: &str) -> bool {
 
 /// An assertion whose truth the code under test cannot change: `assert!(true)`, `assert_eq!(x, x)`.
 fn tautology(s: &FileScan, t: &TestItem) -> Option<String> {
-    let grouped =
-        |i: &usize| invoked(&s.lexed, *i) && matches!(s.lexed.toks.get(i + 2), Some(Tok::Open(_)));
+    let grouped = |i: &usize| {
+        invoked(&s.lexed, *i) && matches!(s.lexed.toks.get(i.saturating_add(2)), Some(Tok::Open(_)))
+    };
     let shape = t.body.clone().filter(grouped).find_map(|i| {
-        let (name, open) = (s.lexed.ident(i), i + 2);
-        let inside = s.lexed.at[open].end..s.lexed.at[s.lexed.pair[open]].start;
+        let (name, open) = (s.lexed.ident(i), i.saturating_add(2));
+        let close = *s.lexed.pair.get(open)?;
+        let inside = s.lexed.at.get(open)?.end..s.lexed.at.get(close)?.start;
         let args = s.raw.get(inside)?.trim();
         cannot_fail(name, args).then(|| format!("`{name}!({args})`"))
     });
@@ -66,7 +68,7 @@ fn named<'a>(s: &'a FileScan, t: &TestItem, word: &str) -> impl Iterator<Item = 
     let attrs = lexed.attrs(t.attrs.clone());
     let word = word.to_string();
     attrs
-        .filter(move |&open| lexed.ident(open + 1) == word)
+        .filter(move |&open| lexed.ident(open.saturating_add(1)) == word)
         .map(|open| lexed.inside(open))
 }
 
@@ -74,7 +76,7 @@ fn named<'a>(s: &'a FileScan, t: &TestItem, word: &str) -> impl Iterator<Item = 
 fn stated(inside: &[Tok]) -> bool {
     let mut strings = inside.iter().filter_map(|tok| match tok {
         Tok::Literal(text) => text.split('"').nth(1),
-        _ => None,
+        Tok::Ident(_) | Tok::Punct(..) | Tok::Open(_) | Tok::Close(_) => None,
     });
     strings.next().is_some_and(|text| !text.trim().is_empty())
 }
@@ -136,19 +138,21 @@ const ESCAPES: [&str; 5] = [
     "dirs::config_dir",
 ];
 
-/// Whether the tokens end in `owner::`.
-fn ends_in_path(toks: &[Tok], owner: &str) -> bool {
-    matches!(toks, [.., Tok::Ident(o), Tok::Punct(':', true), Tok::Punct(':', false)] if o == owner)
-}
-
 /// The first of those calls in the test. A method or another owner's function of the same name
 /// is no escape.
 fn escape(s: &FileScan, t: &TestItem) -> Option<String> {
     let lexed = &s.lexed;
     let called = |path: &&str| {
         let (owner, call) = path.rsplit_once("::").unwrap_or(("", *path));
-        let of_owner = |i: usize| owner.is_empty() || ends_in_path(&lexed.toks[..i], owner);
-        let calls = |i: usize| lexed.ident(i) == call && lexed.opens(i + 1, '(') && of_owner(i);
+        let before = |i: usize| lexed.toks.get(..i).unwrap_or_default();
+        let of_owner = |i: usize| {
+            let colons = [Tok::Punct(':', true), Tok::Punct(':', false)];
+            let named = |it: &[Tok]| matches!(it.last(), Some(Tok::Ident(o)) if o == owner);
+            owner.is_empty() || before(i).strip_suffix(&colons).is_some_and(named)
+        };
+        let calls = |i: usize| {
+            lexed.ident(i) == call && lexed.opens(i.saturating_add(1), '(') && of_owner(i)
+        };
         t.body.clone().any(calls)
     };
     let path = ESCAPES.into_iter().find(called)?;

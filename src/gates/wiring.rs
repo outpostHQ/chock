@@ -6,14 +6,12 @@ use crate::run::report::{Finding, Verdict};
 use crate::run::{self, Ctx, Gate, Group, Kind, Outcome};
 
 /// Fails a default gate that is off where it would pass on this tree.
-pub const GATE: Gate = Gate {
-    name: "wiring",
-    about: "every gate that would pass on this tree, and is not opt-in, is switched on",
-    group: Group::Setup,
-    builds: false,
-    reads: None,
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "wiring",
+    Group::Setup,
+    Kind::Binary(check),
+    "every gate that would pass on this tree, and is not opt-in, is switched on",
+);
 
 fn check(ctx: &Ctx) -> Result<Outcome, String> {
     let Some(config) =
@@ -73,69 +71,42 @@ fn unwired(
 mod tests {
     use super::*;
 
-    /// Returns the scratch guard too: `Ctx` cannot hold it, and dropping it deletes the directory.
-    fn ctx() -> (Ctx, crate::testdir::Scratch) {
+    /// What `unwired` offers in a scratch tree where the gates `on` are switched on and every
+    /// gate it tries ends as `verdict`.
+    fn offered(on: &[&str], verdict: Verdict) -> Vec<Finding> {
         let dir = crate::testdir::make("wiring");
-        let held = Ctx::at(&dir);
-        (held, dir)
+        unwired(&Config::of(on.iter().copied()), &Ctx::at(&dir), &|_, _| {
+            verdict
+        })
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_that_passes_and_is_switched_off_is_reported_by_name() {
-        let config = Config::of(["slop"]);
-        let (held, _dir) = ctx();
-        let found = unwired(&config, &held, &|_, _| Verdict::Pass);
-        let names: Vec<String> = found.iter().filter_map(|f| f.item.clone()).collect();
+        let names = crate::gates::testing::items(&offered(&["slop"], Verdict::Pass));
         assert!(names.contains(&"modcheck".to_string()), "{names:?}");
         assert!(!names.contains(&"slop".to_string()), "{names:?}");
     }
 
-    /// A failing gate is debt that `init --local` deliberately leaves off.
+    /// A failing gate is debt that `init --local` deliberately leaves off, and a gate that could
+    /// not run says nothing about the tree.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_that_would_fail_is_not_reported() {
-        let (held, _dir) = ctx();
-        let found = unwired(&Config::of([""; 0]), &held, &|_, _| Verdict::Tripped);
-        assert_eq!(found, vec![]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_that_could_not_run_is_not_reported() {
-        let (held, _dir) = ctx();
-        let found = unwired(&Config::of([""; 0]), &held, &|_, _| Verdict::CannotRun);
-        assert_eq!(found, vec![]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_that_costs_a_compile_is_never_offered() {
-        let (held, _dir) = ctx();
-        let found = unwired(&Config::of([""; 0]), &held, &|_, _| Verdict::Pass);
-        let names: Vec<String> = found.iter().filter_map(|f| f.item.clone()).collect();
-        for expensive in ["test", "lint", "msrv", "codeslop", "binsize"] {
-            assert!(!names.contains(&expensive.to_string()), "{expensive}");
+    fn a_gate_that_would_fail_or_could_not_run_is_not_reported() {
+        for verdict in [Verdict::Tripped, Verdict::CannotRun] {
+            assert_eq!(offered(&[], verdict), vec![], "{verdict:?}");
         }
     }
 
+    /// A gate that costs a compile, an opt-in gate, and this gate itself.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn an_opt_in_gate_is_never_demanded() {
-        let (held, _dir) = ctx();
-        let found = unwired(&Config::of([""; 0]), &held, &|_, _| Verdict::Pass);
-        let names: Vec<String> = found.iter().filter_map(|f| f.item.clone()).collect();
-        for chosen in ["padding", "hazards", "unreferenced", "history", "miri"] {
-            assert!(!names.contains(&chosen.to_string()), "{chosen}");
+    fn a_gate_that_costs_a_compile_or_is_a_choice_is_never_offered() {
+        let names = crate::gates::testing::items(&offered(&[], Verdict::Pass));
+        let expensive = ["test", "lint", "msrv", "codeslop", "binsize"];
+        let chosen = ["padding", "hazards", "unreferenced", "history", "miri"];
+        for never in expensive.into_iter().chain(chosen).chain([GATE.name]) {
+            assert!(!names.contains(&never.to_string()), "{never}: {names:?}");
         }
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn this_gate_never_reports_itself() {
-        let (held, _dir) = ctx();
-        let found = unwired(&Config::of([""; 0]), &held, &|_, _| Verdict::Pass);
-        let names: Vec<String> = found.iter().filter_map(|f| f.item.clone()).collect();
-        assert!(!names.contains(&GATE.name.to_string()), "{names:?}");
     }
 }

@@ -37,11 +37,11 @@ impl Aliases {
         if path.leading_colon.is_some() {
             return written;
         }
-        match written.split_first() {
-            Some((first, rest)) if self.0.contains_key(first) => {
-                self.0[first].iter().chain(rest).cloned().collect()
-            }
-            _ => written,
+        let aliased =
+            (written.split_first()).and_then(|(first, rest)| Some((self.0.get(first)?, rest)));
+        match aliased {
+            Some((full, rest)) => full.iter().chain(rest).cloned().collect(),
+            None => written,
         }
     }
 }
@@ -118,15 +118,21 @@ impl<'ast> Visit<'ast> for Brought {
 pub(crate) fn production(items: &[syn::Item]) -> Vec<&syn::Item> {
     let mut kept = Vec::new();
     for item in items {
-        match item {
-            syn::Item::Mod(module) if is_test(&module.attrs) => {}
-            syn::Item::Fn(function) if is_test(&function.attrs) => {}
-            syn::Item::Impl(block) if is_test(&block.attrs) => {}
-            syn::Item::Mod(syn::ItemMod {
-                content: Some((_, inner)),
-                ..
-            }) => kept.extend(production(inner)),
-            _ => kept.push(item),
+        if let syn::Item::Mod(syn::ItemMod { attrs, .. })
+        | syn::Item::Fn(syn::ItemFn { attrs, .. })
+        | syn::Item::Impl(syn::ItemImpl { attrs, .. }) = item
+            && is_test(attrs)
+        {
+            continue;
+        }
+        if let syn::Item::Mod(syn::ItemMod {
+            content: Some((_, inner)),
+            ..
+        }) = item
+        {
+            kept.extend(production(inner));
+        } else {
+            kept.push(item);
         }
     }
     kept
@@ -165,12 +171,12 @@ impl Callee {
     /// A call through a path, read through the file's aliases; a call of any other expression,
     /// such as a closure in a field, has no callee a rule can name.
     pub(crate) fn of(call: &syn::ExprCall, aliases: &Aliases) -> Option<Self> {
-        match &*call.func {
-            syn::Expr::Path(path) if path.qself.is_none() => {
-                Some(Self::Path(aliases.full(&path.path)))
-            }
-            _ => None,
-        }
+        let syn::Expr::Path(path) = &*call.func else {
+            return None;
+        };
+        path.qself
+            .is_none()
+            .then(|| Self::Path(aliases.full(&path.path)))
     }
 }
 
@@ -305,7 +311,7 @@ mod tests {
             .iter()
             .filter_map(|stmt| match stmt {
                 syn::Stmt::Expr(expr, _) => Some(expr),
-                _ => None,
+                syn::Stmt::Local(_) | syn::Stmt::Item(_) | syn::Stmt::Macro(_) => None,
             })
             .collect()
     }
@@ -332,15 +338,15 @@ mod tests {
              mod inner { fn deep() {} #[test] fn deep_case() {} }\nmod outside;\nimpl B {}\n",
         )
         .unwrap();
-        let names: Vec<String> = production(&file.items)
+        let kept: Vec<String> = production(&file.items)
             .iter()
-            .map(|item| match item {
-                syn::Item::Fn(function) => function.sig.ident.to_string(),
-                syn::Item::Mod(module) => format!("mod {}", module.ident),
-                _ => "other".to_string(),
-            })
+            .map(|item| quote::ToTokens::to_token_stream(item).to_string())
             .collect();
-        assert_eq!(names, ["kept", "deep", "mod outside", "other"]);
+        let kept = kept.join(" | ");
+        assert_eq!(
+            kept,
+            "fn kept () { } | fn deep () { } | mod outside ; | impl B { }"
+        );
     }
 
     #[test]

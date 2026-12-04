@@ -11,20 +11,18 @@ use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// The `lines` gate: the line count of every tracked text file.
-pub const GATE: Gate = Gate {
-    name: "lines",
-    about: "the lines of every tracked text file, blank ones included, as `wc -l` counts them; the \
-            total only goes down",
+pub const GATE: Gate = Gate::new(
+    "lines",
+    Group::OptIn,
     // Every change that adds a line trips it, so a project asks for it.
-    group: Group::OptIn,
-    builds: false,
-    reads: None,
-    kind: Kind::AnnotatedRatchet {
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "line(s)",
     },
-};
+    "the lines of every tracked text file, blank ones included, as `wc -l` counts them; the \
+     total only goes down",
+);
 
 /// The one key: the total over the tree, so a line that moves to another file is no change.
 const TOTAL: &str = "total";
@@ -40,10 +38,11 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
 
 /// A record that another gate changes would move this total, so chock's own files do not count.
 fn totals(ctx: &Ctx) -> Result<Series, String> {
-    let mut total = 0;
+    let mut total = 0_u64;
     for shown in crate::project::vcs::tracked(&ctx.root, ctx.vcs)? {
         if !shown.starts_with(".chock/") {
-            total += newlines(&ctx.root.join(&shown)).map_err(|e| format!("{shown}: {e}"))?;
+            let lines = newlines(&ctx.root.join(&shown)).map_err(|e| format!("{shown}: {e}"))?;
+            total = total.saturating_add(lines);
         }
     }
     let mut series = Series::new();
@@ -89,9 +88,10 @@ fn held_delta(
         None => 0,
     };
     let after = newlines(&ctx.root.join(shown)).map_err(|e| format!("{shown}: {e}"))?;
-    let delta =
-        i64::try_from(after).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
-    by_package.entry(name.to_string()).or_default().0 += delta;
+    let delta = i64::try_from(after).unwrap_or(i64::MAX);
+    let delta = delta.saturating_sub(i64::try_from(before).unwrap_or(i64::MAX));
+    let net = &mut by_package.entry(name.to_string()).or_default().0;
+    *net = net.saturating_add(delta);
     Ok(())
 }
 
@@ -162,7 +162,8 @@ fn counted(mut reader: impl BufRead) -> std::io::Result<u64> {
         if read.is_empty() {
             return Ok(count);
         }
-        count += read.iter().fold(0, |n, byte| n + u64::from(*byte == b'\n'));
+        let found = read.split(|byte| *byte == b'\n').skip(1).count();
+        count = u64::saturating_add(count, u64::try_from(found).unwrap_or(u64::MAX));
         let len = read.len();
         reader.consume(len);
     }
@@ -207,7 +208,7 @@ mod tests {
         let mut late = vec![b'\n'; 8000];
         late.push(0);
         assert_eq!(counted(&late[..]).unwrap(), 8000);
-        late[7999] = 0;
+        *late.get_mut(7999).unwrap() = 0;
         assert_eq!(counted(&late[..]).unwrap(), 0);
     }
 
@@ -237,36 +238,88 @@ mod tests {
         assert!(measure(&ctx).unwrap_err().contains("no repository"));
     }
 
-    /// Two workspace members, one committed, then `a` grows and `b` shrinks on disk with nothing
-    /// committed: the note names `a` alone, by how much it grew net of what it lost.
+    /// Each case commits `files`, then writes `edits` on disk, staged or not, and reads the note.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_package_that_grew_on_disk_since_head_is_named_with_its_net_delta() {
-        let dir = crate::testdir::repo(
-            "lines-grown",
-            &[
-                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
-                (
-                    "a/Cargo.toml",
-                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
-                ),
-                ("a/src/lib.rs", "fn a() {}\nfn a2() {}\n"),
-                (
-                    "b/Cargo.toml",
-                    "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
-                ),
-                ("b/src/lib.rs", "fn b() {}\nfn b2() {}\nfn b3() {}\n"),
-            ],
+    fn a_package_is_named_by_how_much_it_grew_on_disk_since_head() {
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [(&'a str, &'a str)],
+            bool,
+            &'a [&'a str],
         );
-        std::fs::write(
-            dir.join("a/src/lib.rs"),
-            "fn a() {}\nfn a2() {}\nfn a3() {}\nfn a4() {}\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("b/src/lib.rs"), "fn b() {}\n").unwrap();
-        let ctx = git_ctx(&dir);
-        let findings = grown_packages(&ctx).unwrap();
-        assert_eq!(Finding::rendered(&findings), ["?: a grew by 2 line(s)"]);
+        let package =
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
+        let member = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let (first, second) = (member("a"), member("b"));
+        let cases: [Case<'_>; 4] = [
+            // `a` grows and `b` shrinks with nothing committed: the note names `a`, net of its loss.
+            (
+                "lines-grown",
+                &[
+                    ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+                    ("a/Cargo.toml", first.as_str()),
+                    ("a/src/lib.rs", "fn a() {}\nfn a2() {}\n"),
+                    ("b/Cargo.toml", second.as_str()),
+                    ("b/src/lib.rs", "fn b() {}\nfn b2() {}\nfn b3() {}\n"),
+                ],
+                &[
+                    (
+                        "a/src/lib.rs",
+                        "fn a() {}\nfn a2() {}\nfn a3() {}\nfn a4() {}\n",
+                    ),
+                    ("b/src/lib.rs", "fn b() {}\n"),
+                ],
+                false,
+                &["?: a grew by 2 line(s)"],
+            ),
+            // `.chock/baseline.json` is chock's own record, not the package's code.
+            (
+                "lines-chock-skip",
+                &[
+                    ("Cargo.toml", package),
+                    ("src/lib.rs", "fn a() {}\n"),
+                    (".chock/baseline.json", "{\n}\n"),
+                ],
+                &[(".chock/baseline.json", "{\n  \"x\": 1\n}\n")],
+                false,
+                &[],
+            ),
+            // A root `README.md` sits outside every member's directory: no package to charge.
+            (
+                "lines-outside-package",
+                &[
+                    ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+                    ("a/Cargo.toml", first.as_str()),
+                    ("a/src/lib.rs", "fn a() {}\n"),
+                    ("README.md", "# x\n"),
+                ],
+                &[("README.md", "# x\nmore\n")],
+                false,
+                &[],
+            ),
+            // A file staged but never committed has no text at `HEAD`: its whole size is growth.
+            (
+                "lines-new-file",
+                &[("Cargo.toml", package), ("src/lib.rs", "fn a() {}\n")],
+                &[("src/new.rs", "fn b() {}\nfn c() {}\n")],
+                true,
+                &["?: p grew by 2 line(s)"],
+            ),
+        ];
+        for (name, files, edits, staged, expected) in cases {
+            let dir = crate::testdir::repo(name, files);
+            for (path, text) in edits {
+                std::fs::write(dir.join(path), text).unwrap();
+            }
+            if staged {
+                let out = crate::exec::run("git", &["add", "."], &dir).unwrap();
+                assert!(out.success(), "{}", out.stderr);
+            }
+            let findings = grown_packages(&git_ctx(&dir)).unwrap();
+            assert_eq!(Finding::rendered(&findings), expected, "{name}");
+        }
     }
 
     #[test]
@@ -278,70 +331,5 @@ mod tests {
         ctx.vcs = Some(crate::project::vcs::Kind::Outpost);
         std::fs::write(dir.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
         assert_eq!(grown_packages(&ctx).unwrap(), Vec::new());
-    }
-
-    /// `.chock/baseline.json` grows dirty alongside the package, but it is chock's own record, not
-    /// the package's code, so it is left out of every package's total.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_dirty_file_under_chock_counts_toward_no_package() {
-        let dir = crate::testdir::repo(
-            "lines-chock-skip",
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
-                ),
-                ("src/lib.rs", "fn a() {}\n"),
-                (".chock/baseline.json", "{\n}\n"),
-            ],
-        );
-        std::fs::write(dir.join(".chock/baseline.json"), "{\n  \"x\": 1\n}\n").unwrap();
-        let ctx = git_ctx(&dir);
-        assert_eq!(grown_packages(&ctx).unwrap(), Vec::new());
-    }
-
-    /// A file that grows outside every workspace member's directory, such as a root `README.md`,
-    /// has no package to charge it to.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_dirty_file_outside_every_package_counts_toward_none() {
-        let dir = crate::testdir::repo(
-            "lines-outside-package",
-            &[
-                ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
-                (
-                    "a/Cargo.toml",
-                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
-                ),
-                ("a/src/lib.rs", "fn a() {}\n"),
-                ("README.md", "# x\n"),
-            ],
-        );
-        std::fs::write(dir.join("README.md"), "# x\nmore\n").unwrap();
-        let ctx = git_ctx(&dir);
-        assert_eq!(grown_packages(&ctx).unwrap(), Vec::new());
-    }
-
-    /// A file staged but never committed has no text at `HEAD`, so its whole size counts as growth.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_file_staged_but_never_committed_counts_its_whole_size_as_growth() {
-        let dir = crate::testdir::repo(
-            "lines-new-file",
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
-                ),
-                ("src/lib.rs", "fn a() {}\n"),
-            ],
-        );
-        std::fs::write(dir.join("src/new.rs"), "fn b() {}\nfn c() {}\n").unwrap();
-        let out = crate::exec::run("git", &["add", "."], &dir).unwrap();
-        assert!(out.success(), "{}", out.stderr);
-        let ctx = git_ctx(&dir);
-        let findings = grown_packages(&ctx).unwrap();
-        assert_eq!(Finding::rendered(&findings), ["?: p grew by 2 line(s)"]);
     }
 }

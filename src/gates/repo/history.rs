@@ -12,14 +12,12 @@ use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 /// The `history` gate: credentials in any commit of the history.
-pub const GATE: Gate = Gate {
-    name: "history",
-    about: "a credential in a commit, whether or not it is still in the tree; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: None,
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "history",
+    Group::OptIn,
+    Kind::Binary(check),
+    "a credential in a commit, whether or not it is still in the tree; needs `outpost`",
+);
 
 /// One scanner finding, with only the fields this gate reads.
 #[derive(Deserialize)]
@@ -104,7 +102,7 @@ impl Scan {
         }
         // Outpost mirroring git can hold fewer commits than git does.
         if walked < held {
-            let unscanned = held - walked;
+            let unscanned = held.abs_diff(walked);
             return Err(format!(
                 "outpost walked {walked} of the {held} commits that change a file here, so \
                  {unscanned} went unscanned; `outpost git import` brings the rest in"
@@ -231,7 +229,7 @@ fn added(
                     only_in_history: !still(path),
                 });
             }
-            (line, left) = (line + 1, left - 1);
+            (line, left) = (u32::saturating_add(line, 1), u32::saturating_sub(left, 1));
         } else if let Some(name) = text.strip_prefix("+++ ") {
             path = name.trim_matches('"').strip_prefix("b/");
         } else if let Some(hunk) = text.strip_prefix("@@ ") {
@@ -385,7 +383,7 @@ mod tests {
                 "only_in_history":false}"#,
         );
         assert_eq!(
-            leaks(&json, WHOLE, &[]).unwrap()[0].render(),
+            leaks(&json, WHOLE, &[]).unwrap().first().unwrap().render(),
             "src/a.rs:12: aws-key: an AWS access key: AKIA…(20 chars) — since abc1234"
         );
     }
@@ -398,7 +396,7 @@ mod tests {
                 "commit":"def5678","only_in_history":true}"#,
         );
         assert_eq!(
-            leaks(&json, WHOLE, &[]).unwrap()[0].render(),
+            leaks(&json, WHOLE, &[]).unwrap().first().unwrap().render(),
             "deploy/id_rsa:1: private-key-block: a PEM private key: ----…(31 chars) — in def5678 \
              and no longer in the tree, so it is still published"
         );
@@ -433,52 +431,32 @@ mod tests {
 
     const REVIEWED: &str = "signed by a throwaway key";
 
+    /// An entry accepts only the leak whose rule, file and commit it names. An entry with no
+    /// reason or too little of its commit stops the gate.
     #[test]
     fn an_accepted_leak_is_not_reported_and_the_others_still_are() {
         let key = Ok(vec!["src/a.rs".to_string()]);
-        // The commit as `chock run history` names it, or as short as git's own short form.
-        assert_eq!(
-            reported_with("abc1234def5678", "tests/key.jwt", "jwt", REVIEWED),
-            key
-        );
-        assert_eq!(
-            reported_with("abc1234", "tests/key.jwt", "jwt", REVIEWED),
-            key
-        );
-    }
-
-    #[test]
-    fn an_entry_that_differs_in_rule_file_or_commit_accepts_nothing() {
         let both = Ok(vec!["tests/key.jwt".to_string(), "src/a.rs".to_string()]);
-        assert_eq!(
-            reported_with("abc1234", "tests/key.jwt", "aws-key", REVIEWED),
-            both
-        );
-        assert_eq!(
-            reported_with("abc1234", "tests/old.jwt", "jwt", REVIEWED),
-            both
-        );
-        assert_eq!(
-            reported_with("abc1235", "tests/key.jwt", "jwt", REVIEWED),
-            both
-        );
-    }
-
-    #[test]
-    fn an_entry_with_no_reason_or_too_little_of_its_commit_stops_the_gate() {
         let refused = Err(
             "the accepted jwt leak in tests/key.jwt needs a reason and at least 7 \
                            characters of its commit"
                 .to_string(),
         );
-        assert_eq!(
-            reported_with("abc123", "tests/key.jwt", "jwt", REVIEWED),
-            refused
-        );
-        assert_eq!(
-            reported_with("abc1234", "tests/key.jwt", "jwt", "  "),
-            refused
-        );
+        let (jwt, file) = ("jwt", "tests/key.jwt");
+        // The commit as `chock run history` names it, or as short as git's own short form.
+        let cases = [
+            ("abc1234def5678", file, jwt, REVIEWED, &key),
+            ("abc1234", file, jwt, REVIEWED, &key),
+            ("abc1234", file, "aws-key", REVIEWED, &both),
+            ("abc1234", "tests/old.jwt", jwt, REVIEWED, &both),
+            ("abc1235", file, jwt, REVIEWED, &both),
+            ("abc123", file, jwt, REVIEWED, &refused),
+            ("abc1234", file, jwt, "  ", &refused),
+        ];
+        for (commit, path, rule, why, expected) in cases {
+            let reported = reported_with(commit, path, rule, why);
+            assert_eq!(&reported, expected, "{commit} {path} {rule} {why}");
+        }
     }
 
     fn acme() -> Vec<crate::project::config::Secret> {
@@ -522,9 +500,9 @@ mod tests {
     #[test]
     fn each_line_a_commit_added_holding_a_declared_secret_is_a_leak() {
         let secrets = acme();
-        let shapes = hygiene::declared(&secrets).unwrap();
+        let shape = hygiene::declared(&secrets).unwrap().pop().unwrap();
         let out = said(&logged());
-        let found = added(&out, &shapes[0], &|path| path == "kept.toml").unwrap();
+        let found = added(&out, &shape, &|path| path == "kept.toml").unwrap();
         let places: Vec<(Option<&str>, &str, Option<u32>, bool)> = found
             .iter()
             .map(|leak| {
@@ -544,28 +522,29 @@ mod tests {
                 (Some("bbbb2222"), "conf.toml", Some(2), true),
             ]
         );
+        let told = unaccepted(found.get(..1).unwrap(), &[]).unwrap();
         assert_eq!(
-            unaccepted(&found[..1], &[]).unwrap()[0].render(),
+            told.first().unwrap().render(),
             "conf.toml:2: Acme key: Acme key: redacted — in aaaa1111 and no longer in the tree, \
              so it is still published"
         );
-        let kept = added(&out, &shapes[0], &|_| true).unwrap();
+        let kept = added(&out, &shape, &|_| true).unwrap();
         assert!(kept.iter().all(|leak| !leak.only_in_history));
     }
 
     #[test]
     fn a_git_log_that_failed_or_was_cut_short_is_no_clean_history() {
         let secrets = acme();
-        let shapes = hygiene::declared(&secrets).unwrap();
+        let shape = hygiene::declared(&secrets).unwrap().pop().unwrap();
         let failed = exec::Output::of(Some(128), "", "fatal: bad revision");
         assert_eq!(
-            added(&failed, &shapes[0], &|_| true).err(),
+            added(&failed, &shape, &|_| true).err(),
             Some("git could not walk this history: fatal: bad revision".to_string())
         );
         let mut cut = said(&logged());
         cut.truncated = true;
         assert_eq!(
-            added(&cut, &shapes[0], &|_| true).err(),
+            added(&cut, &shape, &|_| true).err(),
             Some("git printed more history than chock keeps; the findings would be partial".into())
         );
     }
@@ -576,8 +555,8 @@ mod tests {
             prefix: "a.b+".to_string(),
             ..acme().remove(0)
         }];
-        let shapes = hygiene::declared(&secrets).unwrap();
-        let args = pickaxe(&shapes[0]);
+        let shape = hygiene::declared(&secrets).unwrap().pop().unwrap();
+        let args = pickaxe(&shape);
         assert_eq!(args.first().map(String::as_str), Some("log"));
         assert_eq!(args.last().map(String::as_str), Some("-Ga\\.b\\+"));
         assert!(args.iter().any(|arg| arg == "--relative"));
@@ -591,11 +570,11 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_still_holds_a_shape_when_one_of_its_lines_does() {
         let secrets = acme();
-        let shapes = hygiene::declared(&secrets).unwrap();
+        let shape = hygiene::declared(&secrets).unwrap().pop().unwrap();
         let text = format!("a = 1\nkey = acme_{}\n", "ABCDEFGHIJKL");
         let held = crate::testdir::Held::tree("history-still", &[("conf.toml", text.as_str())]);
-        assert!(still_holds(&held.root, "conf.toml", &shapes[0]));
-        assert!(!still_holds(&held.root, "gone.toml", &shapes[0]));
+        assert!(still_holds(&held.root, "conf.toml", &shape));
+        assert!(!still_holds(&held.root, "gone.toml", &shape));
     }
 
     #[test]

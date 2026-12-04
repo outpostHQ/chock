@@ -154,20 +154,11 @@ impl ParseError {
     }
 }
 
-/// Whether a value is in matching quotes. CI sources this file, so a value the shell would take
-/// as a command must be quoted.
-fn quoted(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 2
-        && (bytes[0] == b'"' || bytes[0] == b'\'')
-        && bytes[bytes.len() - 1] == bytes[0]
-}
-
 fn unquote(value: &str) -> &str {
-    if quoted(value) {
-        return &value[1..value.len() - 1];
-    }
-    value
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(value)
 }
 
 const VERSION_SUFFIX: &str = "_VERSION";
@@ -219,25 +210,21 @@ pub fn additional(text: &str) -> Result<AdditionalPins, ParseError> {
         downloads: crate::setup::downloads::parse(text)?,
         ..AdditionalPins::default()
     };
-    for (i, raw) in text.lines().enumerate() {
-        let line = i + 1;
-        let Some((key, value)) = assignment(raw, line)? else {
-            continue;
-        };
-        if key.ends_with(NIGHTLY_SUFFIX) {
-            if !nightly_name(value) || key == NIGHTLY_SUFFIX {
-                return Err(ParseError::InvalidToolchain {
-                    line,
-                    key: key.to_string(),
-                });
+    for each in numbered(text) {
+        let (line, key, value) = each?;
+        if !key.ends_with(NIGHTLY_SUFFIX) {
+            let known = key.ends_with(VERSION_SUFFIX) || qualifier(key).is_some();
+            if !known && !crate::setup::downloads::is_download_key(key) {
+                found.unchecked.push(format!("line {line}: {key}"));
             }
-            found.toolchains.push(ToolchainPin {
-                key: key.to_string(),
-                want: value.to_string(),
-            });
-        } else if !known_key(key) {
-            found.unchecked.push(format!("line {line}: {key}"));
+            continue;
         }
+        let key = key.to_string();
+        if !nightly_name(value) || key == NIGHTLY_SUFFIX {
+            return Err(ParseError::InvalidToolchain { line, key });
+        }
+        let want = value.to_string();
+        found.toolchains.push(ToolchainPin { key, want });
     }
     Ok(found)
 }
@@ -247,13 +234,6 @@ pub fn additional(text: &str) -> Result<AdditionalPins, ParseError> {
 pub fn pinned(tool: &str, pins: &[Pin], downloads: &[crate::setup::downloads::Download]) -> bool {
     let named = |pin: &Pin| pin.command == tool || pin.crate_name == tool;
     pins.iter().any(named) || downloads.iter().any(|download| download.name == tool)
-}
-
-/// Whether chock reads `key`: a version, a qualifier of one, or a part of a download pin.
-fn known_key(key: &str) -> bool {
-    key.ends_with(VERSION_SUFFIX)
-        || qualifier(key).is_some()
-        || crate::setup::downloads::is_download_key(key)
 }
 
 /// The pin an older chock wrote of itself. No project pins chock now: CI installs the newest.
@@ -363,7 +343,9 @@ fn in_place(held: &str, ours: &str, set: &[(&str, &str)]) -> String {
             let trimmed = raw.trim();
             Some(format!(
                 "{line}{}",
-                &trimmed[before_comment(trimmed).len()..]
+                trimmed
+                    .strip_prefix(before_comment(trimmed))
+                    .unwrap_or_default()
             ))
         });
         text.push_str(moved.as_deref().unwrap_or(raw));
@@ -427,17 +409,29 @@ fn nightly_name(value: &str) -> bool {
 fn before_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut word_start = true;
+    for (i, &byte) in bytes.iter().enumerate() {
         match quote {
-            Some(open) if b == open => quote = None,
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
-                return line[..i].trim_end();
+            Some(open) if byte == open => quote = None,
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'#' && word_start => {
+                return line.get(..i).unwrap_or(line).trim_end();
             }
             Some(_) | None => {}
         }
+        word_start = byte.is_ascii_whitespace();
     }
     line
+}
+
+/// Each `KEY=VALUE` line of `text` with its line number, counted from 1; blanks and comments are
+/// left out.
+fn numbered(text: &str) -> impl Iterator<Item = Result<(usize, &str, &str), ParseError>> {
+    let each = |(line, raw)| {
+        let held = assignment(raw, line).transpose()?;
+        Some(held.map(|(key, value)| (line, key, value)))
+    };
+    (1..).zip(text.lines()).filter_map(each)
 }
 
 /// One `KEY=VALUE` line, or `None` for a blank or a comment. The shell quoting is settled here so
@@ -454,7 +448,9 @@ pub(super) fn assignment(raw: &str, line: usize) -> Result<Option<(&str, &str)>,
         });
     };
     let (key, value) = (key.trim(), value.trim());
-    if value.contains(char::is_whitespace) && !quoted(value) {
+    // CI sources this file, so a value with spaces needs matching quotes.
+    let quoted = matches!(value.as_bytes(), [open @ (b'"' | b'\''), .., close] if open == close);
+    if value.contains(char::is_whitespace) && !quoted {
         return Err(ParseError::Refused {
             line,
             key: key.to_string(),
@@ -474,11 +470,8 @@ pub fn parse(text: &str) -> Result<Vec<Pin>, ParseError> {
     let mut versions: Vec<(usize, String, String)> = Vec::new();
     let mut qualified = Qualified::new();
 
-    for (i, raw) in text.lines().enumerate() {
-        let line = i + 1;
-        let Some((key, value)) = assignment(raw, line)? else {
-            continue;
-        };
+    for each in numbered(text) {
+        let (line, key, value) = each?;
         if let Some(stem) = key.strip_suffix(VERSION_SUFFIX) {
             if value.is_empty() {
                 return Err(ParseError::EmptyVersion {
@@ -683,7 +676,7 @@ mod tests {
     #[test]
     fn a_pin_naming_its_systems_is_of_no_use_elsewhere_and_one_naming_none_runs_anywhere() {
         let parsed = parse("CARGO_ACL_VERSION=0.9.0\nCARGO_ACL_OS=linux\nKANI_VERIFIER_VERSION=0.68.0\nKANI_VERIFIER_OS=\"linux, macos\"\nTOOL_VERSION=1.58.0\n").unwrap();
-        let (acl, kani, tool) = (&parsed[0], &parsed[1], &parsed[2]);
+        let [acl, kani, tool]: &[_; 3] = parsed.as_slice().try_into().unwrap();
         assert_eq!(acl.systems, Some(vec!["linux".to_string()]));
         assert_eq!(acl.elsewhere("linux"), None);
         assert_eq!(
@@ -732,12 +725,8 @@ mod tests {
     fn pin(key: &str, crate_name: &str, command: &str, want: &str) -> Pin {
         Pin {
             key: key.to_string(),
-            crate_name: crate_name.to_string(),
             command: command.to_string(),
-            want: want.to_string(),
-            setup: None,
-            systems: None,
-            git: None,
+            ..version_pinned(crate_name, want)
         }
     }
 
@@ -806,63 +795,54 @@ mod tests {
         );
     }
 
-    /// A shell assigns `1.58.0` here. Refusing the line meant a pin file could not say why a
+    /// A shell assigns `1.58.0` in each. Refusing a comment meant a pin file could not say why a
     /// version was chosen, which is the one thing a pin file is for.
     #[test]
-    fn a_comment_after_a_value_is_not_part_of_the_value() {
-        assert_eq!(
-            parse("TOOL_VERSION=1.58.0  # why this version\n").unwrap(),
-            vec![pin("TOOL_VERSION", "tool", "tool", "1.58.0")]
-        );
+    fn comments_blank_lines_and_surrounding_whitespace_are_not_part_of_a_pin() {
+        for (text, why) in [
+            (
+                "TOOL_VERSION=1.58.0  # why this version\n",
+                "a comment after a value",
+            ),
+            (
+                "# a comment\n\n   \n  # indented\nTOOL_VERSION=1.58.0\n",
+                "comments and blank lines",
+            ),
+            (
+                "  TOOL_VERSION = 1.58.0  ",
+                "whitespace around the key and the version",
+            ),
+        ] {
+            let want = vec![pin("TOOL_VERSION", "tool", "tool", "1.58.0")];
+            assert_eq!(parse(text).unwrap(), want, "{why}");
+        }
     }
 
+    /// A quote has to close, or a value holding one unbalanced quote would swallow the comment on
+    /// every later line the parser reads as part of it.
     #[test]
-    fn a_hash_inside_a_value_is_part_of_it() {
-        assert_eq!(before_comment("A=a#b"), "A=a#b");
-    }
-
-    #[test]
-    fn a_hash_inside_quotes_is_part_of_the_value() {
-        assert_eq!(before_comment("A=\"a # b\""), "A=\"a # b\"");
-    }
-
-    /// Otherwise the `#` inside would start a comment and cut the value short.
-    #[test]
-    fn a_quote_of_the_other_kind_does_not_close_the_one_that_opened() {
-        assert_eq!(before_comment("A=\"it's # fine\""), "A=\"it's # fine\"");
-        assert_eq!(
-            before_comment("A='say \"hi\" # now'"),
-            "A='say \"hi\" # now'"
-        );
-    }
-
-    #[test]
-    fn a_comment_is_opened_by_what_precedes_the_hash_and_not_by_what_follows_it() {
-        assert_eq!(
-            before_comment("TOOL_VERSION=1.58.0 #why"),
-            "TOOL_VERSION=1.58.0"
-        );
-        assert_eq!(before_comment("A=a# b"), "A=a# b");
-    }
-
-    /// The quote has to close, or a value holding one unbalanced quote would swallow the
-    /// comment on every later line the parser reads as part of it.
-    #[test]
-    fn a_comment_after_a_closed_quote_is_still_a_comment() {
-        assert_eq!(before_comment("A=\"one two\"  # why"), "A=\"one two\"");
-    }
-
-    #[test]
-    fn a_line_that_is_only_a_comment_holds_no_assignment() {
-        assert_eq!(before_comment("  # why this version"), "");
-    }
-
-    #[test]
-    fn comments_and_blank_lines_contribute_nothing() {
-        assert_eq!(
-            parse("# a comment\n\n   \n  # indented\nTOOL_VERSION=1.58.0\n").unwrap(),
-            vec![pin("TOOL_VERSION", "tool", "tool", "1.58.0")]
-        );
+    fn a_comment_is_opened_by_a_hash_after_a_space_outside_quotes() {
+        for (line, why) in [
+            ("A=a#b", "a hash inside a value is part of it"),
+            ("A=\"a # b\"", "a hash inside quotes is part of the value"),
+            ("A=\"it's # fine\"", "a quote of the other kind stays open"),
+            ("A='say \"hi\" # now'", "an inner quote of the other kind"),
+            ("A=a# b", "a hash with no space before it opens nothing"),
+        ] {
+            assert_eq!(before_comment(line), line, "{why}");
+        }
+        let cut = "what precedes the hash opens it";
+        for (line, want, why) in [
+            ("TOOL_VERSION=1.58.0 #why", "TOOL_VERSION=1.58.0", cut),
+            (
+                "A=\"one two\"  # why",
+                "A=\"one two\"",
+                "after a closed quote",
+            ),
+            ("  # why this version", "", "a line that is only a comment"),
+        ] {
+            assert_eq!(before_comment(line), want, "{why}");
+        }
     }
 
     #[test]
@@ -879,46 +859,37 @@ mod tests {
         assert_eq!(got, vec![pin("X_VERSION", "x", "x", "1.0.0+build=2")]);
     }
 
+    /// A line that is not `key=value` names its line number; a version key with no value is an
+    /// error rather than an empty pin, and a bin override naming no pin is not ignored.
     #[test]
-    fn a_line_that_is_not_key_equals_value_names_its_line_number() {
-        assert_eq!(
-            parse("TOOL_VERSION=1.58.0\nthis is not a pin\n"),
-            Err(ParseError::Unreadable {
-                line: 2,
-                text: "this is not a pin".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn a_version_key_with_no_value_is_an_error_rather_than_an_empty_pin() {
-        assert_eq!(
-            parse("TOOL_VERSION=\n"),
-            Err(ParseError::EmptyVersion {
-                line: 1,
-                key: "TOOL_VERSION".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn a_bin_override_naming_no_pin_is_an_error_rather_than_ignored() {
-        assert_eq!(
-            parse("TOOL_VERSION=1.58.0\nARBORIST_CLI_BIN=arborist\n"),
-            Err(ParseError::Orphan {
-                line: 2,
-                key: "ARBORIST_CLI".to_string(),
-                suffix: BIN_SUFFIX
-            })
-        );
-    }
-
-    #[test]
-    fn surrounding_whitespace_is_not_part_of_the_key_or_the_version() {
-        assert_eq!(
-            parse("  TOOL_VERSION = 1.58.0  ").unwrap(),
-            vec![pin("TOOL_VERSION", "tool", "tool", "1.58.0")]
-        );
+    fn each_line_a_pin_file_cannot_hold_is_named_with_its_number() {
+        let key = |key: &str| key.to_string();
+        for (text, refused) in [
+            (
+                "TOOL_VERSION=1.58.0\nthis is not a pin\n",
+                ParseError::Unreadable {
+                    line: 2,
+                    text: "this is not a pin".to_string(),
+                },
+            ),
+            (
+                "TOOL_VERSION=\n",
+                ParseError::EmptyVersion {
+                    line: 1,
+                    key: key("TOOL_VERSION"),
+                },
+            ),
+            (
+                "TOOL_VERSION=1.58.0\nARBORIST_CLI_BIN=arborist\n",
+                ParseError::Orphan {
+                    line: 2,
+                    key: key("ARBORIST_CLI"),
+                    suffix: BIN_SUFFIX,
+                },
+            ),
+        ] {
+            assert_eq!(parse(text), Err(refused), "{text:?}");
+        }
     }
 
     #[test]
@@ -960,9 +931,11 @@ mod tests {
     #[test]
     fn a_quoted_value_is_stored_without_the_quotes() {
         let pins = parse("X_VERSION=1.0.0\nX_SETUP=\"cargo x --version\"\n").unwrap();
-        assert_eq!(pins[0].setup.as_deref(), Some("cargo x --version"));
+        let setup = pins.first().and_then(|pin| pin.setup.as_deref());
+        assert_eq!(setup, Some("cargo x --version"));
         let single = parse("X_VERSION=1.0.0\nX_SETUP='cargo x --version'\n").unwrap();
-        assert_eq!(single[0].setup.as_deref(), Some("cargo x --version"));
+        let setup = single.first().and_then(|pin| pin.setup.as_deref());
+        assert_eq!(setup, Some("cargo x --version"));
     }
 
     #[test]
@@ -976,7 +949,8 @@ mod tests {
         let pins =
             parse("KANI_VERIFIER_VERSION=0.68.0\nKANI_VERIFIER_SETUP=\"cargo kani --version\"\n")
                 .unwrap();
-        assert_eq!(pins[0].setup.as_deref(), Some("cargo kani --version"));
+        let setup = pins.first().and_then(|pin| pin.setup.as_deref());
+        assert_eq!(setup, Some("cargo kani --version"));
     }
 
     #[test]
@@ -992,7 +966,7 @@ mod tests {
     #[test]
     fn a_tool_with_no_setup_line_carries_none() {
         let pins = parse("TOOL_VERSION=1.58.0\n").unwrap();
-        assert_eq!(pins[0].setup, None);
+        assert_eq!(pins.first().unwrap().setup, None);
     }
 
     #[test]

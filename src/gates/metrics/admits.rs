@@ -13,27 +13,27 @@ use std::path::Path;
 use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::report::Place;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 use covers::Covers;
 use reasons::Kept;
 use tla::Unit;
 
 /// The `admits` gate: proof steps that nothing checked, counted per file and word.
-pub const GATE: Gate = Gate {
-    name: "admits",
-    about: "proof steps nothing checked: `sorry` or `axiom` in Lean, `assume(` or \
-            `verifier::external` in Verus, `kani::assume`, and a TLA+ `ASSUME` that names no \
-            constant, counted per file and word; `.chock/escapes.json` keeps one with its reason, \
-            and `// checked: <crate> <test>` right above a Rust escape keeps it with a test",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("admits-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "admits",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "unchecked proof step(s)",
     },
-};
+    "proof steps nothing checked: `sorry` or `axiom` in Lean, `assume(` or \
+     `verifier::external` in Verus, `kani::assume`, and a TLA+ `ASSUME` that names no \
+     constant, counted per file and word; `.chock/escapes.json` keeps one with its reason, \
+     and `// checked: <crate> <test>` right above a Rust escape keeps it with a test",
+)
+.reading(Reads::tree("admits-v1"));
 
 /// The extensions of the files that hold proof steps.
 const SCANNED: [&str; 3] = ["rs", "lean", "tla"];
@@ -77,14 +77,18 @@ fn unkept(
         return Ok(());
     };
     let lines: Vec<&str> = text.lines().collect();
-    let mut earlier = (0, 0);
+    let mut earlier = (0, 0_usize);
     for (word, line) in steps(shown, &text) {
         let written = lines.get(line.wrapping_sub(1)).copied().unwrap_or_default();
         if kept.take(shown, written) {
             continue;
         }
         // The escapes before this one on its line, which the covers above take first.
-        let nth = if earlier.0 == line { earlier.1 + 1 } else { 0 };
+        let nth = if earlier.0 == line {
+            earlier.1.saturating_add(1)
+        } else {
+            0
+        };
         earlier = (line, nth);
         let mut place = Place::at("escape", shown, u32::try_from(line).unwrap_or(u32::MAX));
         if Path::new(shown).extension().is_some_and(|ext| ext == "rs") {
@@ -195,7 +199,7 @@ mod tests {
                 ("src/law.rs#assume", 1)
             ]
         );
-        let harness = &read.details["src/harness.rs#kani::assume"];
+        let harness = read.details.get("src/harness.rs#kani::assume").unwrap();
         let bare = Place::at("escape", "src/harness.rs", 2).item(BARE);
         assert_eq!(harness.places, [bare]);
         assert_eq!(read.faults, []);
@@ -231,7 +235,7 @@ mod tests {
             crate::testdir::rows(&read.series),
             [("src/h.rs#kani::assume", 1)]
         );
-        let places = &read.details["src/h.rs#kani::assume"].places;
+        let places = &read.details.get("src/h.rs#kani::assume").unwrap().places;
         assert_eq!(places, &[Place::at("escape", "src/h.rs", 3).item(BARE)]);
         let left = "1 entry(s) for `src/h.rs` keep `kani::assume(m < 9);`, and no escape there is left \
                     for them; take each one out, or copy the escape's line again";
@@ -287,7 +291,8 @@ mod tests {
             ),
             why(14, missing),
         ];
-        assert_eq!(read.details["law/src/lib.rs#kani::assume"].places, expected);
+        let law = read.details.get("law/src/lib.rs#kani::assume").unwrap();
+        assert_eq!(law.places, expected);
         assert_eq!(
             crate::testdir::rows(&read.series),
             [("law/src/lib.rs#kani::assume", 5)]

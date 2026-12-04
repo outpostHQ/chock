@@ -141,20 +141,41 @@ pub(super) fn settled(ctx: &Ctx, result: &Run, asker: Asker, config: Option<&Con
     }
 }
 
-/// The passes this clone holds for the tree it commits, written into the commit; none where the
-/// commit leaves out a change, since the passes are then about another tree.
+/// The passes this clone holds for the tree it commits, written into the commit. Where the commit
+/// leaves out a change, only those of gates that name their files and read none of the change.
 fn carry(ctx: &Ctx, config: Option<&Config>) -> Option<String> {
-    if !run::baseline::left_out(&ctx.root).is_empty() {
-        return None;
-    }
-    let gates = super::select(&[], config).unwrap_or_default();
+    let left = run::baseline::left_out(&ctx.root);
+    let mut gates = super::select(&[], config).unwrap_or_default();
+    gates.retain(|gate| left.is_empty() || reads_none_of(gate, &left));
     let carried = run::verdicts::kept_passes(&gates, ctx);
     committed::carry(&ctx.root, &carried, vcs::commit_index(&ctx.root).as_deref())
+}
+
+/// Whether the gate names the only files it reads and `left` holds none of them, so its pass on
+/// the work tree is a pass on the commit too.
+fn reads_none_of(gate: &run::Gate, left: &[String]) -> bool {
+    let files = gate.reads.and_then(|reads| reads.files);
+    files.is_some_and(|keep| !left.iter().any(|path| keep(std::path::Path::new(path))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gate that names its files carries its pass past a change it does not read; a gate that
+    /// may read any file, or reads the change, does not.
+    #[test]
+    fn a_pass_is_carried_past_a_change_left_out_only_by_a_gate_that_reads_none_of_it() {
+        let left = ["HANDOFF.md".to_string(), "proofs/a.v".to_string()];
+        let gate = |name: &str| crate::gates::find(name).unwrap();
+        assert!(reads_none_of(gate("workflows"), &left) && reads_none_of(gate("toolchain"), &left));
+        let workflow = [".github/workflows/ci.yml".to_string()];
+        assert!(
+            !reads_none_of(gate("workflows"), &workflow),
+            "it reads the change"
+        );
+        assert!(!reads_none_of(gate("lines"), &left), "it may read any file");
+    }
 
     /// A workspace at `/w` of a root package and three members: `b` uses `a`, `c` uses `b`, and
     /// `d` uses nothing; a registry crate named `a` is no member.

@@ -10,17 +10,15 @@ use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// Counts the dependencies declared where a fresh clone cannot build them.
-pub const GATE: Gate = Gate {
-    name: "placement",
-    about: "every dependency is declared where a clone can build it, for the builds that use it",
-    group: Group::Quality,
-    builds: false,
-    reads: None,
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "placement",
+    Group::Quality,
+    Kind::Debt {
         inspect,
         unit: "misplaced dependency declaration(s)",
     },
-};
+    "every dependency is declared where a clone can build it, for the builds that use it",
+);
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let read = crate::project::metadata(&ctx.root)?;
@@ -44,8 +42,8 @@ pub fn outside(
         return Ok(Vec::new());
     };
     let metadata = parsed(metadata_json)?;
-    let root = metadata["workspace_root"].as_str().unwrap_or_default();
-    let shared = written(&Path::new(root).join("Cargo.toml"));
+    let root = metadata.get("workspace_root").and_then(Value::as_str);
+    let shared = written(&Path::new(root.unwrap_or_default()).join("Cargo.toml"));
     // A manifest holds the resolved path in quotes only where the path is written in full.
     let fixed = |text: &str, path: &str| {
         let quoted = |q: char| [format!("{q}{path}{q}"), format!("{q}{path}/{q}")];
@@ -236,14 +234,11 @@ mod tests {
 
     #[test]
     fn a_dependency_only_tests_name_is_reported_and_one_production_names_is_not() {
-        let found: Vec<String> = test_only(&[held(
+        let found = Finding::rendered(&test_only(&[held(
             &["serde", "tempfile", "never-named"],
             "use serde::Serialize;\n",
             "use tempfile::tempdir;\nuse serde_json as _;\n",
-        )])
-        .iter()
-        .map(Finding::render)
-        .collect();
+        )]));
         assert_eq!(
             found,
             [
@@ -262,11 +257,7 @@ mod tests {
             {"name":"serde","kind":null}]}]}"#;
         let repository = Path::new("/work/app");
         let unread = |_: &Path| String::new();
-        let found: Vec<String> = outside(text, Some(repository), &unread)
-            .unwrap()
-            .iter()
-            .map(Finding::render)
-            .collect();
+        let found = Finding::rendered(&outside(text, Some(repository), &unread).unwrap());
         assert_eq!(
             found,
             [
@@ -313,20 +304,18 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn test_modules_test_directories_and_nested_crates_are_sorted_where_they_belong() {
-        let dir = crate::testdir::make("placement-sorted");
-        for (path, text) in [
-            (
-                "src/lib.rs",
-                "use serde::S;\n#[cfg(test)]\nmod tests {\n    use tempfile::t;\n}\n",
-            ),
-            ("src/broken.rs", "fn (\n"),
-            ("tests/it.rs", "use proptest::p;\n"),
-            ("inner/src/lib.rs", "use tempfile::t;\n"),
-        ] {
-            let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
+        let dir = crate::testdir::tree(
+            "placement-sorted",
+            &[
+                (
+                    "src/lib.rs",
+                    "use serde::S;\n#[cfg(test)]\nmod tests {\n    use tempfile::t;\n}\n",
+                ),
+                ("src/broken.rs", "fn (\n"),
+                ("tests/it.rs", "use proptest::p;\n"),
+                ("inner/src/lib.rs", "use tempfile::t;\n"),
+            ],
+        );
         let metadata = format!(
             r#"{{"workspace_members":["a","i"],"packages":[
               {{"id":"a","name":"a","manifest_path":"{0}/Cargo.toml","dependencies":[

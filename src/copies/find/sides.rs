@@ -52,18 +52,44 @@ impl Sides<'_> {
     }
 
     /// The tokens that seeds on one diagonal cover. A run that reaches into its own copy is one
-    /// copy after the other, so it is cut where the copy starts.
+    /// copy after the other, so it is cut where they agree least: there one ends, the next starts.
     pub(super) fn pieces(&self, first: &Seed, last: &Seed) -> Vec<Run> {
         let end = last.at.saturating_add(self.limits.gram);
         let shift = usize::try_from(first.shift).unwrap_or(usize::MAX);
         let step = if self.is_one_file() { shift } else { end };
         let right = |left: usize| usize::try_from(signed(left).saturating_add(first.shift));
-        let run = |left| Run {
+        let run = |left, len| Run {
             left,
             right: right(left).unwrap_or_default(),
-            len: step.min(end.saturating_sub(left)),
+            len,
         };
-        (first.at..end).step_by(step.max(1)).map(run).collect()
+        let cuts = end.saturating_sub(first.at) > step;
+        let start = if cuts {
+            self.valley(first.at, step)
+        } else {
+            first.at
+        };
+        let head = (start > first.at).then(|| run(first.at, start.saturating_sub(first.at)));
+        let rest = (start..end).step_by(step.max(1));
+        let rest = rest.map(|left| run(left, step.min(end.saturating_sub(left))));
+        head.into_iter().chain(rest).collect()
+    }
+
+    /// Where the tokens from `at` on agree least, in sum, with those `shift` after them.
+    pub(super) fn valley(&self, at: usize, shift: usize) -> usize {
+        let none = HashMap::new();
+        let later = |at: usize| self.left.get(at.saturating_add(shift));
+        let weighs = |at: usize| Some(weight(self.left.get(at)?, later(at)?, &none));
+        let sum = |sum: &mut i64, weight: i64| {
+            *sum = sum.saturating_add(weight);
+            Some(*sum)
+        };
+        let sums = (at..at.saturating_add(shift))
+            .map_while(weighs)
+            .scan(0, sum);
+        let low = sums.enumerate().min_by_key(|(_, sum)| *sum);
+        let low = low.filter(|(_, sum)| *sum < 0);
+        low.map_or(at, |(into, _)| at.saturating_add(into).saturating_add(1))
     }
 
     /// The runs of some seeds on their diagonals, in order.
@@ -201,22 +227,17 @@ impl Sides<'_> {
     fn trimmed(&self, runs: &[Run]) -> Vec<Run> {
         let size: usize = runs.iter().map(|run| run.len).sum();
         let pairs = || runs.iter().flat_map(Run::pairs);
-        let start = pairs().take_while(|at| self.loose_start(*at)).count();
-        let loose = pairs().rev().take_while(|at| self.loose_end(*at)).count();
+        let start = pairs().take_while(|at| self.loose(*at, begins)).count();
+        let loose = pairs().rev().take_while(|at| self.loose(*at, ends)).count();
         let end = size.saturating_sub(loose).max(start);
         cut(runs, &(start..end))
     }
 
-    /// Whether the first token pair of a part says nothing, on a line with code before it.
-    fn loose_start(&self, (left, right): (usize, usize)) -> bool {
+    /// Whether a token pair at an edge of a part says nothing, on a line with code past that edge:
+    /// `edge` says whether a token is the first of its line, or the last.
+    fn loose(&self, (left, right): (usize, usize), edge: fn(&[Token], usize) -> bool) -> bool {
         let says = self.left.get(left).is_some_and(|token| token.kind.says());
-        !(says || (begins(self.left, left) && begins(self.right, right)))
-    }
-
-    /// Whether the last token pair of a part says nothing, on a line with code after it.
-    fn loose_end(&self, (left, right): (usize, usize)) -> bool {
-        let says = self.left.get(left).is_some_and(|token| token.kind.says());
-        !(says || (ends(self.left, left) && ends(self.right, right)))
+        !(says || (edge(self.left, left) && edge(self.right, right)))
     }
 
     /// The pairs that a part holds: the whole of it, or where too little is shared, each side of

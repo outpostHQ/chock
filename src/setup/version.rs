@@ -29,43 +29,38 @@ pub fn source_in_listing<'a>(listing: &'a str, crate_name: &str) -> Option<&'a s
 /// The first three-part version in a tool's `--version` output.
 #[must_use]
 pub fn from_version_output(output: &str) -> Option<String> {
-    let bytes = output.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit()
-            && (i == 0 || !matches!(bytes[i - 1], b'0'..=b'9' | b'.'))
-            && let Some(end) = semver_end(bytes, i)
+    let mut before = None;
+    for (start, next) in output.char_indices() {
+        if next.is_ascii_digit()
+            && !matches!(before, Some('0'..='9' | '.'))
+            && let Some(version) = output.get(start..).and_then(semver_at)
         {
-            return Some(output[i..end].to_string());
+            return Some(version.to_string());
         }
-        i += 1;
+        before = Some(next);
     }
     None
 }
 
-/// The end of a `digits.digits.digits` run starting at `start`, or `None` if there is not one.
-fn semver_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
+/// The `digits.digits.digits` run `text` starts with, or `None` if it starts with no such run.
+fn semver_at(text: &str) -> Option<&str> {
+    let mut rest = text;
     for component in 0..3 {
         if component > 0 {
-            if bytes.get(i) != Some(&b'.') {
-                return None;
-            }
-            i += 1;
+            rest = rest.strip_prefix('.')?;
         }
-        let digits_from = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == digits_from {
+        let after = rest.trim_start_matches(|next: char| next.is_ascii_digit());
+        if after.len() == rest.len() {
             return None;
         }
+        rest = after;
     }
     // A fourth component cannot be compared against a three-part pin.
-    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+    let digit = |after: &str| after.starts_with(|next: char| next.is_ascii_digit());
+    if rest.strip_prefix('.').is_some_and(digit) {
         return None;
     }
-    Some(i)
+    text.strip_suffix(rest)
 }
 
 /// Two `major.minor.patch` versions in order. `None` where either has another shape, such as a
@@ -198,6 +193,10 @@ kani-verifier v0.67.0:
         assert_eq!(
             from_version_output("tool 1.2.3."),
             Some("1.2.3".to_string())
+        );
+        assert_eq!(
+            (semver_at("10.0.1 (x)"), semver_at("1.2.3.4")),
+            (Some("10.0.1"), None)
         );
     }
 

@@ -2,7 +2,7 @@
 //! lands where cargo cleans up.
 #![cfg(test)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) mod scratch;
@@ -23,7 +23,7 @@ impl Refusing {
     }
 
     fn refuse(&mut self) -> std::io::Error {
-        self.asked += 1;
+        self.asked = self.asked.saturating_add(1);
         std::io::Error::new(self.kind, "gone")
     }
 }
@@ -86,23 +86,10 @@ impl std::ops::DerefMut for Held {
 /// compiles stops a gate.
 pub const UNPARSABLE: [(&str, &str); 2] = [("Cargo.toml", ""), ("src/lib.rs", "fn broken( {\n")];
 
-/// Where `fence` plants its trap. Fixed, not per-run: `.cargo/config.toml` points
-/// `GIT_CEILING_DIRECTORIES` at this exact path, so the trap must sit exactly there too.
-fn scratch_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-scratch")
-}
-
 /// A fresh empty scratch directory, named for the caller so a leftover says who left it.
 #[must_use]
 pub(crate) fn make(name: &str) -> Scratch {
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let root = scratch_root();
-    fence(&root);
-    let dir = root.join(format!("{name}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    // No panic here: the test's own write fails and names the file it wanted.
-    let _ = std::fs::create_dir_all(&dir);
-    Scratch(dir)
+    tree(name, &[])
 }
 
 /// An empty git repository at the scratch root, where git stops if a mutant clears the ceiling
@@ -150,13 +137,13 @@ fn sweep(root: &Path, now: std::time::SystemTime) {
 /// When a file or a directory cannot be written.
 #[must_use]
 pub(crate) fn tree(name: &str, files: &[(&str, &str)]) -> Scratch {
-    let dir = make(name);
-    for (path, text) in files {
-        let at = dir.join(path);
-        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        std::fs::write(at, text).unwrap();
-    }
-    dir
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = scratch::root();
+    fence(&root);
+    scratch::holding(
+        root.join(format!("{name}-{}-{n}", std::process::id())),
+        files,
+    )
 }
 
 /// A git repository with one commit that holds `files`.
@@ -205,11 +192,24 @@ pub fn faked(dir: &Path, script: &str) -> crate::gates::proofs::Tools {
 pub fn fetched(dir: &Path, stem: &str, file: &str) -> String {
     let sha = "b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4";
     let pin = format!("{stem}_VERSION=1\n{stem}_URL=https://x/{file}\n{stem}_SHA256={sha}\n");
-    let at = crate::setup::downloads::parse(&pin).unwrap()[0].dir(&dir.join("tools"), sha);
+    let download = crate::setup::downloads::parse(&pin).unwrap().pop().unwrap();
+    let at = download.dir(&dir.join("tools"), sha);
     std::fs::create_dir_all(&at).unwrap();
     std::fs::write(at.join(file), "").unwrap();
     std::fs::write(at.join(crate::setup::downloads::STAMP), sha).unwrap();
     pin
+}
+
+/// A scratch directory whose own `crap` record holds one function over the limit, and its path.
+/// # Panics
+/// When the record cannot be written.
+#[must_use]
+pub(crate) fn crap_record(name: &str) -> (Scratch, std::path::PathBuf) {
+    let own = crate::gates::own_baseline("crap").unwrap();
+    let record = r#"{"entries":[{"file":"src/a.rs","function":"parse","line":1,"crap":42.4}]}"#;
+    let dir = tree(name, &[(&own, record)]);
+    let file = dir.join(own);
+    (dir, file)
 }
 
 /// Each row of a series as its key and its count, in key order, for an `assert_eq!`.
@@ -253,16 +253,16 @@ mod tests {
             ("left-1-0/f", ""),
         ];
         let root = tree("testdir-sweep", &files);
-        let at = std::fs::metadata(root.join("left-1-0"))
+        let modified = std::fs::metadata(root.join("left-1-0"))
             .and_then(|meta| meta.modified())
             .unwrap();
         let minute = std::time::Duration::from_mins(1);
-        sweep(&root, at + LEFT - minute);
+        sweep(&root, modified + LEFT - minute);
         assert!(root.join("left-1-0").is_dir(), "a test may still use it");
-        sweep(&root, at + LEFT + minute);
+        sweep(&root, modified + LEFT + minute);
         assert!(!root.join("left-1-0").exists());
         assert!(files[..2].iter().all(|(path, _)| root.join(path).is_file()));
-        sweep(&root.join("absent"), at);
+        sweep(&root.join("absent"), modified);
     }
 
     #[test]
@@ -282,7 +282,7 @@ mod tests {
     fn fencing_an_already_fenced_root_leaves_head_untouched() {
         // Its own root, never touched by another test's `make()`, so both of fence's branches
         // are this test's own doing, not a race against whichever other test ran first.
-        let root = scratch_root().join("fence-own");
+        let root = scratch::root().join("fence-own");
         let _ = std::fs::remove_dir_all(&root);
         fence(&root);
         let head = root.join(".git/HEAD");

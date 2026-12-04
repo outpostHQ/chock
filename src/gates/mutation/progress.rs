@@ -356,10 +356,7 @@ impl Progress {
     }
 
     pub(crate) fn check(&self, now: Duration) -> Result<(), String> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
-        require(now >= self.observed, "observation time moved backwards")?;
+        self.steady(now)?;
         let expired = self
             .active
             .iter()
@@ -379,20 +376,23 @@ impl Progress {
     }
 
     pub(crate) fn complete(&self) -> Result<(), String> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
+        self.failed()?;
         require(self.terminal, "missing completed terminal event")
     }
 
+    /// The first failure the run met, which every later call repeats.
+    fn failed(&self) -> Result<(), String> {
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
+    /// `failed`, or a clock that reads earlier than the last observation did.
+    fn steady(&self, now: Duration) -> Result<(), String> {
+        self.failed()?;
+        require(now >= self.observed, "observation time moved backwards")
+    }
+
     fn advance(&mut self, line: &str, observed: Duration) -> Result<(), String> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
-        require(
-            observed >= self.observed,
-            "observation time moved backwards",
-        )?;
+        self.steady(observed)?;
         require(!self.terminal, "event after terminal")?;
         let row = Row::parse(line).map_err(|error| format!("invalid progress row: {error}"))?;
         self.validate_row(&row)?;
@@ -470,10 +470,10 @@ impl Progress {
             "invalid progress process identity",
         )?;
         require(
-            header.exe.starts_with('/')
-                && header.exe[1..]
-                    .split('/')
-                    .all(|p| !matches!(p, "" | "." | ".."))
+            header
+                .exe
+                .strip_prefix('/')
+                .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
                 && !header.exe.contains('\0'),
             "executable path is not canonical-looking",
         )?;
@@ -637,8 +637,54 @@ mod tests {
         progress.ingest(&row.borrow().to_string(), Duration::from_millis(observed))
     }
 
+    /// Each row read in turn, at the ms beside it; every one has to be accepted.
+    fn fed(progress: &mut Progress, rows: impl IntoIterator<Item = (Value, u64)>) {
+        for (row, observed) in rows {
+            ingest(progress, row, observed).unwrap();
+        }
+    }
+
     fn ready(phase: &str) -> Progress {
         begun(phase, 0, 100)
+    }
+
+    const EXCEEDED: &str = "invocation 1 exceeded its deadline; test=\"a test\"; mutation_ids=[1]";
+
+    /// Invocation 1 is due `ms` into the run: on time a millisecond before, late from then on.
+    fn due_at(progress: &Progress, ms: u64) {
+        assert_eq!(
+            progress.check(Duration::from_millis(ms.checked_sub(1).unwrap())),
+            Ok(())
+        );
+        assert_eq!(
+            progress.check(Duration::from_millis(ms)),
+            Err(EXCEEDED.into())
+        );
+    }
+
+    /// Invocation 1 ends well at `seq` and the run at `seq + 1`, both `elapsed` ms in and read at
+    /// `observed`, and the run is complete.
+    fn finished(progress: &mut Progress, seq: u64, elapsed: u64, observed: u64) {
+        let ends = end(seq, elapsed, 1, "ok", "complete");
+        fed(
+            progress,
+            [
+                (ends, observed),
+                (
+                    terminal(seq.checked_add(1).unwrap(), elapsed, "completed", 0),
+                    observed,
+                ),
+            ],
+        );
+        assert_eq!(progress.complete(), Ok(()));
+    }
+
+    /// A run in its evaluation whose invocation `id` started 10 ms in, with a 100 ms deadline.
+    fn started(id: u64) -> Progress {
+        let mut progress = ready("evaluation");
+        let begins = start(2, 10, id, "evaluation", Some(100));
+        ingest(&mut progress, begins, 110).unwrap();
+        progress
     }
 
     /// A run past its header and into `phase`, which began `at` ms in, both read at `observed` ms.
@@ -650,11 +696,27 @@ mod tests {
         progress
     }
 
+    /// Sets `field` of the JSON object `row` to `value`.
+    fn set(row: &mut Value, field: &str, value: Value) {
+        row.as_object_mut().unwrap().insert(field.into(), value);
+    }
+
     /// What a fresh run makes of a header whose `field` holds `value`.
     fn opened_with(field: &str, value: Value) -> Result<(), String> {
         let mut next = header();
-        next[field] = value;
+        set(&mut next, field, value);
         ingest(&mut Progress::new(NONCE.into()), next, 100)
+    }
+
+    /// One row of each kind a run writes, in the order it writes them.
+    fn every_kind() -> [Value; 5] {
+        [
+            header(),
+            row("phase", 1, 0, json!({"phase":"evaluation"})),
+            start(2, 0, 1, "evaluation", None),
+            end(3, 0, 1, "ok", "complete"),
+            terminal(4, 0, "completed", 0),
+        ]
     }
 
     fn header() -> Value {
@@ -712,9 +774,8 @@ mod tests {
 
     #[test]
     fn an_incomplete_terminal_ends_the_run_and_leaves_the_reason_to_the_exit() {
-        let mut progress = ready("evaluation");
-        ingest(&mut progress, start(2, 10, 7, "evaluation", Some(100)), 110).unwrap();
-        ingest(&mut progress, terminal(3, 20, "incomplete", 4), 120).unwrap();
+        let mut progress = started(7);
+        fed(&mut progress, [(terminal(3, 20, "incomplete", 4), 120)]);
         assert_eq!(progress.check(Duration::from_millis(60_000)), Ok(()));
         assert_eq!(progress.complete(), Ok(()));
         assert_eq!(
@@ -726,10 +787,14 @@ mod tests {
     #[test]
     fn completed_runs_accept_success_and_measured_failure_exit_codes() {
         for (code, result) in [(0, "ok"), (2, "failed"), (3, "timed_out")] {
-            let mut progress = ready("evaluation");
-            ingest(&mut progress, start(2, 10, 7, "evaluation", Some(100)), 110).unwrap();
-            ingest(&mut progress, end(3, 20, 7, result, "complete"), 120).unwrap();
-            ingest(&mut progress, terminal(4, 30, "completed", code), 130).unwrap();
+            let mut progress = started(7);
+            fed(
+                &mut progress,
+                [
+                    (end(3, 20, 7, result, "complete"), 120),
+                    (terminal(4, 30, "completed", code), 130),
+                ],
+            );
             assert_eq!(progress.complete(), Ok(()));
             assert_eq!(
                 progress.header(),
@@ -748,55 +813,33 @@ mod tests {
         let mut progress = ready("reference");
         ingest(&mut progress, start(2, 10, 1, "reference", None), 110).unwrap();
         assert_eq!(progress.check(Duration::from_secs(1_000)), Ok(()));
-        ingest(
+        fed(
             &mut progress,
-            end(3, 1_000_000, 1, "ok", "complete"),
-            1_000_100,
-        )
-        .unwrap();
-        ingest(
-            &mut progress,
-            row("phase", 4, 1_000_000, json!({"phase":"evaluation"})),
-            1_000_100,
-        )
-        .unwrap();
-        ingest(
-            &mut progress,
-            start(5, 1_000_001, 2, "evaluation", Some(10)),
-            1_000_101,
-        )
-        .unwrap();
-        ingest(
-            &mut progress,
-            end(6, 1_000_002, 2, "ok", "complete"),
-            1_000_102,
-        )
-        .unwrap();
-        ingest(
-            &mut progress,
-            terminal(7, 1_000_003, "completed", 0),
-            1_000_103,
-        )
-        .unwrap();
+            [
+                (end(3, 1_000_000, 1, "ok", "complete"), 1_000_100),
+                (
+                    row("phase", 4, 1_000_000, json!({"phase":"evaluation"})),
+                    1_000_100,
+                ),
+                (start(5, 1_000_001, 2, "evaluation", Some(10)), 1_000_101),
+                (end(6, 1_000_002, 2, "ok", "complete"), 1_000_102),
+                (terminal(7, 1_000_003, "completed", 0), 1_000_103),
+            ],
+        );
         assert_eq!(progress.complete(), Ok(()));
     }
 
     #[test]
     fn unrelated_activity_does_not_extend_an_active_deadline() {
-        let mut progress = ready("evaluation");
-        ingest(&mut progress, start(2, 10, 1, "evaluation", Some(100)), 110).unwrap();
-        ingest(
+        let mut progress = started(1);
+        fed(
             &mut progress,
-            start(3, 1_000, 2, "evaluation", Some(100)),
-            1_100,
-        )
-        .unwrap();
-        ingest(&mut progress, end(4, 17_999, 2, "ok", "complete"), 18_099).unwrap();
-        assert_eq!(progress.check(Duration::from_millis(18_209)), Ok(()));
-        assert_eq!(
-            progress.check(Duration::from_millis(18_210)),
-            Err("invocation 1 exceeded its deadline; test=\"a test\"; mutation_ids=[1]".into())
+            [
+                (start(3, 1_000, 2, "evaluation", Some(100)), 1_100),
+                (end(4, 17_999, 2, "ok", "complete"), 18_099),
+            ],
         );
+        due_at(&progress, 18_210);
         assert_eq!(
             ingest(&mut progress, end(5, 18_110, 1, "ok", "complete"), 18_210),
             Err("invocation 1 ended after its deadline; test=\"a test\"; mutation_ids=[1]".into())
@@ -837,12 +880,11 @@ mod tests {
         ] {
             let mut progress = ready("evaluation");
             let mut next = start(2, 10, 1, "evaluation", Some(100));
-            next[field] = value;
+            set(&mut next, field, value);
             let error = ingest(&mut progress, next, 110).unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
-        let mut progress = ready("evaluation");
-        ingest(&mut progress, start(2, 10, 1, "evaluation", Some(100)), 110).unwrap();
+        let mut progress = started(1);
         assert_eq!(
             ingest(&mut progress, end(3, 9, 1, "ok", "complete"), 110),
             Err("nonmonotonic progress sequence or elapsed time".into())
@@ -859,8 +901,7 @@ mod tests {
             ("unknown", "complete", "unknown invocation result"),
             ("ok", "unknown", "unknown invocation cleanup status"),
         ] {
-            let mut progress = ready("evaluation");
-            ingest(&mut progress, start(2, 10, 1, "evaluation", Some(100)), 110).unwrap();
+            let mut progress = started(1);
             assert_eq!(
                 ingest(&mut progress, end(3, 20, 1, result, cleanup), 120),
                 Err(expected.into())
@@ -893,8 +934,7 @@ mod tests {
             start(3, 10, 2, "reference", None),
             terminal(3, 10, "completed", 0),
         ] {
-            let mut progress = ready("evaluation");
-            ingest(&mut progress, start(2, 10, 1, "evaluation", Some(100)), 110).unwrap();
+            let mut progress = started(1);
             let error = ingest(&mut progress, next, 110).unwrap_err();
             assert!(
                 error.contains("duplicate") || error.contains("phase") || error.contains("active"),
@@ -902,8 +942,13 @@ mod tests {
             );
         }
         let mut progress = ready("evaluation");
-        ingest(&mut progress, start(2, 0, 1, "evaluation", Some(100)), 100).unwrap();
-        ingest(&mut progress, end(3, 0, 1, "ok", "complete"), 100).unwrap();
+        fed(
+            &mut progress,
+            [
+                (start(2, 0, 1, "evaluation", Some(100)), 100),
+                (end(3, 0, 1, "ok", "complete"), 100),
+            ],
+        );
         assert_eq!(
             ingest(&mut progress, start(4, 0, 1, "evaluation", Some(100)), 100),
             Err("duplicate invocation ID".into())
@@ -913,20 +958,15 @@ mod tests {
     #[test]
     fn buffered_timely_completion_is_valid_after_wall_deadlines() {
         let mut progress = ready("simulation");
-        ingest(
+        fed(
             &mut progress,
-            start(2, 10, 1, "simulation", Some(100)),
-            90_000,
-        )
-        .unwrap();
-        ingest(
-            &mut progress,
-            row("phase", 3, 11, json!({"phase":"simulation"})),
-            90_000,
-        )
-        .unwrap();
-        ingest(&mut progress, end(4, 20, 1, "ignored", "complete"), 90_000).unwrap();
-        ingest(&mut progress, terminal(5, 30, "completed", 0), 90_000).unwrap();
+            [
+                (start(2, 10, 1, "simulation", Some(100)), 90_000),
+                (row("phase", 3, 11, json!({"phase":"simulation"})), 90_000),
+                (end(4, 20, 1, "ignored", "complete"), 90_000),
+                (terminal(5, 30, "completed", 0), 90_000),
+            ],
+        );
         assert_eq!(progress.check(Duration::from_secs(90)), Ok(()));
         assert_eq!(progress.complete(), Ok(()));
     }
@@ -935,22 +975,27 @@ mod tests {
     fn in_process_tests_require_zero_stages_and_complete_cleanup() {
         let mut progress = ready("evaluation");
         let mut next = start(2, 0, 1, "evaluation", Some(100));
-        next["strategy"] = json!("in_process");
+        set(&mut next, "strategy", json!("in_process"));
         for field in [
             "startup_timeout_ms",
             "cleanup_timeout_ms",
             "report_timeout_ms",
             "join_timeout_ms",
         ] {
-            next[field] = json!(0);
+            set(&mut next, field, json!(0));
         }
         ingest(&mut progress, next, 100).unwrap();
         assert_eq!(
             progress.check(Duration::from_millis(1_200)),
-            Err("invocation 1 exceeded its deadline; test=\"a test\"; mutation_ids=[1]".into())
+            Err(EXCEEDED.into())
         );
-        ingest(&mut progress, end(3, 20, 1, "ok", "complete"), 120).unwrap();
-        ingest(&mut progress, terminal(4, 30, "completed", 0), 130).unwrap();
+        fed(
+            &mut progress,
+            [
+                (end(3, 20, 1, "ok", "complete"), 120),
+                (terminal(4, 30, "completed", 0), 130),
+            ],
+        );
         assert_eq!(progress.complete(), Ok(()));
     }
 
@@ -1054,7 +1099,7 @@ mod tests {
     #[test]
     fn reference_tests_cannot_name_mutations() {
         let mut next = start(2, 0, 1, "reference", None);
-        next["mutation_ids"] = json!([1]);
+        set(&mut next, "mutation_ids", json!([1]));
         assert_eq!(
             ingest(&mut ready("reference"), next, 100),
             Err("reference test names mutations".into())
@@ -1084,7 +1129,7 @@ mod tests {
             terminal(2, 0, "completed", 0),
         ] {
             let mut unknown = next.clone();
-            unknown["extra"] = json!(1);
+            set(&mut unknown, "extra", json!(1));
             let error = ingest(&mut ready("evaluation"), unknown, 100).unwrap_err();
             assert!(error.contains("unknown field"), "{error}");
             let field = if next.get("invocation_id").is_some() {
@@ -1094,7 +1139,8 @@ mod tests {
             } else {
                 "status"
             };
-            let text = format!("{{\"{field}\":{},{}", next[field], &next.to_string()[1..]);
+            let rest = next.to_string().split_off(1);
+            let text = format!("{{\"{field}\":{},{rest}", next.get(field).unwrap());
             let error = ready("evaluation")
                 .ingest(&text, Duration::from_millis(100))
                 .unwrap_err();
@@ -1104,13 +1150,7 @@ mod tests {
 
     #[test]
     fn wire_rows_require_every_field_and_reject_nonnullable_nulls() {
-        for next in [
-            header(),
-            row("phase", 1, 0, json!({"phase":"evaluation"})),
-            start(2, 0, 1, "evaluation", None),
-            end(3, 0, 1, "ok", "complete"),
-            terminal(4, 0, "completed", 0),
-        ] {
+        for next in every_kind() {
             for field in next.as_object().unwrap().keys() {
                 let mut missing = next.clone();
                 missing.as_object_mut().unwrap().remove(field);
@@ -1120,13 +1160,14 @@ mod tests {
                     "{error}"
                 );
                 let mut null = next.clone();
-                null[field] = Value::Null;
+                set(&mut null, field, Value::Null);
                 assert_eq!(
                     Row::parse(&null.to_string()).is_ok(),
                     field == "execution_timeout_ms",
                     "nullable field {field}"
                 );
-                let text = format!("{{\"{field}\":{},{}", next[field], &next.to_string()[1..]);
+                let rest = next.to_string().split_off(1);
+                let text = format!("{{\"{field}\":{},{rest}", next.get(field).unwrap());
                 let error = Row::parse(&text).err().unwrap();
                 assert!(error.contains("duplicate field"), "{field}: {error}");
             }
@@ -1135,13 +1176,7 @@ mod tests {
 
     #[test]
     fn wire_rows_reject_fields_from_other_variants_including_present_nulls() {
-        let rows = [
-            header(),
-            row("phase", 1, 0, json!({"phase":"evaluation"})),
-            start(2, 0, 1, "evaluation", None),
-            end(3, 0, 1, "ok", "complete"),
-            terminal(4, 0, "completed", 0),
-        ];
+        let rows = every_kind();
         let mut fields = serde_json::Map::new();
         for next in &rows {
             fields.extend(next.as_object().unwrap().clone());
@@ -1152,13 +1187,13 @@ mod tests {
                     continue;
                 }
                 let mut extra = next.clone();
-                extra[field] = value.clone();
+                set(&mut extra, field, value.clone());
                 let error = Row::parse(&extra.to_string()).err().unwrap();
                 assert!(
                     error.contains(&format!("unknown field `{field}`")),
                     "{error}"
                 );
-                extra[field] = Value::Null;
+                set(&mut extra, field, Value::Null);
                 assert!(
                     Row::parse(&extra.to_string()).is_err(),
                     "unused null {field}"
@@ -1170,7 +1205,7 @@ mod tests {
     #[test]
     fn an_unknown_event_never_becomes_a_valid_progress_row() {
         let mut unknown = header();
-        unknown["event"] = json!("unknown-event");
+        set(&mut unknown, "event", json!("unknown-event"));
         assert_eq!(
             Row::parse(&unknown.to_string()).err().unwrap(),
             "unknown variant `unknown-event`"
@@ -1187,13 +1222,7 @@ mod tests {
             Row::parse(&positional.to_string()).err().unwrap(),
             "expected a progress object"
         );
-        for mut next in [
-            header(),
-            row("phase", 1, 0, json!({"phase":"evaluation"})),
-            start(2, 0, 1, "evaluation", None),
-            end(3, 0, 1, "ok", "complete"),
-            terminal(4, 0, "completed", 0),
-        ] {
+        for mut next in every_kind() {
             let event = next.as_object_mut().unwrap().remove("event").unwrap();
             let mut text = next.to_string();
             text.pop();
@@ -1208,19 +1237,7 @@ mod tests {
             let mut progress = ready(phase);
             ingest(&mut progress, start(2, 0, 1, phase, None), 100).unwrap();
             assert_eq!(progress.check(Duration::from_secs(1_000)), Ok(()));
-            ingest(
-                &mut progress,
-                end(3, 1_000_000, 1, "ok", "complete"),
-                1_000_100,
-            )
-            .unwrap();
-            ingest(
-                &mut progress,
-                terminal(4, 1_000_000, "completed", 0),
-                1_000_100,
-            )
-            .unwrap();
-            assert_eq!(progress.complete(), Ok(()));
+            finished(&mut progress, 3, 1_000_000, 1_000_100);
         }
     }
 
@@ -1233,49 +1250,34 @@ mod tests {
             60_000,
         )
         .unwrap();
-        assert_eq!(progress.check(Duration::from_millis(78_099)), Ok(()));
-        assert_eq!(
-            progress.check(Duration::from_millis(78_100)),
-            Err("invocation 1 exceeded its deadline; test=\"a test\"; mutation_ids=[1]".into())
-        );
+        due_at(&progress, 78_100);
     }
 
     #[test]
     fn anchor_refinement_only_shortens_existing_deadlines() {
         let mut progress = begun("evaluation", 0, 60_000);
-        ingest(
+        fed(
             &mut progress,
-            start(2, 0, 1, "evaluation", Some(60_000)),
-            60_000,
-        )
-        .unwrap();
-        ingest(
-            &mut progress,
-            start(3, 60_000, 2, "evaluation", Some(100)),
-            61_000,
-        )
-        .unwrap();
-        assert_eq!(progress.check(Duration::from_millis(78_999)), Ok(()));
-        assert_eq!(
-            progress.check(Duration::from_secs(79)),
-            Err("invocation 1 exceeded its deadline; test=\"a test\"; mutation_ids=[1]".into())
+            [
+                (start(2, 0, 1, "evaluation", Some(60_000)), 60_000),
+                (start(3, 60_000, 2, "evaluation", Some(100)), 61_000),
+            ],
         );
+        due_at(&progress, 79_000);
     }
 
     #[test]
     fn anchor_refinement_preserves_explicit_outer_budget_invocations() {
         let mut progress = begun("reference", 0, 1000);
-        ingest(&mut progress, start(2, 0, 1, "reference", None), 1000).unwrap();
-        ingest(
+        fed(
             &mut progress,
-            row("phase", 3, 1000, json!({"phase":"reference"})),
-            1000,
-        )
-        .unwrap();
+            [
+                (start(2, 0, 1, "reference", None), 1000),
+                (row("phase", 3, 1000, json!({"phase":"reference"})), 1000),
+            ],
+        );
         assert_eq!(progress.check(Duration::from_secs(10)), Ok(()));
-        ingest(&mut progress, end(4, 1000, 1, "ok", "complete"), 1000).unwrap();
-        ingest(&mut progress, terminal(5, 1000, "completed", 0), 1000).unwrap();
-        assert_eq!(progress.complete(), Ok(()));
+        finished(&mut progress, 4, 1000, 1000);
     }
 
     #[test]
@@ -1289,7 +1291,7 @@ mod tests {
             ("strategy", json!("unknown")),
         ] {
             let mut next = start(2, 0, 1, "evaluation", Some(100));
-            next[field] = value;
+            set(&mut next, field, value);
             let error = ingest(&mut ready("evaluation"), next, 100).unwrap_err();
             assert!(
                 error.contains("invalid") || error.contains("execution timeout"),

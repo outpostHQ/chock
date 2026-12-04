@@ -108,17 +108,17 @@ mod tests {
     #[cfg(unix)]
     fn two_paths_name_one_file_only_when_their_device_and_inode_match() {
         let dir = crate::testdir::tree("one-stream", &[("a", "one"), ("b", "one")]);
-        let (a, b, link, missing) = (
+        let (one, two, link, missing) = (
             dir.join("a"),
             dir.join("b"),
             dir.join("link"),
             dir.join("missing"),
         );
-        std::fs::hard_link(&a, &link).unwrap();
-        assert!(same_target(&a, &a));
-        assert!(same_target(&a, &link));
-        assert!(!same_target(&a, &b));
-        assert!(!same_target(&a, &missing));
+        std::fs::hard_link(&one, &link).unwrap();
+        assert!(same_target(&one, &one));
+        assert!(same_target(&one, &link));
+        assert!(!same_target(&one, &two));
+        assert!(!same_target(&one, &missing));
         assert!(!same_target(&missing, &missing));
     }
 }

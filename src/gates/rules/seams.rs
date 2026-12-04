@@ -11,20 +11,20 @@ use crate::gates::rules::{Aliases, leaves, line_of, production, segments};
 use crate::gates::text::phrases::globbed;
 use crate::project::config::Seam;
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// The `seams` gate: paths and crates that only some files or packages may use.
-pub const GATE: Gate = Gate {
-    name: "seams",
-    about: "a path or crate listed under `seams` is used outside the files or packages it names",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("seams-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "seams",
+    Group::OptIn,
+    Kind::Debt {
         inspect,
         unit: "use(s) past a seam",
     },
-};
+    "a path or crate listed under `seams` is used outside the files or packages it names",
+)
+.reading(Reads::cargo("seams-v1"));
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let (paths, crates) = split(&ctx.seams)?;
@@ -43,12 +43,7 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
 /// The seams split into paths and crates. An entry with neither or both, or with no reason, is
 /// refused rather than read as allowing everything.
 fn split(seams: &[Seam]) -> Result<(Vec<&Seam>, Vec<&Seam>), String> {
-    if seams.is_empty() {
-        return Err(format!(
-            "no seam is listed under `seams` in {}",
-            crate::project::config::FILE
-        ));
-    }
+    crate::gates::listed(seams, "seam", "seams")?;
     let mut paths = Vec::new();
     let mut crates = Vec::new();
     for seam in seams {
@@ -138,9 +133,9 @@ impl<'ast> Visit<'ast> for Paths {
 /// A finding for each use in a file its seam's `only` does not name.
 fn outside(shown: &str, uses: &BTreeSet<(usize, u32)>, seams: &[&Seam]) -> Vec<Finding> {
     uses.iter()
-        .filter(|(index, _)| !seams[*index].only.iter().any(|place| globbed(place, shown)))
-        .map(|(index, line)| {
-            let seam = seams[*index];
+        .filter_map(|(index, line)| Some((*seams.get(*index)?, line)))
+        .filter(|(seam, _)| !seam.only.iter().any(|place| globbed(place, shown)))
+        .map(|(seam, line)| {
             let path = seam.path.as_deref().unwrap_or_default();
             let told = format!(
                 "`{path}` is used outside {}: {}",
@@ -172,7 +167,8 @@ struct Package {
 /// dependency tree, found at its manifest. A package `only` names that is no member is refused.
 fn depending(metadata: &str, seams: &[&Seam]) -> Result<Vec<Finding>, String> {
     let (members, graph) = graph(metadata)?;
-    let names: BTreeSet<&str> = members.iter().map(|id| graph[id].name.as_str()).collect();
+    let known = || members.iter().filter_map(|id| graph.get_key_value(id));
+    let names: BTreeSet<&str> = known().map(|(_, package)| package.name.as_str()).collect();
     let mut found = Vec::new();
     for seam in seams {
         let krate = seam.krate.as_deref().unwrap_or_default();
@@ -181,8 +177,7 @@ fn depending(metadata: &str, seams: &[&Seam]) -> Result<Vec<Finding>, String> {
                 "the seam `{krate}` allows `{unknown}`, which is no package in this workspace"
             ));
         }
-        for member in &members {
-            let package = &graph[member];
+        for (member, package) in known() {
             if package.name == krate || seam.only.contains(&package.name) {
                 continue;
             }
@@ -205,8 +200,9 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
     let read: serde_json::Value = serde_json::from_str(metadata)
         .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))?;
     let unread = || "cargo metadata printed no resolved dependency graph".to_string();
-    let root = read["workspace_root"].as_str().ok_or_else(unread)?;
-    let nodes = read["resolve"]["nodes"].as_array().ok_or_else(unread)?;
+    let field = |pointer: &str| read.pointer(pointer).ok_or_else(unread);
+    let root = field("/workspace_root")?.as_str().ok_or_else(unread)?;
+    let nodes = field("/resolve/nodes")?.as_array().ok_or_else(unread)?;
     // A dependency is normal when one of its kinds is neither `dev` nor `build`.
     let normal_deps = |node: &serde_json::Value| -> Vec<String> {
         let deps = node["deps"].as_array().into_iter().flatten();
@@ -222,7 +218,7 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
         .filter_map(|node| Some((node["id"].as_str()?, normal_deps(node))))
         .collect();
     let mut graph = BTreeMap::new();
-    for package in read["packages"].as_array().ok_or_else(unread)? {
+    for package in field("/packages")?.as_array().ok_or_else(unread)? {
         let (Some(id), Some(name)) = (package["id"].as_str(), package["name"].as_str()) else {
             return Err(unread());
         };
@@ -237,7 +233,7 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
             },
         );
     }
-    let members: Vec<String> = read["workspace_members"]
+    let members: Vec<String> = field("/workspace_members")?
         .as_array()
         .ok_or_else(unread)?
         .iter()
@@ -305,10 +301,7 @@ mod tests {
     }
 
     fn hits(src: &str, seams: &[Seam]) -> Vec<String> {
-        found("src/lib.rs", src, seams)
-            .iter()
-            .map(Finding::render)
-            .collect()
+        Finding::rendered(&found("src/lib.rs", src, seams))
     }
 
     /// A dependency the graph does not hold is passed over, as is one back to the start.
@@ -457,7 +450,7 @@ mod tests {
     fn a_package_outside_a_crate_seam_that_holds_the_crate_is_found_at_its_manifest() {
         let found = depending(&metadata(), &[&cloud(&["store"])]).unwrap();
         assert_eq!(
-            found.iter().map(Finding::render).collect::<Vec<_>>(),
+            Finding::rendered(&found),
             [
                 "app/Cargo.toml: s3: `app` depends on `s3` through app → store → s3, outside \
                  `store`: one module talks to it",
@@ -507,7 +500,7 @@ mod tests {
         held.seams = vec![seam("iroh", &["src/net.rs"])];
         let debt = inspect(&held).unwrap().debt;
         assert_eq!(
-            debt.iter().map(Finding::render).collect::<Vec<_>>(),
+            Finding::rendered(&debt),
             ["src/lib.rs:2: iroh: `iroh` is used outside `src/net.rs`: one module talks to it"]
         );
         held.seams = Vec::new();

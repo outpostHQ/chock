@@ -150,14 +150,10 @@ impl Reader<'_> {
 
     /// Whether a comment to the end of the line starts at this place.
     fn line_comment(&self) -> bool {
-        let rest = self.rest();
-        match self.lang {
-            Lang::Python => rest.starts_with(b"#"),
-            Lang::Php => {
-                rest.starts_with(b"//") || (rest.starts_with(b"#") && !rest.starts_with(b"#["))
-            }
-            _ => rest.starts_with(b"//"),
-        }
+        let (rest, lang) = (self.rest(), self.lang);
+        let hash = rest.starts_with(b"#") && !(lang == Lang::Php && rest.starts_with(b"#["));
+        let slashes = rest.starts_with(b"//") && lang != Lang::Python;
+        (matches!(lang, Lang::Python | Lang::Php) && hash) || slashes
     }
 
     /// Where the block comment at this place ends: Rust, F# and Dart put one in another.
@@ -178,12 +174,17 @@ impl Reader<'_> {
         let (lead, rest) = (self.lead(), self.rest());
         let opened = self.at.saturating_add(lead);
         let char_opens = rest.get(lead) == Some(&b'\'');
-        match self.lang {
-            Lang::Rust if self.is_raw() => raw_end(self.bytes, opened),
-            Lang::Rust | Lang::FSharp if char_opens => char_end(self.bytes, opened),
-            Lang::Php if rest.starts_with(b"<<<") => here_end(self.bytes, self.at),
-            Lang::Js if rest.starts_with(b"/") => self.pattern_end(),
-            _ => self.quoted_end(opened),
+        let lang = self.lang;
+        if lang == Lang::Rust && self.is_raw() {
+            raw_end(self.bytes, opened)
+        } else if matches!(lang, Lang::Rust | Lang::FSharp) && char_opens {
+            char_end(self.bytes, opened)
+        } else if lang == Lang::Php && rest.starts_with(b"<<<") {
+            here_end(self.bytes, self.at)
+        } else if lang == Lang::Js && rest.starts_with(b"/") {
+            self.pattern_end()
+        } else {
+            self.quoted_end(opened)
         }
     }
 
@@ -204,7 +205,7 @@ impl Reader<'_> {
         match self.lang {
             Lang::Rust | Lang::Dart => letters.contains(&b'r'),
             Lang::CSharp | Lang::FSharp => letters.contains(&b'@'),
-            _ => false,
+            Lang::C | Lang::Go | Lang::Js | Lang::Php | Lang::Python => false,
         }
     }
 
@@ -253,7 +254,9 @@ fn block_marks(lang: Lang, rest: &[u8]) -> Option<(&'static [u8], &'static [u8])
         Lang::Python => None,
         Lang::FSharp if rest.starts_with(b"(*)") => None,
         Lang::FSharp => Some((b"(*", b"*)")),
-        _ => Some((b"/*", b"*/")),
+        Lang::C | Lang::CSharp | Lang::Dart | Lang::Go | Lang::Js | Lang::Php | Lang::Rust => {
+            Some((b"/*", b"*/"))
+        }
     }
 }
 

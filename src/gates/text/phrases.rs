@@ -2,28 +2,23 @@
 
 use crate::project::config::Forbidden;
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// The `phrases` gate: forbidden phrases that a project lists, found in its source.
-pub const GATE: Gate = Gate {
-    name: "phrases",
-    about: "a phrase the project lists under `forbidden` appears in its source",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("phrases-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "phrases",
+    Group::OptIn,
+    Kind::Debt {
         inspect,
         unit: "forbidden phrase(s)",
     },
-};
+    "a phrase the project lists under `forbidden` appears in its source",
+)
+.reading(Reads::tree("phrases-v1"));
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
-    if ctx.forbidden.is_empty() {
-        return Err(format!(
-            "no phrase is listed under `forbidden` in {}",
-            crate::project::config::FILE
-        ));
-    }
+    crate::gates::listed(&ctx.forbidden, "phrase", "forbidden")?;
     if ctx
         .forbidden
         .iter()
@@ -58,7 +53,7 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
 #[must_use]
 pub fn found(path: &str, src: &str, forbidden: &[Forbidden]) -> Vec<Finding> {
     let mut hits = Vec::new();
-    for (index, line) in src.lines().enumerate() {
+    for (number, line) in (1..).zip(src.lines()) {
         let lower = line.to_lowercase();
         for phrase in forbidden
             .iter()
@@ -70,7 +65,7 @@ pub fn found(path: &str, src: &str, forbidden: &[Forbidden]) -> Vec<Finding> {
                 Counts::Anywhere
             };
             if mentions(&lower, &phrase.text.to_lowercase(), counts) {
-                let at = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                let at = u32::try_from(number).unwrap_or(u32::MAX);
                 hits.push(Finding::at(path, &phrase.why).item(&phrase.text).line(at));
             }
         }
@@ -92,8 +87,11 @@ enum Counts {
 fn mentions(line: &str, phrase: &str, counts: Counts) -> bool {
     let joins = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
     line.match_indices(phrase).any(|(at, _)| {
-        let before = line[..at].chars().next_back();
-        let after = line[at + phrase.len()..].chars().next();
+        let (head, tail) = line.split_at_checked(at).unwrap_or_default();
+        let before = head.chars().next_back();
+        let after = tail
+            .get(phrase.len()..)
+            .and_then(|rest| rest.chars().next());
         counts == Counts::Anywhere
             || !(before.is_some_and(|c| joins(c) || c == '.') || after.is_some_and(joins))
     })
@@ -131,7 +129,8 @@ fn segments(pattern: &[String], path: &[String]) -> bool {
         return path.is_empty();
     };
     if first == "**" {
-        return (0..=path.len()).any(|skip| segments(rest, &path[skip..]));
+        let mut tails = (0..=path.len()).filter_map(|skip| path.get(skip..));
+        return tails.any(|tail| segments(rest, tail));
     }
     path.split_first()
         .is_some_and(|(name, left)| segment(first, name) && segments(rest, left))
@@ -148,11 +147,11 @@ fn segment(pattern: &str, name: &str) -> bool {
     } else {
         Wildcard::Any
     };
-    let tail = &wild[1..];
+    let tail = wild.get(1..).unwrap_or_default();
     name.strip_prefix(head).is_some_and(|rest| {
         starts(rest, card)
             .into_iter()
-            .any(|at| segment(tail, &rest[at..]))
+            .any(|after| segment(tail, after))
     })
 }
 
@@ -165,18 +164,17 @@ enum Wildcard {
     Any,
 }
 
-/// Where the rest of a name can go on after a wildcard: after its first character for `?`, and at
-/// each character and at the end for `*`.
-fn starts(rest: &str, card: Wildcard) -> Vec<usize> {
-    let at: Vec<usize> = rest
-        .char_indices()
-        .map(|(at, _)| at)
-        .chain([rest.len()])
-        .collect();
+/// What the rest of a name can go on with after a wildcard: the text after its first character
+/// for `?`, and the text from each character and the empty end for `*`.
+fn starts(rest: &str, card: Wildcard) -> Vec<&str> {
+    let tails = std::iter::successors(Some(rest), |tail| {
+        let mut chars = tail.chars();
+        chars.next().map(|_| chars.as_str())
+    });
     if card == Wildcard::One {
-        at.into_iter().skip(1).take(1).collect()
+        tails.skip(1).take(1).collect()
     } else {
-        at
+        tails.collect()
     }
 }
 
@@ -221,13 +219,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(1), Some(2), Some(3), Some(12)]
         );
-        assert_eq!(
-            found("src/lib.rs", "// shims\n", &[refused("shim", "no")])
-                .iter()
-                .map(Finding::render)
-                .collect::<Vec<_>>(),
-            ["src/lib.rs:1: shim: no"]
-        );
+        let shims = found("src/lib.rs", "// shims\n", &[refused("shim", "no")]);
+        assert_eq!(Finding::rendered(&shims), ["src/lib.rs:1: shim: no"]);
     }
 
     #[test]
@@ -254,6 +247,14 @@ mod tests {
         ] {
             assert_eq!(globbed(pattern, path), holds, "{pattern} against {path}");
         }
+        assert!(
+            segments(&["a".into(), "**".into()], &["a".into()]),
+            "`**` stands for none too"
+        );
+        assert!(
+            !mentions("see .dvc", "dvc", Counts::AsWord)
+                && mentions("see .dvc", "dvc", Counts::Anywhere)
+        );
         let listed = [
             Forbidden {
                 except: vec!["**/vcs/**".to_string()],
@@ -282,8 +283,7 @@ mod tests {
     }
 
     fn debt_in(dir: &std::path::Path) -> Vec<String> {
-        let found = inspect(&shimmed(dir)).unwrap();
-        found.debt.iter().map(Finding::render).collect()
+        Finding::rendered(&inspect(&shimmed(dir)).unwrap().debt)
     }
 
     #[test]
@@ -294,10 +294,7 @@ mod tests {
         ];
         let src = "fn f() {}\n// Kept For Compatibility with v1\n// see §3.2\n";
         assert_eq!(
-            found("src/lib.rs", src, &listed)
-                .iter()
-                .map(Finding::render)
-                .collect::<Vec<_>>(),
+            Finding::rendered(&found("src/lib.rs", src, &listed)),
             [
                 "src/lib.rs:2: for compatibility: say what it does instead",
                 "src/lib.rs:3: §: cite the file, not a plan section",

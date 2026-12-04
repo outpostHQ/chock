@@ -1,5 +1,5 @@
-//! The imports of a file. Two files that need the same modules have the same imports, and no change
-//! to the code removes either list, so imports are no copy.
+//! The imports of a file, and a one-line Rust attribute that skips a test. Two files that need the
+//! same modules have the same imports, two tests skipped alike have the same mark: neither is a copy.
 
 use std::mem::replace;
 
@@ -16,6 +16,11 @@ const PUBLIC: u64 = hash(b"pub");
 const HASH: u64 = hash(b"#");
 const IMPORT: u64 = hash(b"import");
 const NAMESPACE: u64 = hash(b"namespace");
+const BRACKET: u64 = hash(b"[");
+const SHUT: u64 = hash(b"]");
+const IGNORE: u64 = hash(b"ignore");
+
+const CFG_ATTR: u64 = hash(b"cfg_attr");
 
 /// Most tokens one import can hold; a word that opens more than that opened something else.
 const LONGEST: usize = 400;
@@ -32,7 +37,10 @@ const OPENS: [(Lang, &[u64]); 9] = [
         &[IMPORT, hash(b"export"), hash(b"part"), hash(b"library")],
     ),
     (Lang::Php, &[USE, NAMESPACE, hash(b"require_once")]),
-    (Lang::FSharp, &[hash(b"open"), hash(b"module"), NAMESPACE]),
+    (
+        Lang::FSharp,
+        &[hash(b"open"), hash(b"module"), NAMESPACE, hash(b"nowarn")],
+    ),
     (Lang::C, &[hash(b"include")]),
 ];
 
@@ -54,23 +62,43 @@ pub(super) fn kept(tokens: &[Token], lang: Lang) -> Vec<bool> {
     kept
 }
 
-/// Whether a word opens an import in a language.
-fn opens(lang: Lang, word: u64) -> bool {
-    OPENS
-        .iter()
-        .any(|(of, words)| *of == lang && words.contains(&word))
-}
-
 /// Where the import that starts at `at` ends, if one does.
 fn end(tokens: &[Token], at: usize, lang: Lang) -> Option<usize> {
+    if lang == Lang::Rust
+        && let Some(stop) = skips(tokens.get(at..)?)
+    {
+        return Some(at.saturating_add(stop));
+    }
     let first = tokens.get(at)?.text;
-    let leads = first == PUBLIC || (lang == Lang::C && first == HASH);
+    let leads = first == PUBLIC || (matches!(lang, Lang::C | Lang::FSharp) && first == HASH);
     let head = at.saturating_add(usize::from(leads));
     let word = tokens.get(head)?;
-    (opens(lang, word.text) && (lang != Lang::C || leads)).then_some(())?;
+    let opens = |(of, words): &(Lang, &[u64])| *of == lang && words.contains(&word.text);
+    (OPENS.iter().any(opens) && (lang != Lang::C || leads)).then_some(())?;
     let after = head.saturating_add(1);
     let size = size(tokens.get(after..).unwrap_or_default(), word, lang)?;
     Some(after.saturating_add(size))
+}
+
+/// How many tokens an attribute at the start of `rest` has, if it skips a test on one line: `#[ignore]`
+/// or `#[cfg_attr(miri, ignore = "why")]`. A longer condition is code that can repeat.
+fn skips(rest: &[Token]) -> Option<usize> {
+    (rest.first()?.text == HASH && rest.get(1)?.text == BRACKET).then_some(())?;
+    let mut depth = 0_usize;
+    let closes = |token: &Token| {
+        depth = depth.saturating_add(usize::from(token.text == BRACKET));
+        depth = depth.saturating_sub(usize::from(token.text == SHUT));
+        token.text == SHUT && depth == 0
+    };
+    let shut = rest.iter().take(LONGEST).position(closes)?;
+    let inside = rest.get(2..shut)?;
+    let path = inside
+        .iter()
+        .take_while(|token| [OPEN, EQUALS].iter().all(|stop| token.text != *stop));
+    let last = path.last()?.text;
+    let ignores = last == CFG_ATTR && inside.iter().any(|token| token.text == IGNORE);
+    let one_line = rest.get(shut)?.line == rest.first()?.line;
+    ((last == IGNORE || ignores) && one_line).then_some(shut.saturating_add(1))
 }
 
 /// How many tokens after its first word an import has.
@@ -138,7 +166,7 @@ mod tests {
 
     /// What stays of some code, as text.
     fn rest(lang: Lang, source: &str) -> String {
-        let said = |token: &Token| &source[token.at..token.at + token.size];
+        let said = |token: &Token| source.get(token.at..).unwrap().get(..token.size).unwrap();
         let kept = tokens(source, lang);
         kept.iter().map(said).collect::<Vec<_>>().join(" ")
     }
@@ -162,12 +190,28 @@ mod tests {
             (Lang::Php, "<?\nnamespace A;\nuse A\\{B, C};\nx"),
             (Lang::Php, "<?\nrequire_once 'd';\nx"),
             (Lang::FSharp, "module A\nnamespace B\nopen C.D\nx"),
+            (Lang::FSharp, "open C\n#nowarn \"10001\"\nx"),
             (Lang::C, "#include <a.h>\n#include \"b.h\"\nx"),
+            (Lang::Rust, "#[cfg_attr(miri, ignore = \"a [b]\")]\nx"),
+            (Lang::Rust, "#[ignore]\n#[ignore = \"slow\"]\nx"),
         ] {
             assert_eq!(rest(lang, source), "x", "{lang:?} {source}");
         }
         let around = rest(Lang::Rust, "x\nuse a;\ny\nuse b;\nz");
         assert_eq!(around, "x y z", "the code around imports stays");
+        let after = rest(
+            Lang::Rust,
+            "#[derive(A)] struct B;\n#[test]\n#[ignore]\nfn c() {}",
+        );
+        assert_eq!(
+            after, "# [ derive ( A ) ] struct B ; # [ test ] fn c ( ) { }",
+            "an attribute that says how to build or what runs stays"
+        );
+        let long = rest(Lang::Rust, "#[cfg_attr(\n    any(a, b),\n    ignore\n)]\nx");
+        assert_eq!(
+            long, "# [ cfg_attr ( any ( a , b ) , ignore ) ] x",
+            "a skip over lines is a condition that can repeat"
+        );
     }
 
     #[test]
@@ -185,6 +229,11 @@ mod tests {
             (Lang::Rust, "x ; use a ;"),
             (Lang::Rust, "pub fn a ( ) ;"),
             (Lang::Rust, "use a"),
+            (Lang::Rust, "# [ cfg ( test ) ]"),
+            (Lang::Rust, "# [ cfg_attr ( test , derive ( A ) ) ]"),
+            (Lang::Rust, "# [ test_case ( 1 ) ]"),
+            (Lang::Rust, "# [ test ]"),
+            (Lang::Rust, "x # [ test ]"),
             (Lang::Js, "import ( 'a' )"),
             (Lang::Js, "export const a = 'b' ;"),
             (Lang::Js, "export function a ( ) { }"),

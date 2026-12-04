@@ -8,18 +8,16 @@ use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// Counts shellcheck's findings in each tracked shell script, per file and check.
-pub const GATE: Gate = Gate {
-    name: "shellcheck",
-    about: "what shellcheck says about each shell script the repository tracks, per file and check",
+pub const GATE: Gate = Gate::new(
+    "shellcheck",
+    Group::OptIn,
     // shellcheck is no crate, so `chock init --global` cannot install it for CI.
-    group: Group::OptIn,
-    builds: false,
-    reads: None,
-    kind: Kind::Debt {
+    Kind::Debt {
         inspect,
         unit: "shellcheck finding(s)",
     },
-};
+    "what shellcheck says about each shell script the repository tracks, per file and check",
+);
 
 /// The shells shellcheck reads; a script for any other is not its to judge.
 const SHELLS: [&str; 5] = ["sh", "bash", "dash", "ksh", "busybox"];
@@ -212,8 +210,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_repository_with_no_script_is_no_count() {
         let dir = crate::testdir::repo("shellcheck-none", &[("src/lib.rs", "")]);
-        let baseline = crate::run::baseline::Baseline::empty("0.1.0");
-        let mut ctx = Ctx::for_root(dir.to_path_buf(), baseline);
+        let mut ctx = Ctx::at(&dir);
         ctx.vcs = Some(crate::project::vcs::Kind::Git);
         let said = inspect(&ctx).err().unwrap_or_default();
         assert!(said.contains("tracks no shell script"), "{said}");

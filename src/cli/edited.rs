@@ -108,6 +108,7 @@ mod tests {
     #[test]
     fn a_hook_reads_the_file_to_check_from_stdin_or_cannot_run() {
         let unread = &mut crate::testdir::Refusing::with(std::io::ErrorKind::InvalidData);
+        assert_eq!(named(&[], &mut "".as_bytes()), Err(ExitCode::from(2)));
         assert_eq!(named(&["--hook"], unread), Err(ExitCode::from(2)));
         assert_eq!(
             named(&["--hook"], &mut "{}".as_bytes()),
@@ -144,7 +145,8 @@ mod tests {
         let read: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(code, ExitCode::from(1));
         assert_eq!(
-            read["gates"][0]["findings"][0]["file"], "src/a.rs",
+            read.pointer("/gates/0/findings/0/file").unwrap(),
+            "src/a.rs",
             "{json}"
         );
     }

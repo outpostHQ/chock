@@ -97,42 +97,49 @@ pub fn render_decisions(rows: &[(&str, Decision)]) -> String {
     out
 }
 
-/// The opt-in gates on one line: each is still named, and all are off for the one reason.
-fn opt_in(rows: &[(&str, Decision)]) -> String {
-    let names: Vec<&str> = rows
-        .iter()
-        .filter(|(_, decision)| *decision == Decision::AskedFor)
-        .map(|(name, _)| *name)
-        .collect();
+/// What `say` makes of the name of each row whose decision `keep` holds for, or nothing when
+/// there is none.
+fn naming(
+    rows: &[(&str, Decision)],
+    keep: impl Fn(&Decision) -> bool,
+    say: impl FnOnce(&[&str]) -> String,
+) -> String {
+    let kept = rows.iter().filter(|(_, decision)| keep(decision));
+    let names: Vec<&str> = kept.map(|(name, _)| *name).collect();
     if names.is_empty() {
         return String::new();
     }
-    format!(
-        "  {:<9} {}, each slow or in need of its own tool: {}. `chock enable GATE` switches one on.\n",
-        Decision::AskedFor.label(),
-        crate::run::report::plural(names.len(), "opt-in gate"),
-        names.join(", ")
+    say(&names)
+}
+
+/// The opt-in gates on one line: each is still named, and all are off for the one reason.
+fn opt_in(rows: &[(&str, Decision)]) -> String {
+    naming(
+        rows,
+        |decision| *decision == Decision::AskedFor,
+        |names| {
+            format!(
+                "  {:<9} {}, each slow or in need of its own tool: {}. `chock enable GATE` switches one on.\n",
+                Decision::AskedFor.label(),
+                crate::run::report::plural(names.len(), "opt-in gate"),
+                names.join(", ")
+            )
+        },
     )
 }
 
 /// The note naming gates that are on but failing or unmeasured, or nothing.
 fn attention(rows: &[(&str, Decision)]) -> String {
-    let blocked: Vec<&str> = rows
-        .iter()
-        .filter(|(_, decision)| {
-            matches!(decision, Decision::Failing(_) | Decision::Unmeasurable(_))
-        })
-        .map(|(name, _)| *name)
-        .collect();
-    if blocked.is_empty() {
-        return String::new();
-    }
-    format!(
-        "On does not mean passed. These gates stay on and need attention: {}. \
+    let blocked =
+        |decision: &Decision| matches!(decision, Decision::Failing(_) | Decision::Unmeasurable(_));
+    naming(rows, blocked, |names| {
+        format!(
+            "On does not mean passed. These gates stay on and need attention: {}. \
          `chock run {}` shows what each one needs.\n",
-        blocked.join(", "),
-        blocked.join(" ")
-    )
+            names.join(", "),
+            names.join(" ")
+        )
+    })
 }
 
 /// The config `init` saves: every check its decision enables, and each `Found` one recorded as
@@ -228,12 +235,16 @@ mod tests {
         assert!(!Decision::Reports.enables());
     }
 
-    #[test]
-    fn a_missing_tool_cannot_remove_any_core_check_from_the_saved_selection() {
-        for gate in gates::registry()
+    /// Each registered gate of the core group.
+    fn core_gates() -> impl Iterator<Item = &'static crate::run::Gate> {
+        gates::registry()
             .iter()
             .filter(|gate| gate.group == Group::Gates)
-        {
+    }
+
+    #[test]
+    fn a_missing_tool_cannot_remove_any_core_check_from_the_saved_selection() {
+        for gate in core_gates() {
             let rerun = run::rerun(gate.name);
             let report =
                 crate::run::report::GateReport::cannot_run(gate.name, &rerun, "tool missing");
@@ -254,10 +265,7 @@ mod tests {
 
     #[test]
     fn a_failing_core_check_keeps_its_findings_and_remains_enabled() {
-        for gate in gates::registry()
-            .iter()
-            .filter(|gate| gate.group == Group::Gates)
-        {
+        for gate in core_gates() {
             let mut report = crate::run::report::GateReport::new(
                 gate.name,
                 Verdict::Tripped,
@@ -361,15 +369,15 @@ mod tests {
 
     #[test]
     fn init_holds_each_gate_with_a_number_for_each_file_to_zero_where_a_change_touches() {
-        let on = |why: &str| Decision::On(why.to_string());
+        let switched_on = |why: &str| Decision::On(why.to_string());
         let rows = [
-            ("nesting", on("ratchet: 2 items today")),
-            ("phrases", on("ratchet: 0 findings today")),
+            ("nesting", switched_on("ratchet: 2 items today")),
+            ("phrases", switched_on("ratchet: 0 findings today")),
             // Keyed by crate name, counted by machine, and kept for the whole project.
-            ("dupdeps", on("ratchet: 1 item today")),
-            ("coverage", on("a ratchet")),
-            ("binsize", on("a ratchet")),
-            ("lint", on("already green")),
+            ("dupdeps", switched_on("ratchet: 1 item today")),
+            ("coverage", switched_on("a ratchet")),
+            ("binsize", switched_on("a ratchet")),
+            ("lint", switched_on("already green")),
             ("slop", Decision::Found("3 findings".to_string())),
         ];
         let (config, report) = decided(&rows, Tracked::InRepository, None);
@@ -384,25 +392,30 @@ mod tests {
         assert_eq!(report, format!("{}{note}", render_decisions(&rows)));
     }
 
+    /// A tree no repository holds gets no list of gates held where touched, and a project with
+    /// no gate to hold there gets no empty list.
     #[test]
-    fn a_tree_no_repository_holds_gets_no_list_of_gates_held_where_touched() {
-        let rows = [(
+    fn no_list_of_gates_held_where_touched_is_saved_where_none_can_be_held() {
+        let argv = ["./coverage.sh".to_string()];
+        let ratchet = [(
             "nesting",
             Decision::On("ratchet: 2 items today".to_string()),
         )];
-        let argv = ["./coverage.sh".to_string()];
-        let (config, report) = decided(&rows, Tracked::Untracked, Some(&argv));
-        assert_eq!(config.clean_when_touched, None);
-        assert_eq!(config.coverage, Some(argv.to_vec()));
-        assert_eq!(report, render_decisions(&rows));
-    }
-
-    #[test]
-    fn a_project_with_no_gate_to_hold_where_touched_gets_no_empty_list() {
-        let rows = [("lint", Decision::On("already green".to_string()))];
-        let (config, report) = decided(&rows, Tracked::InRepository, None);
-        assert_eq!(config.clean_when_touched, None);
-        assert_eq!(report, render_decisions(&rows));
+        let green = [("lint", Decision::On("already green".to_string()))];
+        for (rows, tracked, coverage, why) in [
+            (
+                &ratchet,
+                Tracked::Untracked,
+                Some(&argv[..]),
+                "no repository",
+            ),
+            (&green, Tracked::InRepository, None, "no gate to hold"),
+        ] {
+            let (config, report) = decided(rows, tracked, coverage);
+            assert_eq!(config.clean_when_touched, None, "{why}");
+            assert_eq!(config.coverage, coverage.map(<[String]>::to_vec), "{why}");
+            assert_eq!(report, render_decisions(rows), "{why}");
+        }
     }
 
     #[test]

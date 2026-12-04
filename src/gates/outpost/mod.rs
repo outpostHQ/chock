@@ -191,12 +191,16 @@ pub struct Unread {
 /// What Outpost says of a file this machine does not build, such as a module for another system.
 const NOT_BUILT: &str = "the index holds no such file";
 
+/// How Outpost ends the reason for files that a nested workspace's index reads instead.
+const ANSWERED_ELSEWHERE: &str = "answers its files";
+
 /// Whether the graph answers for the Rust this machine builds.
 /// # Errors
 /// Outpost read none of some Rust files for a reason of its own, so a zero would say nothing.
 pub fn answered(unread: &[Unread]) -> Result<(), String> {
+    let elsewhere = |why: &str| why == NOT_BUILT || why.ends_with(ANSWERED_ELSEWHERE);
     let stops =
-        |unread: &&Unread| unread.language.as_deref() == Some("rust") && unread.why != NOT_BUILT;
+        |unread: &&Unread| unread.language.as_deref() == Some("rust") && !elsewhere(&unread.why);
     unread.iter().find(stops).map_or(Ok(()), |unread| {
         let (files, why) = (unread.files, &unread.why);
         Err(format!(
@@ -325,6 +329,18 @@ pub fn checked(out: &exec::Output) -> Result<Check, String> {
     Ok(read)
 }
 
+/// The check Outpost printed as `json`, for a test.
+#[cfg(test)]
+pub(crate) fn checked_from(json: &str) -> Check {
+    checked(&exec::Output::of(Some(0), json, "")).unwrap()
+}
+
+/// A tree where no line is test code, for a test.
+#[cfg(test)]
+pub(crate) fn untested(_: &str, _: usize) -> bool {
+    false
+}
+
 /// The error a gate gives when Outpost read no files, which is not the same as a clean tree.
 pub fn nothing_read(what: &str) -> String {
     format!("outpost read no files, so no {what} ran")
@@ -377,6 +393,10 @@ mod tests {
             "outpost could not read 105 Rust file(s): `cargo metadata` failed: no such package"
         );
         assert_eq!(unread("\"rust\"", NOT_BUILT), Ok(()));
+        // A nested workspace's own index reads the member that the outer one names.
+        let nested = "a/b/Cargo.toml is a member of Cargo.toml, but the index of a/Cargo.toml, read \
+                      later, holds it as a dependency only and answers its files";
+        assert_eq!(unread("\"rust\"", nested), Ok(()));
         assert_eq!(unread("\"python\"", why), Ok(()));
         assert_eq!(unread("null", "no analyzer reads this language"), Ok(()));
         assert_eq!(answered(&[]), Ok(()));
@@ -415,7 +435,7 @@ mod tests {
         let finding = |line: &str| -> Finding {
             serde_json::from_str(&format!(r#"{{"file": "a.rs"{line}}}"#)).unwrap()
         };
-        let at = |found: &Finding| {
+        let placed = |found: &Finding| {
             let seen = std::cell::RefCell::new(Vec::new());
             let said = found.in_tests(&|file, line| {
                 seen.borrow_mut().push((file.to_string(), line));
@@ -424,9 +444,9 @@ mod tests {
             (said, seen.into_inner())
         };
         let place = |line: usize| vec![("a.rs".to_string(), line)];
-        assert_eq!(at(&finding(", \"line\": 7")), (true, place(7)));
-        assert_eq!(at(&finding(", \"line\": 8")), (false, place(8)));
-        assert_eq!(at(&finding("")), (false, place(0)));
+        assert_eq!(placed(&finding(", \"line\": 7")), (true, place(7)));
+        assert_eq!(placed(&finding(", \"line\": 8")), (false, place(8)));
+        assert_eq!(placed(&finding("")), (false, place(0)));
     }
 
     /// A `note` finding is advisory and names no site either.
@@ -466,27 +486,30 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_chock_knows_is_read() {
-        let got: Counted = read(&said(r#"{"files":51}"#, 0), "measure").unwrap();
-        assert_eq!(got, Counted { files: 51 });
+    fn a_shape_chock_knows_is_read_whatever_the_command_exited_with() {
+        for code in [0, 1] {
+            let got: Counted = read(&said(r#"{"files":51}"#, code), "measure").unwrap();
+            assert_eq!(got, Counted { files: 51 }, "{code}");
+        }
     }
 
-    #[test]
-    fn output_that_reads_is_an_answer_whatever_the_command_exited_with() {
-        let got: Counted = read(&said(r#"{"files":51}"#, 1), "measure").unwrap();
-        assert_eq!(got, Counted { files: 51 });
-    }
-
-    #[test]
-    fn nothing_readable_and_a_non_zero_code_is_still_the_command_failing() {
-        let err = read::<Counted>(&said("", 2), "measure").unwrap_err();
-        assert_eq!(err, "outpost could not measure this tree: not a repository");
-    }
-
+    /// Nothing readable and a non-zero code is still the command failing, with the reason it gave.
     #[test]
     fn a_command_that_failed_carries_the_reason_it_gave() {
-        let err = read::<Counted>(&said("", 1), "scan").unwrap_err();
-        assert_eq!(err, "outpost could not scan this tree: not a repository");
+        for (code, verb, said_as) in [
+            (
+                2,
+                "measure",
+                "outpost could not measure this tree: not a repository",
+            ),
+            (
+                1,
+                "scan",
+                "outpost could not scan this tree: not a repository",
+            ),
+        ] {
+            assert_eq!(read::<Counted>(&said("", code), verb).unwrap_err(), said_as);
+        }
     }
 
     #[test]

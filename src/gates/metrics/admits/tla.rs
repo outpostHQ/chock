@@ -14,13 +14,14 @@ pub(crate) fn uncommented(text: &str) -> String {
     {
         let (kept, comment) = rest.split_at(at);
         out.push_str(kept);
-        let (close, skip) = if comment.starts_with("\\*") {
-            ("\n", 0)
+        // How many bytes the marks take: the opening one, and a closing `*)` that is blanked too.
+        let (close, marks) = if comment.starts_with("\\*") {
+            ("\n", 2)
         } else {
-            ("*)", 2)
+            ("*)", 4)
         };
         let body = comment.get(2..).unwrap_or_default();
-        let end = body.find(close).map_or(comment.len(), |end| 2 + end + skip);
+        let end = (body.find(close)).map_or(comment.len(), |end| end.saturating_add(marks));
         let (blanked, after) = comment.split_at(end);
         out.extend(blanked.chars().map(|c| if c == '\n' { c } else { ' ' }));
         rest = after;
@@ -49,14 +50,14 @@ impl Unit {
 #[must_use]
 pub(crate) fn units(text: &str) -> Vec<Unit> {
     let mut found: Vec<Unit> = Vec::new();
-    for (at, line) in text.lines().enumerate() {
+    for (number, line) in (1..).zip(text.lines()) {
         match found.last_mut() {
             Some(unit) if !line.starts_with(|c: char| !c.is_whitespace()) => {
                 unit.text.push('\n');
                 unit.text.push_str(line);
             }
             _ if line.starts_with(|c: char| !c.is_whitespace()) => found.push(Unit {
-                line: at + 1,
+                line: number,
                 text: line.to_string(),
             }),
             _ => {}
@@ -98,7 +99,7 @@ mod tests {
             text: text.to_string(),
         };
         assert_eq!(found, [unit(2, "A == 1\n  /\\ 2\n"), unit(5, "B == 3")]);
-        assert_eq!(found[0].first(), "A");
+        assert_eq!(found.first().unwrap().first(), "A");
         assert_eq!(unit(1, "---- MODULE M ----").first(), "MODULE");
         assert_eq!(unit(1, "").first(), "");
         assert_eq!(words("x_1 \\in S'").collect::<Vec<_>>(), ["x_1", "in", "S"]);

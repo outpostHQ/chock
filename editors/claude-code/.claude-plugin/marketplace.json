@@ -1,0 +1,14 @@
+{
+  "name": "chock",
+  "owner": {
+    "name": "chock"
+  },
+  "description": "The chock language server for Claude Code",
+  "plugins": [
+    {
+      "name": "chock-lsp",
+      "source": "./chock-lsp",
+      "description": "chock's copy warnings and rust-analyzer as one language server for Rust"
+    }
+  ]
+}

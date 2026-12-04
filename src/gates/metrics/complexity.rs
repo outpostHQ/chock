@@ -10,6 +10,7 @@ use syn::{Attribute, BinOp, Block, Expr, ExprBinary, ExprIf, Signature, Stmt};
 use crate::project;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// Score past which a function is hard to follow; splitting it into helpers only hides the number.
@@ -23,18 +24,17 @@ pub(crate) fn skipped(name: &str) -> bool {
 }
 
 /// The `complexity` gate: the cognitive complexity score of each function.
-pub const GATE: Gate = Gate {
-    name: "complexity",
-    about: "no function is harder to follow than the baseline records",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("complexity-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "complexity",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "cognitive",
     },
-};
+    "no function is harder to follow than the baseline records",
+)
+.reading(Reads::tree("complexity-v1"));
 
 /// One function and its score. `line` is for navigation and stays out of the baseline key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,12 +74,7 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
         let source = std::fs::read_to_string(&path).map_err(|e| format!("reading {shown}: {e}"))?;
         let scored = match functions(&source, &shown) {
             Ok(found) => found,
-            Err(_)
-                if !project::is_crate_code(&shown, &crates)
-                    || project::only_included(&ctx.root, &shown) =>
-            {
-                continue;
-            }
+            Err(_) if !super::prodlines::compiled_whole(&ctx.root, &shown, &crates) => continue,
             Err(why) => return Err(format!("{shown}:{why}")),
         };
         keep_over_bar(scored, &mut series, &mut details);
@@ -293,7 +288,7 @@ fn scorer(found: &Body<'_>) -> Scorer {
 fn score(found: &Body<'_>) -> u32 {
     let mut scorer = scorer(found);
     scorer.visit_block(found.body);
-    scorer.score + u32::from(scorer.recursive)
+    scorer.score.saturating_add(u32::from(scorer.recursive))
 }
 
 /// The top-level statement that adds the most, the first of equals; `None` where none adds any.
@@ -324,7 +319,7 @@ fn what(stmt: &Stmt) -> &'static str {
         Stmt::Expr(Expr::While(_), _) => "`while` loop",
         Stmt::Expr(Expr::Loop(_), _) => "`loop`",
         Stmt::Local(_) => "`let`",
-        _ => "statement",
+        Stmt::Expr(..) | Stmt::Item(_) | Stmt::Macro(_) => "statement",
     }
 }
 
@@ -341,25 +336,25 @@ struct Scorer {
 impl Scorer {
     /// A structure costs one, plus one for each structure it sits inside.
     fn structure(&mut self) {
-        self.score += 1 + self.nesting;
+        self.score = self.score.saturating_add(self.nesting.saturating_add(1));
     }
 
     /// Walks what a structure owns one nesting level deeper.
     fn nested(&mut self, walk: impl FnOnce(&mut Self)) {
-        self.nesting += 1;
+        self.nesting = self.nesting.saturating_add(1);
         walk(self);
-        self.nesting -= 1;
+        self.nesting = self.nesting.saturating_sub(1);
     }
 
     /// The `if` pays the nesting increment; each `else if` and `else` after it costs a flat one.
     fn chain(&mut self, node: &ExprIf, increment: u32) {
-        self.score += 1 + increment;
+        self.score = self.score.saturating_add(increment.saturating_add(1));
         self.visit_expr(&node.cond);
         self.nested(|s| s.visit_block(&node.then_branch));
         match node.else_branch.as_ref().map(|(_, e)| &**e) {
             Some(Expr::If(next)) => self.chain(next, 0),
             Some(other) => {
-                self.score += 1;
+                self.score = self.score.saturating_add(1);
                 self.nested(|s| s.visit_expr(other));
             }
             None => {}
@@ -375,9 +370,12 @@ impl Scorer {
     }
 
     fn operand(&mut self, expr: &Expr, ops: &mut Vec<Logic>) {
-        match expr {
-            Expr::Binary(inner) if logic(&inner.op).is_some() => self.operators(inner, ops),
-            other => self.visit_expr(other),
+        if let Expr::Binary(inner) = expr
+            && logic(&inner.op).is_some()
+        {
+            self.operators(inner, ops);
+        } else {
+            self.visit_expr(expr);
         }
     }
 }
@@ -425,17 +423,17 @@ impl<'ast> Visit<'ast> for Scorer {
         }
         let mut ops = Vec::new();
         self.operators(node, &mut ops);
-        self.score += runs(&ops);
+        self.score = self.score.saturating_add(runs(&ops));
     }
 
     /// A labelled `break` or `continue` costs one; an unlabelled one costs nothing.
     fn visit_expr_break(&mut self, node: &'ast syn::ExprBreak) {
-        self.score += u32::from(node.label.is_some());
+        self.score = self.score.saturating_add(u32::from(node.label.is_some()));
         syn::visit::visit_expr_break(self, node);
     }
 
     fn visit_expr_continue(&mut self, node: &'ast syn::ExprContinue) {
-        self.score += u32::from(node.label.is_some());
+        self.score = self.score.saturating_add(u32::from(node.label.is_some()));
     }
 
     /// Recursion costs one in total. A free function recurses by its bare name; a method only
@@ -485,23 +483,21 @@ enum Logic {
 }
 
 fn logic(op: &BinOp) -> Option<Logic> {
-    match op {
-        BinOp::And(_) => Some(Logic::And),
-        BinOp::Or(_) => Some(Logic::Or),
-        _ => None,
+    if let BinOp::And(_) = op {
+        return Some(Logic::And);
     }
+    matches!(op, BinOp::Or(_)).then_some(Logic::Or)
 }
 
 fn runs(ops: &[Logic]) -> u32 {
-    let changes = ops.windows(2).filter(|pair| pair[0] != pair[1]).count();
-    u32::try_from(changes + usize::from(!ops.is_empty())).unwrap_or(u32::MAX)
+    let changes = ops.array_windows().filter(|[a, b]| a != b).count();
+    u32::try_from(changes.saturating_add(usize::from(!ops.is_empty()))).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testdir::tree;
-    use std::path::Path;
 
     fn scored(source: &str) -> u32 {
         functions(source, "t.rs").unwrap().first().unwrap().score
@@ -509,7 +505,7 @@ mod tests {
 
     #[test]
     fn a_key_keeps_its_worst_function_and_its_detail_and_one_at_the_bar_is_left_out() {
-        let at = |name: &str, line: u32, score: u32| Function {
+        let function = |name: &str, line: u32, score: u32| Function {
             file: "t.rs".to_string(),
             name: name.to_string(),
             line,
@@ -517,10 +513,10 @@ mod tests {
             costliest: None,
         };
         let scored = vec![
-            at("f", 1, 20),
-            at("f", 9, 30),
-            at("f", 20, 18),
-            at("g", 40, 15),
+            function("f", 1, 20),
+            function("f", 9, 30),
+            function("f", 20, 18),
+            function("g", 40, 15),
         ];
         let (mut series, mut details) = (Series::new(), Details::new());
         keep_over_bar(scored, &mut series, &mut details);
@@ -528,7 +524,7 @@ mod tests {
             (series.get("t.rs#f"), series.get("t.rs#g")),
             (Some(30), None)
         );
-        assert_eq!(details["t.rs#f"].line, Some(9));
+        assert_eq!(details.get("t.rs#f").unwrap().line, Some(9));
     }
 
     fn names(source: &str) -> Vec<String> {
@@ -543,28 +539,6 @@ mod tests {
     fn with_ifs(name: &str, count: usize) -> String {
         let body = "if a { g(); } ".repeat(count);
         format!("fn {name}(a: bool) {{ {body} }}")
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn complexity_passes_over_a_file_cargo_never_compiles_that_the_parser_rejects() {
-        let root = tree(
-            "complexity-corpus",
-            &[
-                ("Cargo.toml", ""),
-                ("src/lib.rs", &with_ifs("deep", 20)),
-                ("templates/c_macros.rs", "%%HEADER%%\nfn f() {}\n"),
-            ],
-        );
-        assert_eq!(measured(&root).unwrap().get("src/lib.rs#deep"), Some(20));
-    }
-
-    fn measured(root: &Path) -> Result<Series, String> {
-        read(root).map(|read| read.series)
-    }
-
-    fn read(root: &Path) -> Result<Measurement, String> {
-        measure(&Ctx::at(root))
     }
 
     #[test]
@@ -673,10 +647,14 @@ mod tests {
     }
 
     #[test]
-    fn a_method_of_an_impl_inside_a_function_is_scored_into_its_host() {
-        let source = "fn f() { struct S; impl S { fn m(&self, b: bool) { if b { h(); } } } }";
-        assert_eq!(names(source), vec!["f".to_string()]);
-        assert_eq!(scored(source), 2);
+    fn a_function_or_an_impl_method_defined_inside_another_is_scored_into_its_host() {
+        for source in [
+            "fn f() { struct S; impl S { fn m(&self, b: bool) { if b { h(); } } } }",
+            "fn f(a: bool) { fn g(b: bool) { if b { h(); } } g(a); }",
+        ] {
+            assert_eq!(names(source), ["f"], "{source}");
+            assert_eq!(scored(source), 2, "{source}");
+        }
     }
 
     #[test]
@@ -684,13 +662,6 @@ mod tests {
         let file = syn::parse_file("fn f() {}\n").unwrap();
         let shown = format!("{:?}", bodies(&file, &|_| false));
         assert_eq!(shown, r#"[Body { name: "f", line: 1, method: false, .. }]"#);
-    }
-
-    #[test]
-    fn a_function_defined_inside_another_is_scored_into_its_host() {
-        let source = "fn f(a: bool) { fn g(b: bool) { if b { h(); } } g(a); }";
-        assert_eq!(names(source), vec!["f".to_string()]);
-        assert_eq!(scored(source), 2);
     }
 
     #[test]
@@ -773,83 +744,74 @@ fn f(a: bool, b: Option<u8>) {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn only_a_function_over_the_bar_reaches_the_series() {
-        let source = format!("{}\n{}", with_ifs("over", 16), with_ifs("under", 15));
-        let dir = tree("complexity-bar", &[("src/a.rs", source.as_str())]);
-        let series = measured(&dir).unwrap();
-        assert_eq!(series.get("src/a.rs#over"), Some(16));
-        assert_eq!(series.get("src/a.rs#under"), None);
-        assert_eq!(series.0.keys().collect::<Vec<_>>(), vec!["src/a.rs#over"]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_function_under_the_bar_leaves_the_ones_after_it_to_be_measured() {
-        let source = format!("{}\n{}", with_ifs("quiet", 15), with_ifs("loud", 17));
-        let dir = tree("complexity-after-quiet", &[("src/a.rs", source.as_str())]);
-        let series = measured(&dir).unwrap();
-        assert_eq!(series.get("src/a.rs#loud"), Some(17));
-        assert_eq!(series.get("src/a.rs#quiet"), None);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn two_functions_of_the_same_name_in_one_file_keep_the_worst_complexity() {
-        let source = format!("{}\n{}", with_ifs("parse", 18), with_ifs("parse", 25));
-        let dir = tree("complexity-duplicate", &[("src/a.rs", source.as_str())]);
-        assert_eq!(measured(&dir).unwrap().get("src/a.rs#parse"), Some(25));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_that_does_not_parse_is_a_failure_to_run_complexity_rather_than_a_zero() {
-        let dir = tree("complexity-broken", &crate::testdir::UNPARSABLE);
-        let err = measured(&dir).unwrap_err();
-        assert!(err.starts_with("src/lib.rs:1:"), "{err}");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_source_file_under_a_skipped_directory_is_not_measured() {
+    fn only_a_function_over_the_bar_reaches_the_series_and_a_broken_file_stops_it() {
+        let two = |first: (&str, usize), then: (&str, usize)| {
+            format!(
+                "{}\n{}",
+                with_ifs(first.0, first.1),
+                with_ifs(then.0, then.1)
+            )
+        };
         let over = with_ifs("over", 20);
-        let dir = tree(
-            "complexity-skipped",
-            &[
-                ("src/a.rs", over.as_str()),
-                ("target/debug/build/a.rs", over.as_str()),
-                ("tests/fixtures/a.rs", over.as_str()),
-            ],
-        );
-        let series = measured(&dir).unwrap();
-        assert_eq!(series.0.keys().collect::<Vec<_>>(), vec!["src/a.rs#over"]);
-    }
-
-    /// A directory lists in no fixed order, so a skipped name can come before files still to walk.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn every_skipped_name_is_passed_over_without_ending_the_listing_it_sits_in() {
-        let loud = with_ifs("loud", 17);
-        let mut paths: Vec<String> = project::SKIPPED
-            .iter()
+        let hidden: Vec<String> = (project::SKIPPED.iter())
             .chain(ALSO_SKIPPED.iter())
             .chain([project::BUILD_DIR].iter())
-            .map(|d| format!("{d}/hidden.rs"))
+            .map(|dir| format!("{dir}/hidden.rs"))
             .collect();
-        paths.extend(["main.rs", "lib.rs", "b.rs"].map(String::from));
-        let files: Vec<(&str, &str)> = paths.iter().map(|p| (p.as_str(), loud.as_str())).collect();
-        let dir = tree("complexity-skip-order", &files);
-        let series = measured(&dir).unwrap();
-        assert_eq!(
-            series.0.keys().collect::<Vec<_>>(),
-            vec!["b.rs#loud", "lib.rs#loud", "main.rs#loud"]
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_with_no_function_over_the_bar_measures_empty_rather_than_failing() {
-        let dir = tree("complexity-clean", &[("src/a.rs", "fn f() {}")]);
-        assert_eq!(measured(&dir).unwrap(), Series::new());
+        let listed = (hidden.iter().map(String::as_str)).chain(["main.rs", "lib.rs", "b.rs"]);
+        let cases: [crate::gates::metrics::TreeCase<'_>; 7] = [
+            (
+                "complexity-bar",
+                vec![("src/a.rs", two(("over", 16), ("under", 15)))],
+                &[("src/a.rs#over", 16)],
+            ),
+            // A function under the bar leaves the ones after it to be measured.
+            (
+                "complexity-after-quiet",
+                vec![("src/a.rs", two(("quiet", 15), ("loud", 17)))],
+                &[("src/a.rs#loud", 17)],
+            ),
+            // Two functions of the same name in one file keep the worst complexity.
+            (
+                "complexity-duplicate",
+                vec![("src/a.rs", two(("parse", 18), ("parse", 25)))],
+                &[("src/a.rs#parse", 25)],
+            ),
+            (
+                "complexity-skipped",
+                vec![
+                    ("src/a.rs", over.clone()),
+                    ("target/debug/build/a.rs", over.clone()),
+                    ("tests/fixtures/a.rs", over),
+                ],
+                &[("src/a.rs#over", 20)],
+            ),
+            // A directory lists in no fixed order, so a skipped name can come before files to walk.
+            (
+                "complexity-skip-order",
+                listed.map(|path| (path, with_ifs("loud", 17))).collect(),
+                &[("b.rs#loud", 17), ("lib.rs#loud", 17), ("main.rs#loud", 17)],
+            ),
+            // A file cargo never compiles is passed over, even where the parser rejects it.
+            (
+                "complexity-corpus",
+                vec![
+                    ("Cargo.toml", String::new()),
+                    ("src/lib.rs", with_ifs("deep", 20)),
+                    (
+                        "templates/c_macros.rs",
+                        "%%HEADER%%\nfn f() {}\n".to_string(),
+                    ),
+                ],
+                &[("src/lib.rs#deep", 20)],
+            ),
+            (
+                "complexity-clean",
+                vec![("src/a.rs", "fn f() {}".to_string())],
+                &[],
+            ),
+        ];
+        crate::gates::metrics::each_tree_measures(measure, &cases, "src/lib.rs:1:");
     }
 
     #[test]
@@ -925,7 +887,7 @@ fn f(a: bool, b: Option<u8>) {
             with_ifs("deep", 16)
         );
         let dir = tree("complexity-detail", &[("src/a.rs", source.as_str())]);
-        let mut read = read(&dir).unwrap();
+        let mut read = measure(&Ctx::at(&dir)).unwrap();
         assert_eq!(read.series.get("src/a.rs#deep"), Some(20));
         let told = read.details.remove("src/a.rs#deep").unwrap();
         assert!(told.fix.unwrap().contains("of the 20;"));

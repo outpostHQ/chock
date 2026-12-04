@@ -13,15 +13,15 @@ use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 mod groups;
 
 /// Runs the suite under Miri, which detects undefined behaviour.
-pub const GATE: Gate = Gate {
-    name: "miri",
-    about: "the suite runs clean under an interpreter that detects undefined behaviour",
-    group: Group::OptIn,
-    builds: true,
-    // Asked through the nightly that holds it, so a new nightly is a new key.
-    reads: Some(Reads::tree_and(&["cargo +nightly miri", "cargo-nextest"]).and_tests()),
-    kind: Kind::Binary(checked),
-};
+pub const GATE: Gate = Gate::new(
+    "miri",
+    Group::OptIn,
+    Kind::Binary(checked),
+    "the suite runs clean under an interpreter that detects undefined behaviour",
+)
+// Asked through the nightly that holds it, so a new nightly is a new key.
+.reading(Reads::tree_and(&["cargo +nightly miri", "cargo-nextest"]).and_tests())
+.building();
 
 /// One part of the work, from `--miri-partition=K/N` or `--mutest-partition=K/N`, so CI can run the
 /// parts at once.
@@ -51,8 +51,28 @@ impl Part {
 
 fn checked(ctx: &Ctx) -> Result<Outcome, String> {
     let prepared = asked(ctx).and_then(|asked| limited(ctx, &asked).map(|made| (asked, made)));
-    let run = |argv: &[String], idle| interpret(ctx, argv, idle);
+    // A run of the packages the project named takes only the features they can.
+    let named = ctx
+        .miri
+        .packages
+        .as_ref()
+        .is_some_and(|named| !named.is_empty());
+    let members = named
+        .then(|| crate::project::metadata(&ctx.root).ok())
+        .flatten();
+    let members = members.and_then(|text| serde_json::from_str(&text).ok());
+    let nightly = crate::gates::cargo::toolchain::nightly(&ctx.root);
+    let run = |argv: &[String], idle| {
+        let argv: Vec<String> = argv.iter().map(|word| on(word, &nightly)).collect();
+        let argv = super::suite::for_named(&argv, members.as_ref());
+        interpret(ctx, &argv, idle)
+    };
     prepared.and_then(|(asked, (_limit, args))| suite(ctx, &asked, &args, &run))
+}
+
+/// The word, with `+nightly` as the nightly the project pins where it pins one.
+fn on(word: &str, nightly: &str) -> String {
+    if word == "+nightly" { nightly } else { word }.to_string()
 }
 
 /// One cargo command under miri, stopped after its longest wait for progress: its output, or why
@@ -387,12 +407,9 @@ fn instead(what: &str) -> String {
 
 /// The `-Zmiri-` flag a refusal quotes, in backticks or bare; any other switch is ignored.
 fn flag_named(what: &str) -> Option<&str> {
-    let at = what.find("-Zmiri-")?;
-    let rest = &what[at..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .unwrap_or(rest.len());
-    Some(&rest[..end])
+    let rest = what.get(what.find("-Zmiri-")?..)?;
+    rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .next()
 }
 
 /// Default flags. Isolation is off so a suite may read files and the clock; strict provenance is
@@ -414,10 +431,7 @@ mod tests {
 
     #[test]
     fn a_target_reaches_the_interpreter_and_a_profile_is_refused() {
-        let mut ctx = Ctx::for_root(
-            std::path::PathBuf::from("/w"),
-            crate::run::baseline::Baseline::empty("0.1.0"),
-        );
+        let mut ctx = Ctx::at(Path::new("/w"));
         ctx.features = vec!["--all-features".to_string()];
         ctx.build = ["--target", "x86_64-unknown-linux-gnu"]
             .map(String::from)
@@ -559,35 +573,23 @@ mod tests {
     }
 
     #[test]
-    fn a_test_the_limit_stopped_is_named_with_how_to_shorten_it() {
+    fn a_test_the_limit_stopped_or_that_failed_is_named_though_it_printed_no_span() {
         assert!(STOPPED.contains(exec::TIMEOUT), "{STOPPED}");
-        let out = exec::Output::of(
-            Some(100),
-            "",
-            "     TIMEOUT [1740.004s] (2/2) chock vcs::tests::slow\n",
-        );
-        let outcome = judged(&out, Path::new("/w"));
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            [format!("chock vcs::tests::slow: {STOPPED}")]
-        );
-    }
-
-    /// As CI printed a failed assertion: the test is named, so the gate is not unable to run.
-    #[test]
-    fn a_test_that_failed_under_miri_is_named_though_it_printed_no_span() {
-        let out = exec::Output::of(
-            Some(100),
-            "",
-            "        FAIL [  14.322s] (117/299) chock watch::tests::reused\nerror: test run failed\n",
-        );
-        let outcome = judged(&out, Path::new("/w"));
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            [format!("chock watch::tests::reused: {FAILED}")]
-        );
+        // The second is as CI printed a failed assertion, so the gate is not unable to run.
+        for (stderr, want) in [
+            (
+                "     TIMEOUT [1740.004s] (2/2) chock vcs::tests::slow\n",
+                format!("chock vcs::tests::slow: {STOPPED}"),
+            ),
+            (
+                "        FAIL [  14.322s] (117/299) chock watch::tests::reused\nerror: test run failed\n",
+                format!("chock watch::tests::reused: {FAILED}"),
+            ),
+        ] {
+            let outcome = judged(&exec::Output::of(Some(100), "", stderr), Path::new("/w"));
+            assert!(!outcome.passed, "{stderr}");
+            assert_eq!(Finding::rendered(&outcome.findings), [want], "{stderr}");
+        }
     }
 
     fn said(code: i32, stdout: &str, stderr: &str) -> exec::Output {
@@ -595,7 +597,7 @@ mod tests {
     }
 
     /// cargo as chock failed to run it at `stage`, with what the failure quotes.
-    fn stopped(stage: exec::Stage, reason: &str) -> exec::ExecError {
+    pub(super) fn stopped(stage: exec::Stage, reason: &str) -> exec::ExecError {
         exec::ExecError {
             program: "cargo".to_string(),
             stage,
@@ -633,7 +635,8 @@ mod tests {
         let run = |argv: &[String], idle: Duration| {
             asked.lock().unwrap().push(argv.to_vec());
             assert_eq!(idle, exec::deadline(), "a group waits as long as nextest");
-            match (argv[2].as_str(), argv[3].as_str()) {
+            let word = |at: usize| argv.get(at).map_or("", String::as_str);
+            match (word(2), word(3)) {
                 ("nextest", "list") => Ok(list.clone()),
                 ("test", _) => group.clone().cloned(),
                 _ => Ok(nextest.clone()),
@@ -645,8 +648,21 @@ mod tests {
         (outcome, asked.into_inner().unwrap())
     }
 
+    /// The findings of a suite that ended and failed, each rendered.
+    fn failed(outcome: Result<Outcome, String>) -> Vec<String> {
+        let outcome = outcome.unwrap();
+        assert!(!outcome.passed, "{:?}", outcome.findings);
+        Finding::rendered(&outcome.findings)
+    }
+
     fn verbs(asked: &[Vec<String>]) -> Vec<&str> {
-        asked.iter().map(|argv| argv[3].as_str()).collect()
+        let fourth = asked.iter().map(|argv| argv.get(3).unwrap());
+        fourth.map(String::as_str).collect()
+    }
+
+    /// The last two words of the command at `index`.
+    fn tail(asked: &[Vec<String>], index: usize) -> &[String] {
+        asked.get(index).unwrap().rchunks(2).next().unwrap()
     }
 
     #[test]
@@ -658,7 +674,7 @@ mod tests {
         );
         assert!(outcome.unwrap().passed);
         assert_eq!(verbs(&asked), ["list", "-p"], "one group for both tests");
-        assert!(asked[1].ends_with(&["a".to_string(), "b".to_string()]));
+        assert_eq!(tail(&asked, 1), ["a", "b"]);
     }
 
     #[test]
@@ -667,15 +683,10 @@ mod tests {
         for group in [Some(said(1, "", "")), None] {
             let (outcome, asked) =
                 suite_with(&said(0, LISTED, ""), group.as_ref(), &said(100, "", fail));
-            let outcome = outcome.unwrap();
-            assert!(!outcome.passed);
-            assert_eq!(
-                Finding::rendered(&outcome.findings),
-                [format!("chock a: {FAILED}")]
-            );
+            assert_eq!(failed(outcome), [format!("chock a: {FAILED}")]);
             assert_eq!(verbs(&asked), ["list", "-p", "run"]);
             let filter = "(binary_id(=chock) & (test(=a) | test(=b)))";
-            assert!(asked[2].ends_with(&["-E".to_string(), filter.to_string()]));
+            assert_eq!(tail(&asked, 2), ["-E", filter]);
         }
     }
 
@@ -684,15 +695,11 @@ mod tests {
     fn a_group_chock_stopped_names_its_test_and_nextest_runs_only_the_rest() {
         let hung = stopped(exec::Stage::Hung, IN_B);
         let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(hung), &said(0, "", ""));
-        let outcome = outcome.unwrap();
-        assert!(!outcome.passed, "the rest passed, and one test never ended");
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            [format!("chock b: {STOPPED}")]
-        );
+        // The rest passed, and one test never ended.
+        assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")]);
         assert_eq!(verbs(&asked), ["list", "-p", "run"]);
         let rest = "(binary_id(=chock) & (test(=a)))";
-        assert!(asked[2].ends_with(&["-E".to_string(), rest.to_string()]));
+        assert_eq!(tail(&asked, 2), ["-E", rest]);
     }
 
     #[test]
@@ -700,12 +707,7 @@ mod tests {
         let one = LISTED.replace("\"a\": {\"ignored\": false,", "\"a\": {\"ignored\": true,");
         let hung = stopped(exec::Stage::Hung, IN_B);
         let (outcome, asked) = suite_as(&said(0, &one, ""), &Err(hung), &said(0, "", ""));
-        let outcome = outcome.unwrap();
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            [format!("chock b: {STOPPED}")]
-        );
+        assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")]);
         assert_eq!(verbs(&asked), ["list", "-p"]);
     }
 
@@ -715,7 +717,7 @@ mod tests {
         let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(lost), &said(0, "", ""));
         assert!(outcome.unwrap().passed, "nextest ran both, and both passed");
         let whole = "(binary_id(=chock) & (test(=a) | test(=b)))";
-        assert!(asked[2].ends_with(&["-E".to_string(), whole.to_string()]));
+        assert_eq!(tail(&asked, 2), ["-E", whole]);
     }
 
     #[test]
@@ -758,41 +760,24 @@ mod tests {
     #[test]
     fn miri_runs_over_the_packages_a_project_named_and_the_workspace_when_it_named_none() {
         use crate::project::config::Scope;
+        let scope = |packages: Option<Vec<&str>>, exclude: Option<Vec<&str>>| {
+            let owned = |names: Vec<&str>| names.into_iter().map(String::from).collect();
+            scoped(&Scope {
+                packages: packages.map(owned),
+                exclude: exclude.map(owned),
+                ..Scope::default()
+            })
+        };
         assert_eq!(scoped(&Scope::default()), vec!["--workspace".to_string()]);
-        assert_eq!(
-            scoped(&Scope {
-                packages: Some(vec!["outpost-core".to_string(), "app-core".to_string()]),
-                exclude: None,
-                ..Scope::default()
-            }),
-            vec!["-p", "outpost-core", "-p", "app-core"]
-        );
-        assert_eq!(
-            scoped(&Scope {
-                packages: None,
-                exclude: Some(vec!["outpost-tabular".to_string()]),
-                ..Scope::default()
-            }),
-            vec!["--workspace", "--exclude", "outpost-tabular"]
-        );
+        let named = Some(vec!["outpost-core", "app-core"]);
+        let both = ["-p", "outpost-core", "-p", "app-core"];
+        assert_eq!(scope(named, None), both);
+        let excluded = ["--workspace", "--exclude", "outpost-tabular"];
+        assert_eq!(scope(None, Some(vec!["outpost-tabular"])), excluded);
         // Both named: the package list wins.
-        assert_eq!(
-            scoped(&Scope {
-                packages: Some(vec!["a".to_string()]),
-                exclude: Some(vec!["b".to_string()]),
-                ..Scope::default()
-            }),
-            vec!["-p", "a"]
-        );
+        assert_eq!(scope(Some(vec!["a"]), Some(vec!["b"])), ["-p", "a"]);
         // An empty list means nothing was named.
-        assert_eq!(
-            scoped(&Scope {
-                packages: Some(Vec::new()),
-                exclude: None,
-                ..Scope::default()
-            }),
-            vec!["--workspace".to_string()]
-        );
+        assert_eq!(scope(Some(vec![]), None), ["--workspace"]);
     }
 
     #[test]
@@ -840,25 +825,20 @@ mod tests {
     #[test]
     fn the_flags_a_project_names_are_what_miri_runs_with_and_an_empty_list_is_chocks_own() {
         use crate::project::config::Scope;
-        assert_eq!(miriflags(&Scope::default()), MIRIFLAGS);
-        assert_eq!(
+        let flagged = |flags: &[&str]| {
             miriflags(&Scope {
-                flags: Some(vec![
-                    "-Zmiri-disable-isolation".to_string(),
-                    "-Zmiri-tree-borrows".to_string(),
-                ]),
+                flags: Some(flags.iter().map(ToString::to_string).collect()),
                 ..Scope::default()
-            }),
+            })
+        };
+        assert_eq!(miriflags(&Scope::default()), MIRIFLAGS);
+        let named = ["-Zmiri-disable-isolation", "-Zmiri-tree-borrows"];
+        assert_eq!(
+            flagged(&named),
             "-Zmiri-disable-isolation -Zmiri-tree-borrows"
         );
         // An empty list is not a run with no flags.
-        assert_eq!(
-            miriflags(&Scope {
-                flags: Some(Vec::new()),
-                ..Scope::default()
-            }),
-            MIRIFLAGS
-        );
+        assert_eq!(flagged(&[]), MIRIFLAGS);
     }
 
     #[test]

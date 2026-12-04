@@ -30,15 +30,15 @@ fn kept_on(system: &str) -> String {
 pub use super::FILE as COVERAGE;
 
 /// Holds the complexity-times-uncoverage score of each function to its record.
-pub const GATE: Gate = Gate {
-    name: "crap",
-    about: "complexity x uncoverage per function, against this system's .chock/crap-baseline",
-    group: Group::Quality,
-    builds: true,
-    // Its record is under `.chock/`, which the walk prunes; the run's key reads that file by name.
-    reads: Some(Reads::tree_and(&["cargo", "cargo-crap"]).and_coverage()),
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "crap",
+    Group::Quality,
+    Kind::Binary(check),
+    "complexity x uncoverage per function, against this system's .chock/crap-baseline",
+)
+// Its record is under `.chock/`, which the walk prunes; the run's key reads that file by name.
+.reading(Reads::tree_and(&["cargo", "cargo-crap"]).and_coverage())
+.building();
 
 /// cargo-crap's default threshold: its own table marks every function above this.
 const OVER: f64 = 30.0;
@@ -374,7 +374,7 @@ impl Scored {
     /// `None` for a report that names no complexity.
     fn inputs(&self) -> Option<Inputs> {
         let (complexity, coverage) = (self.cyclomatic?, self.coverage);
-        let lines = |run: &Span| run.end.saturating_sub(run.start) + 1;
+        let lines = |run: &Span| run.end.saturating_sub(run.start).saturating_add(1);
         let untested: u32 = self.uncovered.iter().map(lines).sum();
         Some(Inputs {
             complexity,
@@ -574,12 +574,6 @@ pub fn debt(root: &Path) -> Result<Option<Debt>, String> {
     }))
 }
 
-/// Whether no function cargo-crap scored has coverage, as when the coverage report's paths are
-/// not the tree's. Every score would then go unjudged.
-fn unread(report: &Delta) -> bool {
-    !report.entries.is_empty() && report.entries.iter().all(|entry| entry.coverage.is_none())
-}
-
 /// The verdict from cargo-crap's report, with how many functions are over the threshold now and
 /// on record. cargo-crap exits zero over a new function at any score, so the report decides.
 fn judged(
@@ -590,7 +584,9 @@ fn judged(
     reach: Option<&Reach>,
 ) -> Result<Outcome, String> {
     let mut report = read(json)?;
-    if unread(&report) {
+    // No scored function has coverage when the report's paths are not the tree's.
+    let entries = &report.entries;
+    if !entries.is_empty() && entries.iter().all(|entry| entry.coverage.is_none()) {
         return Err(
             "the coverage report names no file cargo-crap scored, so nothing was measured"
                 .to_string(),
@@ -645,7 +641,6 @@ fn judged(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::baseline::Baseline;
 
     /// The judgment of a run of every member, which a reach that names no member leaves the same.
     fn judged(json: &str, exit: Exit, root: &Path, record: &[Scored]) -> Result<Outcome, String> {
@@ -658,10 +653,6 @@ mod tests {
                 "a reach that names no member changed {whole:?} to {cut:?}"
             ))
         }
-    }
-
-    fn ctx_in(dir: std::path::PathBuf) -> Ctx {
-        Ctx::for_root(dir, Baseline::empty("0.1.0"))
     }
 
     fn ran(code: Option<i32>, stdout: &str) -> exec::Output {
@@ -677,7 +668,7 @@ mod tests {
         let dir = crate::testdir::make("crap-no-record-in-ci");
         let ctx = Ctx {
             ci: true,
-            ..ctx_in(dir.to_path_buf())
+            ..Ctx::at(&dir)
         };
         assert_eq!(
             check(&ctx),
@@ -759,7 +750,10 @@ mod tests {
         })
         .to_string();
         let record = as_record(&ran(Some(0), &report), &dir).unwrap();
-        assert_eq!(read(&record).unwrap().entries[0].file, "src/a.rs");
+        assert_eq!(
+            read(&record).unwrap().entries.first().unwrap().file,
+            "src/a.rs"
+        );
         assert_eq!(
             as_record(&ran(Some(101), &report), &dir),
             Err("cargo crap failed; the baseline would measure nothing".to_string())
@@ -1110,7 +1104,7 @@ mod tests {
             scored(42.0, 14.0, "70", r#","baseline_crap":34.0"#),
             scored(42.0, 14.0, "70", ""),
         ]));
-        let (entry, fresh) = (&run[0], &run[1]);
+        let [entry, fresh]: &[_; 2] = run.as_slice().try_into().unwrap();
         let twin = |crap: f64, cyclomatic: f64| scored(crap, cyclomatic, "78", "");
         let record = |listed: &[String]| held(&entries(listed));
         let was = Some(Inputs {
@@ -1326,7 +1320,7 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_record_chock_cannot_read_stops_the_gate_and_names_the_file() {
         let dir = kept("crap-bad-record", "not json");
-        let why = check(&ctx_in(dir.to_path_buf())).unwrap_err();
+        let why = check(&Ctx::at(&dir)).unwrap_err();
         assert!(why.starts_with(&baseline()), "{why}");
         assert!(why.contains("a report chock cannot read"), "{why}");
         assert_eq!(debt(&dir), Err(why));

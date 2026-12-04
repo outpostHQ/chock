@@ -274,7 +274,9 @@ fn install_outpost_hook(
         Declaring::Write { ours: true, .. } | Declaring::Declared { ours: true } => {
             Some(crate::project::vcs::trust_declared_hooks(root))
         }
-        _ => None,
+        Declaring::Write { ours: false, .. }
+        | Declaring::Declared { ours: false }
+        | Declaring::Outgrown => None,
     };
     Ok(wired_into_outpost(&plan, trusted, below))
 }
@@ -356,7 +358,7 @@ fn point_git_at_the_hooks(root: &Path, runs: GitRuns) -> String {
                 not_pointed()
             }
         }
-        settled => said(&settled),
+        settled @ (Wiring::Ours | Wiring::Elsewhere(_) | Wiring::Theirs(_)) => said(&settled),
     }
 }
 
@@ -425,10 +427,8 @@ fn retire(root: &Path) -> Result<String, crate::setup::init::Error> {
     let mut gone = Vec::new();
     for (name, _) in wired() {
         let path = root.join(DIR).join(name);
-        let Ok(held) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if !held.contains("chock") {
+        let ours = fs::read_to_string(&path).is_ok_and(|held| held.contains("chock"));
+        if !ours {
             continue;
         }
         fs::remove_file(&path).map_err(|e| crate::setup::init::unwritable(&path, &e))?;
@@ -502,34 +502,36 @@ fn make_executable(path: &Path) -> Result<(), crate::setup::init::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A scratch directory with its own `git init`, so a `git config` run there never reaches the
-    /// chock repository it sits inside.
-    fn git_repo(name: &str) -> crate::testdir::Scratch {
-        let dir = crate::testdir::make(name);
-        let _ = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&dir)
-            .status();
-        dir
-    }
+    use crate::setup::testing::{git, git_repo};
 
     /// A scratch repository whose `core.hooksPath` already names `path`.
     fn hooks_path_set(name: &str, path: &str) -> crate::testdir::Scratch {
-        let dir = git_repo(name);
-        let set = std::process::Command::new("git")
-            .args(["config", "core.hooksPath", path])
-            .current_dir(&dir)
-            .status()
-            .unwrap();
-        assert!(set.success(), "{set:?}");
+        let dir = git_repo(name, &[]);
+        git(&dir, &["config", "core.hooksPath", path]);
         dir
     }
+
+    /// A scratch tree that outpost holds.
+    fn outpost_tree(name: &str) -> crate::testdir::Scratch {
+        let dir = crate::testdir::make(name);
+        crate::project::vcs::pretend_outpost_holds(&dir);
+        dir
+    }
+
+    /// A declaration somebody else wrote.
+    const THEIRS: &str = "[[pre-commit]]\nname = \"fmt\"\ncommand = [\"cargo\", \"fmt\"]\n";
 
     #[test]
     fn a_hook_file_is_outgrown_only_when_chock_wrote_it_and_chock_has_moved_on() {
         assert!(outgrown("pre-commit", "exec chock run --fast\n"));
         assert!(!outgrown("pre-commit", &stub("pre-commit")));
+        let last = |name| stub(name).lines().last().map(str::to_string);
+        let exec = |name| format!("exec {}", command(name));
+        assert_eq!(
+            last("commit-msg"),
+            Some(format!("{} \"$1\"", exec("commit-msg")))
+        );
+        assert_eq!(last("pre-commit"), Some(exec("pre-commit")));
         assert!(!outgrown("pre-commit", "exec cargo fmt --check\n"));
     }
 
@@ -545,14 +547,25 @@ mod tests {
         assert_eq!(GitRuns::answered(None), GitRuns::Files);
     }
 
+    /// A scratch repository once `init` wired the hooks for a git that runs hook files, and what
+    /// it said. `before` runs on the repository first.
+    fn wired_for_files(
+        name: &str,
+        before: impl FnOnce(&Path),
+    ) -> (crate::testdir::Scratch, String) {
+        let dir = git_repo(name, &[]);
+        before(&dir);
+        let said = install_git_hooks(&dir, GitRuns::Files).unwrap();
+        (dir, said)
+    }
+
     /// A config that another git holds locked cannot take `core.hooksPath`, so `init` says how
     /// to set it.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_git_that_refuses_the_hooks_path_is_told_how_to_set_it() {
-        let dir = git_repo("hooks-config-locked");
-        fs::write(dir.join(".git").join("config.lock"), "").unwrap();
-        let said = install_git_hooks(&dir, GitRuns::Files).unwrap();
+        let lock = |dir: &Path| fs::write(dir.join(".git").join("config.lock"), "").unwrap();
+        let (dir, said) = wired_for_files("hooks-config-locked", lock);
         assert!(said.ends_with(&not_pointed()), "{said}");
         assert_eq!(crate::project::vcs::hooks_path(&dir), None);
     }
@@ -561,8 +574,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_hook_file_already_current_is_left_where_it_is() {
-        let dir = git_repo("hooks-already-current");
-        let first = install_git_hooks(&dir, GitRuns::Files).unwrap();
+        let (dir, first) = wired_for_files("hooks-already-current", |_| ());
         assert!(
             first.ends_with(&format!("  git       core.hooksPath -> {DIR}\n")),
             "{first}"
@@ -573,36 +585,30 @@ mod tests {
         assert!(!again.contains("git hook"), "it was rewritten: {again}");
     }
 
-    /// Goes through the wiring rather than `said`, since the dispatch is what can be wrong.
+    /// Goes through the wiring rather than `said`, since the dispatch is what can be wrong. A
+    /// hooks path somebody else set survives both kinds of git.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_hooks_path_chock_set_is_kept_for_an_older_git_and_cleared_once_hooks_are_declared() {
-        let dir = hooks_path_set("hooks-path-ours", DIR);
-        assert_eq!(point_git_at_the_hooks(&dir, GitRuns::Files), String::new());
-        assert_eq!(crate::project::vcs::hooks_path(&dir).as_deref(), Some(DIR));
-        let said = point_git_at_the_hooks(&dir, GitRuns::Declared);
-        assert_eq!(
-            said,
-            format!(
-                "{}  git       core.hooksPath no longer names {DIR}\n",
-                declare_each(&dir, None)
-            )
-        );
-        assert_eq!(crate::project::vcs::hooks_path(&dir), None);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_hooks_path_somebody_else_set_survives_declaring() {
-        let dir = hooks_path_set("hooks-path-theirs", "tools/hooks");
-        assert_eq!(
-            point_git_at_the_hooks(&dir, GitRuns::Declared),
-            declare_each(&dir, None)
-        );
-        assert_eq!(
-            crate::project::vcs::hooks_path(&dir).as_deref(),
-            Some("tools/hooks")
-        );
+    fn a_hooks_path_is_cleared_once_hooks_are_declared_and_only_where_chock_set_it() {
+        let cleared = format!("  git       core.hooksPath no longer names {DIR}\n");
+        let elsewhere = said(&Wiring::Elsewhere("tools/hooks".to_string()));
+        for (set, older, gone, left) in [
+            (DIR, String::new(), cleared, None),
+            ("tools/hooks", elsewhere, String::new(), Some("tools/hooks")),
+        ] {
+            let dir = hooks_path_set("hooks-path", set);
+            assert_eq!(point_git_at_the_hooks(&dir, GitRuns::Files), older, "{set}");
+            let kept = crate::project::vcs::hooks_path(&dir);
+            assert_eq!(kept.as_deref(), Some(set), "an older git keeps {set}");
+            let declared = point_git_at_the_hooks(&dir, GitRuns::Declared);
+            assert_eq!(
+                declared,
+                format!("{}{gone}", declare_each(&dir, None)),
+                "{set}"
+            );
+            let after = crate::project::vcs::hooks_path(&dir);
+            assert_eq!(after.as_deref(), left, "{set}");
+        }
     }
 
     /// Called directly, since a git of any one version reaches only some of these states.
@@ -661,7 +667,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_git_that_cannot_declare_a_hook_gets_a_file_for_each_of_them() {
-        let dir = git_repo("hooks-older-git");
+        let dir = git_repo("hooks-older-git", &[]);
         let report = install_git_hooks(&dir, GitRuns::Files).unwrap();
         for (name, _) in wired() {
             let path = dir.join(DIR).join(name);
@@ -682,8 +688,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_tree_outpost_holds_gets_the_hook_outpost_will_actually_run() {
-        let dir = crate::testdir::make("init-outpost-held");
-        crate::project::vcs::pretend_outpost_holds(&dir);
+        let dir = outpost_tree("init-outpost-held");
         let said = install_hooks(&dir).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join(DECLARED)).unwrap(),
@@ -702,35 +707,24 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_declaration_file_chock_cannot_read_is_left_byte_for_byte_and_refused() {
-        let dir = crate::testdir::make("init-outpost-unreadable");
-        crate::project::vcs::pretend_outpost_holds(&dir);
-        let path = dir.join(DECLARED);
+        let dir = outpost_tree("init-outpost-unreadable");
         let theirs = [b'[', 0xff, b']', b'\n'];
-        fs::write(&path, theirs).unwrap();
-        let refused = install_hooks(&dir);
-        assert!(
-            matches!(&refused, Err(crate::setup::init::Error::Unreadable { path: named, .. })
-                if named.ends_with(DECLARED)),
-            "{refused:?}"
-        );
-        assert_eq!(fs::read(&path).unwrap(), theirs);
+        crate::setup::testing::left_unread(&dir.join(DECLARED), &theirs, || install_hooks(&dir));
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_declaration_file_already_there_is_added_to_or_left_exactly_alone() {
-        let dir = crate::testdir::make("init-outpost-existing");
-        crate::project::vcs::pretend_outpost_holds(&dir);
+        let dir = outpost_tree("init-outpost-existing");
         let path = dir.join(DECLARED);
-        let theirs = "[[pre-commit]]\nname = \"fmt\"\ncommand = [\"cargo\", \"fmt\"]\n";
-        fs::write(&path, theirs).unwrap();
+        fs::write(&path, THEIRS).unwrap();
         let beside = install_hooks(&dir).unwrap();
         assert!(
             beside.contains("declares hooks chock did not write"),
             "{beside}"
         );
         let after = fs::read_to_string(&path).unwrap();
-        assert_eq!(after, format!("{theirs}\n{}", declaration(None)));
+        assert_eq!(after, format!("{THEIRS}\n{}", declaration(None)));
 
         // Already chock's, so not rewritten: outpost untrusts a rewritten file.
         fs::write(&path, declaration(None)).unwrap();
@@ -746,7 +740,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_tree_git_and_outpost_both_hold_is_wired_for_each_of_them() {
-        let dir = git_repo("init-both-hold");
+        let dir = git_repo("init-both-hold", &[]);
         crate::project::vcs::pretend_outpost_holds(&dir);
         let said = install_hooks(&dir).unwrap();
         assert!(
@@ -756,52 +750,47 @@ mod tests {
         assert!(said.contains("pre-commit"), "{said}");
     }
 
+    /// Compared whole, so another variant shows what it was instead of panicking.
     #[test]
-    fn a_declaration_beside_somebody_elses_hooks_is_not_trusted_for_them() {
-        let theirs = "[[pre-commit]]\nname = \"fmt\"\ncommand = [\"cargo\", \"fmt\"]\n";
-        let want = declaration(None);
-        // Compared whole, so another variant shows what it was instead of panicking.
-        assert_eq!(
-            declaring(Some(theirs), None),
-            Declaring::Write {
-                text: format!("{theirs}\n{want}"),
-                ours: false
-            }
-        );
-    }
-
-    #[test]
-    fn a_declaration_already_there_is_left_exactly_as_it_is() {
-        assert_eq!(
-            declaring(Some(&declaration(None)), None),
-            Declaring::Declared { ours: true }
-        );
-        let beside = format!(
-            "{}{}",
-            "[[pre-commit]]\nname = \"f\"\ncommand = [\"x\"]\n",
-            declaration(None)
-        );
-        assert_eq!(
-            declaring(Some(&beside), None),
-            Declaring::Declared { ours: false }
-        );
-    }
-
-    #[test]
-    fn an_absent_file_is_written_whole_and_an_edited_one_is_handed_back() {
-        let want = Declaring::Write {
-            text: declaration(None),
-            ours: true,
-        };
-        assert_eq!(declaring(None, None), want);
-        assert_eq!(declaring(Some("  \n"), None), want);
-        assert_eq!(
-            declaring(
-                Some("[[pre-commit]]\nname = \"chock\"\ncommand = [\"chock\", \"run\"]\n"),
-                None
+    fn each_declaration_file_gets_the_answer_its_text_asks_for() {
+        let ours = declaration(None);
+        let beside = format!("[[pre-commit]]\nname = \"f\"\ncommand = [\"x\"]\n{ours}");
+        let edited = "[[pre-commit]]\nname = \"chock\"\ncommand = [\"chock\", \"run\"]\n";
+        let write = |text: String, ours| Declaring::Write { text, ours };
+        for (held, want, why) in [
+            (
+                Some(THEIRS),
+                write(format!("{THEIRS}\n{ours}"), false),
+                "beside theirs, not trusted",
             ),
-            Declaring::Outgrown
-        );
+            (
+                Some(ours.as_str()),
+                Declaring::Declared { ours: true },
+                "already there, left as it is",
+            ),
+            (
+                Some(beside.as_str()),
+                Declaring::Declared { ours: false },
+                "already there beside theirs",
+            ),
+            (
+                None,
+                write(ours.clone(), true),
+                "an absent file is written whole",
+            ),
+            (
+                Some("  \n"),
+                write(ours.clone(), true),
+                "a blank file is written whole",
+            ),
+            (
+                Some(edited),
+                Declaring::Outgrown,
+                "an edited one is handed back",
+            ),
+        ] {
+            assert_eq!(declaring(held, None), want, "{why}");
+        }
     }
 
     #[test]
@@ -814,9 +803,10 @@ mod tests {
         );
     }
 
+    /// A tree no repository holds is told nothing about commit hooks, and gets no complaint.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_tree_no_repository_holds_is_told_nothing_about_commit_hooks() {
+    fn a_tree_that_is_not_a_git_repository_gets_no_hooks_and_no_complaint() {
         let dir = crate::testdir::make("init-unheld");
         assert_eq!(install_hooks(&dir).unwrap(), String::new());
     }
@@ -824,7 +814,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_git_that_declares_its_hooks_is_left_no_file_to_go_stale() {
-        let dir = git_repo("init-hooks");
+        let dir = git_repo("init-hooks", &[]);
         let report = install_hooks(&dir).unwrap();
         assert!(report.contains("declared"), "{report}");
         for name in ["pre-commit", "commit-msg", "pre-push"] {
@@ -836,41 +826,37 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_hook_file_an_older_chock_wrote_is_retired_and_somebody_elses_is_kept() {
-        let dir = git_repo("init-retire");
-        let hooks = dir.join(DIR);
-        fs::create_dir_all(&hooks).unwrap();
-        fs::write(
-            hooks.join("pre-commit"),
-            "#!/usr/bin/env bash\nchock run --fast\n",
-        )
-        .unwrap();
-        fs::write(
-            hooks.join("pre-push"),
-            "#!/usr/bin/env bash\nexec ./bin/our-own-check\n",
-        )
-        .unwrap();
-
+        let ours = format!("{DIR}/pre-commit");
+        let theirs = format!("{DIR}/pre-push");
+        let own = "#!/usr/bin/env bash\nexec ./bin/our-own-check\n";
+        let files = [
+            (ours.as_str(), "#!/usr/bin/env bash\nchock run --fast\n"),
+            (&theirs, own),
+        ];
+        let dir = git_repo("init-retire", &files);
         let report = install_hooks(&dir).unwrap();
         assert!(report.contains("retired   pre-commit"), "{report}");
-        assert!(!hooks.join("pre-commit").is_file(), "{report}");
-        assert_eq!(
-            fs::read_to_string(hooks.join("pre-push")).unwrap(),
-            "#!/usr/bin/env bash\nexec ./bin/our-own-check\n"
-        );
+        assert!(!dir.join(ours).is_file(), "{report}");
+        assert_eq!(fs::read_to_string(dir.join(theirs)).unwrap(), own);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn declaring_records_every_hook_and_names_them() {
-        let dir = git_repo("init-declare");
+        let dir = git_repo("init-declare", &[]);
         let said = declare_each(&dir, None);
         assert!(said.contains("pre-commit, commit-msg, pre-push"), "{said}");
         assert!(said.contains(".git/hooks still run"), "{said}");
         for name in ["pre-commit", "commit-msg", "pre-push"] {
-            let key = format!("hook.chock-{name}.command");
-            let out = crate::exec::run("git", &["config", "--get", &key], &dir).unwrap();
-            assert_eq!(out.stdout.trim(), command(name));
+            assert_eq!(hook_command(&dir, &format!("chock-{name}")), command(name));
         }
+    }
+
+    /// The command git holds for the hook declared under `key` in `dir`.
+    fn hook_command(dir: &Path, key: &str) -> String {
+        let key = format!("hook.{key}.command");
+        let out = crate::exec::run("git", &["config", "--get", &key], dir).unwrap();
+        out.stdout.trim().to_string()
     }
 
     #[test]
@@ -882,140 +868,109 @@ mod tests {
         assert!(!said.contains("still run"), "{said}");
     }
 
-    /// git ships `.sample` files in every new repository.
+    /// git ships `.sample` files in every new repository, and none is a hook a project wrote.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_samples_git_ships_are_not_hooks_a_project_wrote() {
-        let dir = crate::testdir::make("init-hooks-samples");
-        let hooks = dir.join(".git/hooks");
-        fs::create_dir_all(&hooks).unwrap();
-        fs::write(hooks.join("pre-commit.sample"), "").unwrap();
-        fs::write(hooks.join("pre-push.sample"), "").unwrap();
-        assert_eq!(hooks_already_in_git(&dir), None);
-        fs::write(hooks.join("pre-commit"), "theirs\n").unwrap();
-        assert_eq!(hooks_already_in_git(&dir), Some("pre-commit".to_string()));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_with_no_hooks_directory_holds_no_hooks_of_its_own() {
-        let dir = crate::testdir::make("init-hooks-none");
-        assert_eq!(hooks_already_in_git(&dir), None);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn every_hook_a_project_wrote_is_named() {
-        let dir = crate::testdir::make("init-hooks-several");
-        let hooks = dir.join(".git/hooks");
-        fs::create_dir_all(&hooks).unwrap();
-        fs::write(hooks.join("pre-push"), "").unwrap();
-        fs::write(hooks.join("commit-msg"), "").unwrap();
-        assert_eq!(
-            hooks_already_in_git(&dir),
-            Some("commit-msg, pre-push".to_string())
-        );
+    fn every_hook_a_project_wrote_is_named_and_no_sample_git_ships() {
+        let samples = [
+            (".git/hooks/pre-commit.sample", ""),
+            (".git/hooks/pre-push.sample", ""),
+        ];
+        let beside = [
+            samples[0],
+            samples[1],
+            (".git/hooks/pre-commit", "theirs\n"),
+        ];
+        let several = [(".git/hooks/pre-push", ""), (".git/hooks/commit-msg", "")];
+        for (files, want, why) in [
+            (&[][..], None, "a tree with no hooks directory"),
+            (&samples[..], None, "the samples git ships"),
+            (&beside[..], Some("pre-commit"), "a hook beside the samples"),
+            (
+                &several[..],
+                Some("commit-msg, pre-push"),
+                "every hook a project wrote",
+            ),
+        ] {
+            let dir = crate::testdir::tree("init-hooks-own", files);
+            assert_eq!(hooks_already_in_git(&dir).as_deref(), want, "{why}");
+        }
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_project_with_its_own_hooks_keeps_them_untouched() {
-        let dir = git_repo("init-hooks-theirs");
-        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
-        std::fs::write(dir.join(".git/hooks/pre-commit"), "theirs\n").unwrap();
+        let dir = git_repo("init-hooks-theirs", &[]);
+        let theirs = dir.join(".git/hooks/pre-commit");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "theirs\n").unwrap();
         install_hooks(&dir).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.join(".git/hooks/pre-commit")).unwrap(),
-            "theirs\n"
-        );
+        assert_eq!(fs::read_to_string(theirs).unwrap(), "theirs\n");
     }
 
+    /// A git that can declare a hook displaces nothing; an older git leaves the project's own hooks
+    /// alone and says so, and reads a hooks path already set rather than overwriting it.
     #[test]
-    fn a_git_that_can_declare_a_hook_displaces_nothing() {
-        assert_eq!(
-            wiring(GitRuns::Declared, None, Some("pre-commit".to_string())),
-            Wiring::Declare
-        );
-        assert_eq!(
-            wiring(GitRuns::Declared, Some("elsewhere".to_string()), None),
-            Wiring::Declare
-        );
-    }
-
-    #[test]
-    fn an_older_git_leaves_the_projects_own_hooks_alone_and_says_so() {
-        assert_eq!(
-            wiring(GitRuns::Files, None, Some("pre-commit".to_string())),
-            Wiring::Theirs("pre-commit".to_string())
-        );
-        assert_eq!(wiring(GitRuns::Files, None, None), Wiring::PointAt);
-    }
-
-    #[test]
-    fn a_hooks_path_already_set_is_read_rather_than_overwritten() {
-        assert_eq!(
-            wiring(GitRuns::Files, Some(DIR.to_string()), None),
-            Wiring::Ours
-        );
-        assert_eq!(
-            wiring(GitRuns::Files, Some("other/hooks".to_string()), None),
-            Wiring::Elsewhere("other/hooks".to_string())
-        );
+    fn each_git_and_each_hooks_path_gets_its_own_wiring() {
+        let named = |text: &str| Some(text.to_string());
+        for (runs, set, theirs, want) in [
+            (
+                GitRuns::Declared,
+                None,
+                named("pre-commit"),
+                Wiring::Declare,
+            ),
+            (GitRuns::Declared, named("elsewhere"), None, Wiring::Declare),
+            (
+                GitRuns::Files,
+                None,
+                named("pre-commit"),
+                Wiring::Theirs("pre-commit".into()),
+            ),
+            (GitRuns::Files, None, None, Wiring::PointAt),
+            (GitRuns::Files, named(DIR), None, Wiring::Ours),
+            (
+                GitRuns::Files,
+                named("other/hooks"),
+                None,
+                Wiring::Elsewhere("other/hooks".into()),
+            ),
+        ] {
+            let why = format!("{runs:?} {set:?} {theirs:?}");
+            assert_eq!(wiring(runs, set, theirs), want, "{why}");
+        }
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn executable_lookup_resolves_relative_paths_without_running_them() {
-        let dir = crate::testdir::make("hook-executable");
-        let bin = dir.join("bin");
-        fs::create_dir(&bin).unwrap();
-        let program = bin.join("chock");
-        fs::write(&program, "not a real program").unwrap();
+        let dir = crate::testdir::tree("hook-executable", &[("bin/chock", "not a real program")]);
+        let program = dir.join("bin/chock");
         make_executable(&program).unwrap();
         let path = std::env::join_paths([Path::new("absent"), Path::new("bin")]).unwrap();
-        assert_eq!(executable(&dir, "chock", &path), Ok(true));
-        assert_eq!(
-            executable(&dir, "bin/chock", std::ffi::OsStr::new("")),
-            Ok(true)
-        );
-        assert_eq!(
-            executable(&dir, &program.to_string_lossy(), std::ffi::OsStr::new("")),
-            Ok(true)
-        );
-        assert_eq!(executable(&dir, "missing", &path), Ok(false));
-        assert_eq!(executable(&dir, "bin", std::ffi::OsStr::new("")), Ok(false));
+        let full = program.to_string_lossy();
+        let here = std::ffi::OsStr::new("");
+        for (command, search, want) in [
+            ("chock", path.as_os_str(), true),
+            ("bin/chock", here, true),
+            (&full, here, true),
+            ("missing", &path, false),
+            ("bin", here, false),
+        ] {
+            assert_eq!(executable(&dir, command, search), Ok(want), "{command}");
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_nonexecutable_file_cannot_answer_for_a_hook_command() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::testdir::make("hook-not-executable");
-        fs::write(dir.join("chock"), "unused").unwrap();
-        fs::set_permissions(dir.join("chock"), fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            executable(&dir, "./chock", std::ffi::OsStr::new("")),
-            Ok(false)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_unreadable_command_target_is_not_reported_missing() {
-        let dir = crate::testdir::make("hook-unreadable");
+    fn a_file_nobody_can_execute_or_inspect_cannot_answer_for_a_hook_command() {
+        let dir = crate::testdir::tree("hook-not-executable", &[("chock", "unused")]);
+        crate::setup::testing::set_mode(&dir.join("chock"), 0o644);
+        let here = std::ffi::OsStr::new("");
+        assert_eq!(executable(&dir, "./chock", here), Ok(false));
         std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
-        assert!(
-            executable(&dir, "./loop", std::ffi::OsStr::new(""))
-                .unwrap_err()
-                .contains("cannot inspect")
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_tree_that_is_not_a_git_repository_gets_no_hooks_and_no_complaint() {
-        let dir = crate::testdir::make("init-nogit");
-        assert_eq!(install_hooks(&dir).unwrap(), String::new());
+        let unread = executable(&dir, "./loop", here).unwrap_err();
+        assert!(unread.contains("cannot inspect"), "{unread}");
     }
 
     #[test]
@@ -1054,7 +1009,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_project_below_the_top_of_its_repository_declares_its_hooks_at_the_top_under_its_own_names()
     {
-        let dir = git_repo("init-below");
+        let dir = git_repo("init-below", &[]);
         let below = dir.join("sub");
         fs::create_dir_all(&below).unwrap();
         let report = install_hooks(&below).unwrap();
@@ -1073,16 +1028,8 @@ mod tests {
         let report = from_above(&dir, "sub", GitRuns::Declared);
         assert!(report.contains("at the top for sub"), "{report}");
         for (name, _) in wired() {
-            let key = format!("hook.chock-{name}@sub.command");
-            let held = std::process::Command::new("git")
-                .args(["config", "--get", &key])
-                .current_dir(&dir)
-                .output()
-                .unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&held.stdout).trim(),
-                command_below(name, "sub")
-            );
+            let held = hook_command(&dir, &format!("chock-{name}@sub"));
+            assert_eq!(held, command_below(name, "sub"));
         }
     }
 

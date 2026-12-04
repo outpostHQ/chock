@@ -105,7 +105,8 @@ impl Totals {
 pub fn telling(survivors: &[Survivor]) -> BTreeMap<String, u64> {
     let mut counted = BTreeMap::new();
     for survivor in survivors.iter().filter(|s| s.signal() == Signal::Telling) {
-        *counted.entry(survivor.key()).or_insert(0) += 1;
+        let count = counted.entry(survivor.key()).or_insert(0);
+        *count = u64::saturating_add(*count, 1);
     }
     counted
 }
@@ -202,18 +203,18 @@ mod tests {
             ("src/a.rs#eq_op_invert".to_string(), 1),
             ("src/a.rs#continue_break_swap".to_string(), 1),
         ]));
-        let at = |operator: &str, line: u32| {
+        let told = |operator: &str, line: u32| {
             let said = format!("no test caught: does a thing ({operator})");
             Finding::at("src/a.rs", &said).line(line)
         };
-        let twice = [at("eq_op_invert", 3), at("eq_op_invert", 7)];
+        let twice = [told("eq_op_invert", 3), told("eq_op_invert", 7)];
         assert_eq!(sites_over(&found, &was), twice);
         assert_eq!(
             sites_over(&found, &Series::default()),
             [
                 twice[0].clone(),
                 twice[1].clone(),
-                at("continue_break_swap", 5)
+                told("continue_break_swap", 5)
             ]
         );
     }

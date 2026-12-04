@@ -11,10 +11,10 @@ use crate::setup::pins;
 /// What `init --local` did to the pin file.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Pinned {
-    /// Written like any other file: it shares no pin with chock's, or it is a link.
-    File(Written),
     /// An older chock wrote it, and it now holds this chock's pins and the project's own.
     Updated(Vec<String>),
+    /// Written like any other file: it shares no pin with chock's, or it is a link.
+    File(Written),
 }
 
 impl fmt::Display for Pinned {

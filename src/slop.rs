@@ -43,13 +43,15 @@ pub struct Block {
     pub length: usize,
 }
 
+/// Comment markers of each kind of file, longest first so `///` is not read as `//`.
+const RUST: &[&str] = &["///", "//!", "//"];
+const SLASH: &[&str] = &["///", "//"];
+const SLASH2: &[&str] = &["//"];
+const HASH: &[&str] = &["#"];
+
 /// Comment markers for a path, longest first so `///` is not read as `//`.
 #[must_use]
 pub fn markers_for(path: &str) -> Option<&'static [&'static str]> {
-    const RUST: &[&str] = &["///", "//!", "//"];
-    const SLASH: &[&str] = &["///", "//"];
-    const SLASH2: &[&str] = &["//"];
-    const HASH: &[&str] = &["#"];
     let name = path.rsplit('/').next().unwrap_or(path);
     if name == "justfile"
         || name == "Justfile"
@@ -82,16 +84,12 @@ pub fn is_exempt(text: &str) -> bool {
 
 /// The marker a line opens with, where the line counts toward a block.
 fn marker<'a>(line: &str, marks: &[&'a str]) -> Option<&'a str> {
-    if !counted(line) {
+    // A compiletest directive (`//@`) or a shebang is not a comment, and a doc section heading
+    // such as `/// # Errors` ends a block.
+    if line.starts_with("//@") || line.starts_with("#!") || SECTIONS.contains(&line.trim_end()) {
         return None;
     }
     marks.iter().find(|m| line.starts_with(**m)).copied()
-}
-
-/// Whether a line can count toward a block. A compiletest directive (`//@`) or a shebang is not a
-/// comment, and a doc section heading such as `/// # Errors` ends a block.
-fn counted(line: &str) -> bool {
-    !(line.starts_with("//@") || line.starts_with("#!") || SECTIONS.contains(&line.trim_end()))
 }
 
 /// Every block over the limit, as (first line, length). A block is a run of one marker, so a `///`
@@ -101,8 +99,7 @@ pub fn over_length_blocks(text: &str, marks: &[&str]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let (mut run, mut run_mark, mut start) = (0usize, None::<&str>, 0usize);
     let mut in_script_metadata = false;
-    for (i, line) in text.split('\n').enumerate() {
-        let n = i + 1;
+    for (number, line) in (1_usize..).zip(text.split('\n')) {
         let stripped = line.trim_start();
         // PEP 723 metadata: the run of `#` lines must stay contiguous for uv to read it.
         if stripped.starts_with("# ///") {
@@ -116,7 +113,7 @@ pub fn over_length_blocks(text: &str, marks: &[&str]) -> Vec<(usize, usize)> {
         }
         let mark = marker(stripped, marks);
         if mark.is_some() && mark == run_mark {
-            run += 1;
+            run = run.saturating_add(1);
             continue;
         }
         if run > MAX_BLOCK {
@@ -125,7 +122,7 @@ pub fn over_length_blocks(text: &str, marks: &[&str]) -> Vec<(usize, usize)> {
         if let Some(m) = mark {
             run = 1;
             run_mark = Some(m);
-            start = n;
+            start = number;
         } else {
             run = 0;
             run_mark = None;
@@ -191,13 +188,13 @@ pub fn render(hits: &[Block], root: &Path) -> String {
         "{} over {MAX_BLOCK} lines.\n",
         plural(hits.len(), "comment block")
     );
-    for h in hits {
+    for hit in hits {
         let _ = writeln!(
             out,
             "{}:{}: comment block of {} lines, over {MAX_BLOCK}",
-            crate::project::relative(root, &h.file),
-            h.line,
-            h.length
+            crate::project::relative(root, &hit.file),
+            hit.line,
+            hit.length
         );
     }
     out
@@ -231,11 +228,6 @@ pub fn render_json(hits: &[Block], root: &Path, chock_version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const RUST: &[&str] = &["///", "//!", "//"];
-    const SLASH: &[&str] = &["///", "//"];
-    const SLASH2: &[&str] = &["//"];
-    const HASH: &[&str] = &["#"];
 
     #[test]
     fn a_directory_in_either_skip_list_is_passed_over() {

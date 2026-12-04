@@ -10,6 +10,7 @@ use crate::gates::cargo::modcheck;
 use crate::gates::metrics::prodlines;
 use crate::project;
 use crate::run::report::{Finding, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 use crate::tokens::{Lexed, Tok};
 
@@ -19,17 +20,10 @@ pub(crate) mod scan;
 use scan::{FileScan, Helper, TestItem};
 
 /// The `testlint` gate: defects in tests that the compiler cannot see.
-pub const GATE: Gate = Gate {
-    name: "testlint",
-    about: "tests that assert nothing, cannot fail, return before they check, are skipped with no reason or are named for no claim, per file and rule",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("testlint-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new("testlint", Group::Quality, Kind::Debt {
         inspect,
         unit: "test defect(s)",
-    },
-};
+    }, "tests that assert nothing, cannot fail, return before they check, are skipped with no reason or are named for no claim, per file and rule").reading(Reads::tree("testlint-v1"));
 
 const NO_ASSERTION: &str = "no-assertion";
 const AMBIGUOUS: &str = "ambiguous-test-name";
@@ -94,15 +88,16 @@ fn waived(t: &TestItem, rule: &str) -> bool {
 fn assertionless(scans: &[FileScan]) -> Vec<Finding> {
     let helpers = asserting_helpers(scans);
     let mut found = Vec::new();
-    for s in scans {
+    for scan in scans {
         let generated =
-            |t: &TestItem| (t.attrs.end..t.body.start).any(|i| s.lexed.ident(i) == "in");
-        let checks = |t: &TestItem| has_an_assertion(&s.lexed, &t.body, &helpers);
-        let asserts = |t: &TestItem| generated(t) || per_test::expects_a_panic(s, t) || checks(t);
+            |t: &TestItem| (t.attrs.end..t.body.start).any(|i| scan.lexed.ident(i) == "in");
+        let checks = |t: &TestItem| has_an_assertion(&scan.lexed, &t.body, &helpers);
+        let asserts =
+            |t: &TestItem| generated(t) || per_test::expects_a_panic(scan, t) || checks(t);
         let silent = |t: &&TestItem| !waived(t, NO_ASSERTION) && !asserts(t);
-        found.extend(s.tests.iter().filter(silent).map(|t| {
+        found.extend(scan.tests.iter().filter(silent).map(|t| {
             let detail = format!("`{}` asserts nothing", t.name);
-            finding(&s.file, t.line, NO_ASSERTION, &detail)
+            finding(&scan.file, t.line, NO_ASSERTION, &detail)
         }));
     }
     found
@@ -113,20 +108,21 @@ fn assertionless(scans: &[FileScan]) -> Vec<Finding> {
 fn early_returns(scans: &[FileScan]) -> Vec<Finding> {
     let helpers = asserting_helpers(scans);
     let mut found = Vec::new();
-    for s in scans {
-        let lexed = &s.lexed;
+    for scan in scans {
+        let lexed = &scan.lexed;
         let functions: Vec<Range<usize>> = lexed.functions().into_iter().map(|it| it.1).collect();
-        for t in s.tests.iter().filter(|t| !waived(t, EARLY_RETURN)) {
-            let Some(at) = quitting_return(lexed, &t.body, &functions) else {
+        for test in scan.tests.iter().filter(|test| !waived(test, EARLY_RETURN)) {
+            let Some(quit) = quitting_return(lexed, &test.body, &functions) else {
                 continue;
             };
-            if checked_only_after(lexed, &t.body, at, &helpers) {
+            if checked_only_after(lexed, &test.body, quit, &helpers) {
                 let detail = format!(
                     "`{}` returns on line {} before it asserts anything, so it passes without a \
                      check: fail instead, or drop the return and mark the test `#[ignore = \"why\"]`",
-                    t.name, lexed.line[at]
+                    test.name,
+                    lexed.line.get(quit).copied().unwrap_or_default()
                 );
-                found.push(finding(&s.file, t.line, EARLY_RETURN, &detail));
+                found.push(finding(&scan.file, test.line, EARLY_RETURN, &detail));
             }
         }
     }
@@ -142,11 +138,12 @@ fn quitting_return(
 ) -> Option<usize> {
     let nested = nested_blocks(lexed, body, functions);
     let unit = [Tok::Open('('), Tok::Close(')')];
-    let ok = |i: usize| lexed.ident(i) == "Ok" && lexed.inside(i + 1) == unit;
+    let ok = |i: usize| lexed.ident(i) == "Ok" && lexed.inside(i.saturating_add(1)) == unit;
     let ends = |i: usize| lexed.is_punct(i, ';') || lexed.toks.get(i) == Some(&Tok::Close('}'));
     let outside = |i: &usize| !nested.iter().any(|block| block.contains(i));
-    let quits = |&i: &usize| lexed.ident(i) == "return" && (ends(i + 1) || ok(i + 1));
-    body.clone().filter(outside).find(quits)
+    let quits = |i: usize| ends(i) || ok(i);
+    let returns = |&i: &usize| lexed.ident(i) == "return" && quits(i.saturating_add(1));
+    body.clone().filter(outside).find(returns)
 }
 
 /// Whether the tokens of `body` before `at` check nothing, and those from `at` on check something.
@@ -166,11 +163,12 @@ fn checked_only_after(
 /// The token ranges in a test's body that a `return` leaves without leaving the test: a nested
 /// function, and the block of a closure or of an `async` block.
 fn nested_blocks(lexed: &Lexed, body: &Range<usize>, fns: &[Range<usize>]) -> Vec<Range<usize>> {
-    let inner = body.start + 1..body.end;
+    let inner = body.start.saturating_add(1)..body.end;
     let within = |block: &&Range<usize>| inner.contains(&block.start);
     let after = |i: usize| lexed.is_punct(i, '|') || matches!(lexed.ident(i), "async" | "move");
-    let opens = |i: &usize| lexed.opens(*i, '{') && after(i - 1);
-    let blocks = inner.clone().filter(opens).map(|i| i..lexed.pair[i] + 1);
+    let opens = |i: &usize| lexed.opens(*i, '{') && i.checked_sub(1).is_some_and(after);
+    let blocks =
+        (inner.clone().filter(opens)).filter_map(|i| Some(i..lexed.pair.get(i)?.saturating_add(1)));
     fns.iter().filter(within).cloned().chain(blocks).collect()
 }
 
@@ -216,12 +214,13 @@ fn fails_by_macro(lexed: &Lexed, body: Range<usize>) -> bool {
 fn names_one(lexed: &Lexed, body: Range<usize>, helpers: &BTreeSet<&str>) -> bool {
     let comma = |i: usize| lexed.is_punct(i, ',');
     let alone = |i: usize, next: usize| {
-        let starts = lexed.opens(i - 1, '(') || comma(i - 1);
+        let before = i.checked_sub(1);
+        let starts = before.is_some_and(|at| lexed.opens(at, '(') || comma(at));
         let ends = lexed.toks.get(next) == Some(&Tok::Close(')')) || comma(next);
         starts && ends
     };
     let named = |i: usize| {
-        let next = past_turbofish(lexed, i + 1);
+        let next = past_turbofish(lexed, i.saturating_add(1));
         lexed.opens(next, '(') || alone(i, next)
     };
     body.into_iter()
@@ -230,19 +229,22 @@ fn names_one(lexed: &Lexed, body: Range<usize>, helpers: &BTreeSet<&str>) -> boo
 
 /// The token after the turbofish `::<…>` that starts at `i`, or `i` when none starts there.
 fn past_turbofish(lexed: &Lexed, i: usize) -> usize {
-    let starts = lexed.is_punct(i, ':') && lexed.is_punct(i + 1, ':') && lexed.is_punct(i + 2, '<');
-    let (mut cursor, mut depth) = (i + 2, 0_usize);
-    while starts && cursor < lexed.toks.len() {
+    let ahead = |by: usize| i.saturating_add(by);
+    let starts =
+        lexed.is_punct(i, ':') && lexed.is_punct(ahead(1), ':') && lexed.is_punct(ahead(2), '<');
+    let (mut cursor, mut depth) = (ahead(2), 0_usize);
+    while let Some(tok) = lexed.toks.get(cursor).filter(|_| starts) {
         // The `>` of an `->` closes no angle bracket.
-        let arrow = matches!(lexed.toks[cursor - 1], Tok::Punct('-', true));
-        match lexed.toks[cursor] {
-            Tok::Punct('<', _) => depth += 1,
+        let before = cursor.checked_sub(1).and_then(|at| lexed.toks.get(at));
+        let arrow = matches!(before, Some(Tok::Punct('-', true)));
+        match tok {
+            Tok::Punct('<', _) => depth = depth.saturating_add(1),
             Tok::Punct('>', _) if !arrow => depth = depth.saturating_sub(1),
-            Tok::Open(_) => cursor = lexed.pair[cursor],
+            Tok::Open(_) => cursor = lexed.pair.get(cursor).copied().unwrap_or(cursor),
             Tok::Close(_) => return i,
             Tok::Punct(..) | Tok::Ident(_) | Tok::Literal(_) => {}
         }
-        cursor += 1;
+        cursor = cursor.saturating_add(1);
         if depth == 0 {
             return cursor;
         }
@@ -252,7 +254,9 @@ fn past_turbofish(lexed: &Lexed, i: usize) -> usize {
 
 /// Whether the identifier at `i` is a macro call: a `!` with nothing between.
 fn invoked(lexed: &Lexed, i: usize) -> bool {
-    lexed.is_punct(i + 1, '!') && lexed.at[i].end == lexed.at[i + 1].start
+    let next = i.saturating_add(1);
+    let end = lexed.at.get(i).map(|it| it.end);
+    lexed.is_punct(next, '!') && end == lexed.at.get(next).map(|it| it.start)
 }
 
 /// Whether the tokens hold a shape that can fail a test: an assert or panic macro, an `unwrap`,
@@ -264,7 +268,7 @@ fn has_an_assertion(lexed: &Lexed, body: &Range<usize>, helpers: &BTreeSet<&str>
         let checks = name.contains("assert")
             || matches!(name, "unwrap" | "unwrap_err")
             || CHECKS.iter().any(|prefix| name.starts_with(prefix));
-        checks && (lexed.opens(i + 1, '(') || invoked(lexed, i))
+        checks && (lexed.opens(i.saturating_add(1), '(') || invoked(lexed, i))
     };
     fails(lexed, body, helpers) || body.clone().any(named_for_checking)
 }
@@ -277,7 +281,8 @@ fn ambiguous_names(scans: &[FileScan]) -> Vec<Finding> {
     let below = |file: &str| -> String {
         let parts: Vec<&str> = file.trim_end_matches(".rs").split('/').collect();
         let root = parts.iter().position(|part| ROOTS.contains(part));
-        let cut = root.map_or(0, |at| at + 1 + usize::from(parts.get(at) != Some(&"src")));
+        let step = |at: usize| if parts.get(at) == Some(&"src") { 1 } else { 2 };
+        let cut = root.map_or(0, |at| at.saturating_add(step(at)));
         let mut modules: Vec<&str> = parts.into_iter().skip(cut).collect();
         modules.pop_if(|last| matches!(*last, "lib" | "main" | "mod"));
         modules.iter().fold(String::new(), |mut out, part| {
@@ -286,25 +291,26 @@ fn ambiguous_names(scans: &[FileScan]) -> Vec<Finding> {
         })
     };
     let mut by_path: BTreeMap<String, Vec<(&str, &TestItem)>> = BTreeMap::new();
-    for s in scans {
-        let (lexed, file) = (&s.lexed, below(&s.file));
+    for scan in scans {
+        let (lexed, file) = (&scan.lexed, below(&scan.file));
         let inline = |(_, at): &(usize, &[Tok])| match at {
             [Tok::Ident(word), Tok::Ident(_), Tok::Open('{')] => word == "mod",
             _ => false,
         };
         let found = lexed.toks.windows(3).enumerate().filter(inline);
         let mods: Vec<usize> = found.map(|(i, _)| i).collect();
-        let within = |i: usize| i..=lexed.pair[i + 2];
-        for t in &s.tests {
-            let ends = [t.attrs.start, t.body.end];
+        let within = |i: usize| i..=lexed.pair.get(i.saturating_add(2)).copied().unwrap_or(i);
+        for test in &scan.tests {
+            let ends = [test.attrs.start, test.body.end];
             let holds = |i: &&usize| ends.iter().all(|at| within(**i).contains(at));
-            let around = mods.iter().filter(holds).map(|i| lexed.ident(i + 1));
+            let after = |i: &usize| lexed.ident(i.saturating_add(1));
+            let around = mods.iter().filter(holds).map(after);
             let inner = around.fold(String::new(), |mut out, name| {
                 let _ = write!(out, "{name}::");
                 out
             });
-            let named = by_path.entry(format!("{file}{inner}{}", t.name));
-            named.or_default().push((s.file.as_str(), t));
+            let named = by_path.entry(format!("{file}{inner}{}", test.name));
+            named.or_default().push((scan.file.as_str(), test));
         }
     }
     let mut found = Vec::new();
@@ -596,13 +602,13 @@ mod tests {
     #[test]
     fn a_skip_must_say_why() {
         let skip = |attr: &str| broken(&format!("#[test]\n{attr}"), "assert!(seen);").join("\n");
-        let no =
+        let bare =
             "src/thing.rs:1: ignore-without-reason: `reads_a_file` is #[ignore] with no reason";
         let empty = "src/thing.rs:1: ignore-without-reason: `reads_a_file` is #[ignore] with an empty reason";
-        assert_eq!(skip("#[ignore]"), no);
+        assert_eq!(skip("#[ignore]"), bare);
         assert_eq!(skip("#[ignore = \"\"]"), empty);
         assert_eq!(skip("#[ignore = \"  \"]"), empty);
-        assert_eq!(skip("#[ignore = \"needs a bucket\"]\n#[ignore]"), no);
+        assert_eq!(skip("#[ignore = \"needs a bucket\"]\n#[ignore]"), bare);
         assert_eq!(skip("#[ignore = \"needs a bucket\"]"), "");
         assert_eq!(skip("#[ignored]"), "");
         assert_eq!(skip("/// #[ignore]"), "");
@@ -831,8 +837,6 @@ mod tests {
                 ),
             ],
         );
-        let inspection = inspect(&ctx).unwrap();
-        assert_eq!(Finding::rendered(&inspection.blockers), [""; 0]);
         let pipe = "harness-without-pipefail: a pipe in this script hides a failed command: it does not `set -o pipefail`";
         let plain = "harness-without-pipefail: a pipe in this script hides a failed command, and its `sh` may not know `pipefail`: give it a bash shebang with `set -o pipefail`, or no pipe";
         let twin =
@@ -849,7 +853,7 @@ mod tests {
             "tests/it.rs:3: tautological-assertion: `it_works` contains `assert!(true)`"
                 .to_string(),
         ];
-        assert_eq!(Finding::rendered(&inspection.debt), expected);
+        assert_eq!(crate::gates::testing::debt(inspect(&ctx)), expected);
     }
 
     #[test]
@@ -887,8 +891,7 @@ mod tests {
     fn a_source_that_cannot_be_read_stops_the_gate_and_is_named() {
         let files = [("Cargo.toml", ""), ("src/lib.rs", "")];
         let ctx = crate::testdir::Held::tree("testlint-unread", &files);
-        std::fs::write(ctx.root.join("src/lib.rs"), [0xff, 0xfe]).unwrap();
-        let err = inspect(&ctx).map(|found| found.debt).unwrap_err();
+        let err = crate::gates::testing::unreadable(&ctx, "src/lib.rs", inspect);
         assert!(err.starts_with("src/lib.rs: "), "{err}");
     }
 }

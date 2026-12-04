@@ -7,22 +7,22 @@ use std::path::Path;
 use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 use crate::slop;
 
 /// The `echoes` gate: comments that only say what their code line says.
-pub const GATE: Gate = Gate {
-    name: "echoes",
-    about: "comments that say only what the code line under them says, per file",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("echoes-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "echoes",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "comment(s) that echo their line",
     },
-};
+    "comments that say only what the code line under them says, per file",
+)
+.reading(Reads::tree("echoes-v1"));
 
 /// The words a comment says that no line needs to: articles, joins, and the verbs of a getter.
 const FILLER: [&str; 36] = [
@@ -73,24 +73,24 @@ fn in_file(root: &Path, path: &Path) -> Result<Option<(String, Detail)>, String>
 /// that code line. `quotes` open the strings of the language, whose words a line does not say.
 fn echoes(src: &str, marks: &[&str], quotes: &[char]) -> Vec<(u32, u32)> {
     let lines: Vec<&str> = src.lines().map(str::trim).collect();
-    let (mut found, mut at) = (Vec::new(), 0);
-    while let Some(start) = (at..lines.len()).find(|&i| opener(lines[i], marks).is_some()) {
-        let mark = opener(lines[start], marks).unwrap_or_default();
-        let end = (start..lines.len()).find(|&i| opener(lines[i], marks) != Some(mark));
+    let opens = |index: &usize| lines.get(*index).and_then(|line| opener(line, marks));
+    let (mut found, mut from) = (Vec::new(), 0);
+    while let Some(start) = (from..lines.len()).find(|index| opens(index).is_some()) {
+        let mark = opens(&start).unwrap_or_default();
+        let end = (start..lines.len()).find(|index| opens(index) != Some(mark));
         let end = end.unwrap_or(lines.len());
-        let said: Vec<&str> = lines[start..end]
-            .iter()
-            .map(|line| &line[mark.len()..])
+        let said: Vec<&str> = (lines.get(start..end).unwrap_or_default().iter())
+            .map(|line| line.strip_prefix(mark).unwrap_or(line))
             .collect();
-        let code = under(&lines, end, marks).filter(|&code| echoed(&said, lines[code], quotes));
-        found.extend(code.map(|code| (number(start), number(code))));
-        at = end;
+        let code = under(&lines, end, marks).filter(|(_, code)| echoed(&said, code, quotes));
+        found.extend(code.map(|(code, _)| (number(start), number(code))));
+        from = end;
     }
     found
 }
 
 fn number(index: usize) -> u32 {
-    u32::try_from(index + 1).unwrap_or(u32::MAX)
+    u32::try_from(index).map_or(u32::MAX, |index| index.saturating_add(1))
 }
 
 /// The marker a comment line opens with; an inner doc, a directive (`//@`) or a shebang opens none.
@@ -100,18 +100,20 @@ fn opener<'m>(line: &str, marks: &[&'m str]) -> Option<&'m str> {
     mark.copied().filter(|_| !other)
 }
 
-/// The index of the code line at `from` or below it past attributes and decorators; none where a
-/// blank line or a comment comes first.
-fn under(lines: &[&str], from: usize, marks: &[&str]) -> Option<usize> {
-    let mut open = 0;
-    let (at, line) = lines.iter().enumerate().skip(from).find(|(_, line)| {
+/// The index and text of the code line at `from` or below it past attributes and decorators; none
+/// where a blank line or a comment comes first.
+fn under<'a>(lines: &[&'a str], from: usize, marks: &[&str]) -> Option<(usize, &'a str)> {
+    let mut open: usize = 0;
+    let (index, line) = lines.iter().enumerate().skip(from).find(|(_, line)| {
         let attribute = open > 0 || line.starts_with("#[") || line.starts_with('@');
         let count = |of: &[char]| line.chars().filter(|c| of.contains(c)).count();
-        open = (open + count(&['[', '('])).saturating_sub(count(&[']', ')']));
+        open = open
+            .saturating_add(count(&['[', '(']))
+            .saturating_sub(count(&[']', ')']));
         !attribute
     })?;
     let comment = marks.iter().any(|mark| line.starts_with(mark));
-    (!line.is_empty() && !comment).then_some(at)
+    (!line.is_empty() && !comment).then_some((index, *line))
 }
 
 /// Whether every word `said` stands in `code`, where `said` is no note, heading or code fence.
@@ -128,20 +130,20 @@ fn echoed(said: &[&str], code: &str, quotes: &[char]) -> bool {
 /// Whether a block opens with a note's tag, such as `SAFETY:` or `TODO`.
 fn tagged(text: &str) -> bool {
     let tag: String = text.chars().take_while(char::is_ascii_uppercase).collect();
-    let rest = &text[tag.len()..];
+    let rest = text.get(tag.len()..).unwrap_or_default();
     tag.len() > 1 && (rest.starts_with([':', '(']) || TAGS.contains(&tag.as_str()))
 }
 
 /// `code` with each string blanked, so a word in a string is no word the line says.
 fn unquoted(code: &str, quotes: &[char]) -> String {
     let (mut out, mut open, mut escaped) = (String::new(), None, false);
-    for c in code.chars() {
+    for character in code.chars() {
         match open {
-            None if quotes.contains(&c) => open = Some(c),
-            None => out.push(c),
+            None if quotes.contains(&character) => open = Some(character),
+            None => out.push(character),
             Some(_) if escaped => escaped = false,
-            Some(_) if c == '\\' => escaped = true,
-            Some(quote) if c == quote => {
+            Some(_) if character == '\\' => escaped = true,
+            Some(quote) if character == quote => {
                 open = None;
                 out.push(' ');
             }
@@ -161,17 +163,18 @@ fn words(text: &str) -> BTreeSet<String> {
 
 /// A run split where its case turns, in lower case: `HTTPServer2` is `http` and `server2`.
 fn parts(run: &str) -> Vec<String> {
-    let chars: Vec<char> = run.chars().collect();
-    let mut parts = vec![String::new()];
-    for (at, &c) in chars.iter().enumerate() {
-        let (before, next) = (at.checked_sub(1).map(|at| chars[at]), chars.get(at + 1));
+    let mut chars = run.chars().peekable();
+    let (mut parts, mut before) = (vec![String::new()], None::<char>);
+    while let Some(letter) = chars.next() {
+        let next = chars.peek();
         let acronym_ends = |b: char| b.is_uppercase() && next.is_some_and(|n| n.is_lowercase());
-        if c.is_uppercase() && before.is_some_and(|b| !b.is_uppercase() || acronym_ends(b)) {
+        if letter.is_uppercase() && before.is_some_and(|b| !b.is_uppercase() || acronym_ends(b)) {
             parts.push(String::new());
         }
         if let Some(part) = parts.last_mut() {
-            part.extend(c.to_lowercase());
+            part.extend(letter.to_lowercase());
         }
+        before = Some(letter);
     }
     parts
 }
@@ -296,7 +299,7 @@ mod tests {
         );
         let read = measure(&ctx).unwrap();
         assert_eq!(read.series, Series([("src/a.rs".to_string(), 2)].into()));
-        let detail = &read.details["src/a.rs"];
+        let detail = read.details.get("src/a.rs").unwrap();
         assert_eq!(detail.line, Some(1));
         let spans: Vec<_> = detail
             .places

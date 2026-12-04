@@ -52,9 +52,11 @@ impl Drop for Entered {
     }
 }
 
-/// A watchdog that also reads one started tree's memory into the thread's peak, once a second.
+/// A watchdog that also reads one started tree's memory into the thread's peak, once a second,
+/// and refuses past the pace's deadline.
 pub(super) struct Sampled<'a> {
     inner: &'a mut dyn super::Watchdog,
+    paced: Option<super::paced::Paced>,
     peak: Option<Arc<Peak>>,
     root: u32,
     read: fn(u32) -> u64,
@@ -65,13 +67,20 @@ pub(super) struct Sampled<'a> {
 }
 
 impl<'a> Sampled<'a> {
-    pub(super) fn new(inner: &'a mut dyn super::Watchdog, root: u32) -> Self {
-        Self::with(inner, root, tree_mb)
+    pub(super) fn new(
+        inner: &'a mut dyn super::Watchdog,
+        paced: super::paced::Paced,
+        root: u32,
+    ) -> Self {
+        let mut sampled = Self::with(inner, root, tree_mb);
+        sampled.paced = Some(paced);
+        sampled
     }
 
     fn with(inner: &'a mut dyn super::Watchdog, root: u32, read: fn(u32) -> u64) -> Self {
         Self {
             inner,
+            paced: None,
             peak: current(),
             root,
             read,
@@ -104,7 +113,15 @@ impl<'a> Sampled<'a> {
 
 impl super::Watchdog for Sampled<'_> {
     fn poll(&mut self) -> Result<(), String> {
-        self.sample().and_then(|()| self.inner.poll())
+        let paced = |sampled: &mut Self| {
+            sampled
+                .paced
+                .as_mut()
+                .map_or(Ok(()), super::paced::Paced::check)
+        };
+        self.sample()
+            .and_then(|()| self.inner.poll())
+            .and_then(|()| paced(self))
     }
     fn complete(&mut self) -> Result<(), String> {
         self.inner.complete()
@@ -181,18 +198,6 @@ mod tests {
         assert!(current().is_none(), "each guard puts back what it found");
     }
 
-    /// Refuses on each call, so a test sees that the inner watchdog still decides.
-    struct Refuses;
-
-    impl Watchdog for Refuses {
-        fn poll(&mut self) -> Result<(), String> {
-            Err("poll".to_string())
-        }
-        fn complete(&mut self) -> Result<(), String> {
-            Err("complete".to_string())
-        }
-    }
-
     static READS: AtomicU64 = AtomicU64::new(0);
 
     fn counted(root: u32) -> u64 {
@@ -202,7 +207,9 @@ mod tests {
 
     #[test]
     fn a_tree_is_read_at_most_once_a_second_and_its_share_goes_when_it_ends() {
-        let (mut quiet, mut refuses) = ((), Refuses);
+        // Refuses on each call, so a test sees that the inner watchdog still decides.
+        let refuses = super::super::Answering::new(Some("poll"), Some("complete"));
+        let (mut quiet, mut refuses) = ((), refuses);
         Sampled::with(&mut quiet, 9, counted).poll().unwrap();
         assert_eq!(READS.load(Ordering::Relaxed), 0, "no gate, nothing read");
         let gate = Arc::new(Peak::default());

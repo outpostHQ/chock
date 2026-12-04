@@ -14,26 +14,26 @@ use crate::gates::metrics::{bigfiles, prodlines};
 use crate::project;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// Lines a part must hold, and lines the file must keep without it, before a move is worth a file.
 pub const PART: usize = 100;
 
 /// The `splits` gate: parts of a file that could move to a child module.
-pub const GATE: Gate = Gate {
-    name: "splits",
-    about: "a file gains a part of 100 lines or more that only one private item uses, so it could \
-            be a module of its own",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("splits-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "splits",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
-        // Keyed by file and counted in parts, so an edit inside a part never trips the gate.
+
         keys: Keys::Items,
         unit: "movable parts",
     },
-};
+    "a file gains a part of 100 lines or more that only one private item uses, so it could \
+     be a module of its own",
+)
+.reading(Reads::tree("splits-v1"));
 
 /// Files under the `bigfiles` budget with a part that could leave them; `bigfiles` names the
 /// parts of a file over it.
@@ -285,7 +285,7 @@ fn nodes(file: &syn::File, outside: &dyn Fn(&str) -> bool) -> Vec<Node> {
             continue;
         }
         let node = node(item, &seen);
-        if is_type(item) && !node.names.is_empty() {
+        if is_type(item) {
             types.push(nodes.len());
         }
         nodes.push(node);
@@ -332,7 +332,9 @@ fn seen(item: &Item) -> Seen<'_> {
         Item::Macro(it) => pinned(&it.attrs, it.ident.as_ref()),
         Item::Impl(it) => pinned(&it.attrs, None),
         // A `use` or a foreign block keeps what it names in the file, test-gated or not.
-        _ => pinned(&[], None),
+        Item::Use(_) | Item::ForeignMod(_) | Item::ExternCrate(_) | Item::Verbatim(_) | _ => {
+            pinned(&[], None)
+        }
     }
 }
 
@@ -362,9 +364,10 @@ fn node(item: &Item, seen: &Seen<'_>) -> Node {
     if let Item::Trait(it) = item {
         names.extend(it.items.iter().filter_map(trait_method));
     }
-    let spans = match item {
-        Item::Use(_) => Vec::new(),
-        _ => vec![span_of(item)],
+    let spans = if matches!(item, Item::Use(_)) {
+        Vec::new()
+    } else {
+        vec![span_of(item)]
     };
     Node {
         names,
@@ -376,27 +379,29 @@ fn node(item: &Item, seen: &Seen<'_>) -> Node {
 }
 
 fn trait_method(member: &TraitItem) -> Option<String> {
-    match member {
-        TraitItem::Fn(it) => Some(it.sig.ident.to_string()),
-        _ => None,
-    }
+    let TraitItem::Fn(it) = member else {
+        return None;
+    };
+    Some(it.sig.ident.to_string())
 }
 
 fn impl_method(member: &ImplItem) -> Option<String> {
-    match member {
-        ImplItem::Fn(it) => Some(it.sig.ident.to_string()),
-        _ => None,
-    }
+    let ImplItem::Fn(it) = member else {
+        return None;
+    };
+    Some(it.sig.ident.to_string())
 }
 
 /// Joins an `impl` to the local type it is for; an `impl` for any other type stays where it is.
 /// The last type of a name wins, as a later definition hides an earlier one.
 fn attach(nodes: &mut Vec<Node>, types: &[usize], block: &ItemImpl) {
     let named = |name: String| {
-        let found = types.iter().rev().copied();
-        found
-            .into_iter()
-            .find(|&at| nodes[at].names.first() == Some(&name))
+        let first = |at: &usize| nodes.get(*at).and_then(|node| node.names.first());
+        types
+            .iter()
+            .rev()
+            .copied()
+            .find(|at| first(at) == Some(&name))
     };
     let index = if let Some(index) = self_name(&block.self_ty).and_then(named) {
         index
@@ -410,7 +415,9 @@ fn attach(nodes: &mut Vec<Node>, types: &[usize], block: &ItemImpl) {
     };
     let mut uses = Names::default();
     uses.visit_item_impl(block);
-    let node = &mut nodes[index];
+    let Some(node) = nodes.get_mut(index) else {
+        return;
+    };
     node.uses.extend(uses.0);
     node.spans.push(span_of(block));
     if block.trait_.is_none() {
@@ -420,13 +427,14 @@ fn attach(nodes: &mut Vec<Node>, types: &[usize], block: &ItemImpl) {
 }
 
 fn self_name(ty: &Type) -> Option<String> {
-    match ty {
-        Type::Path(path) if path.qself.is_none() => {
-            path.path.segments.last().map(|it| it.ident.to_string())
-        }
-        Type::Reference(reference) => self_name(&reference.elem),
-        _ => None,
+    if let Type::Reference(reference) = ty {
+        return self_name(&reference.elem);
     }
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last().filter(|_| path.qself.is_none());
+    last.map(|it| it.ident.to_string())
 }
 
 fn span_of(node: &impl Spanned) -> (usize, usize) {
@@ -445,17 +453,22 @@ impl<'ast> Visit<'ast> for Names {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        token_words(mac.tokens.clone(), &mut |word| {
-            self.0.insert(word);
-        });
+        self.words(mac.tokens.clone());
     }
 
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         if let Meta::List(list) = &attr.meta {
-            token_words(list.tokens.clone(), &mut |word| {
-                self.0.insert(word);
-            });
+            self.words(list.tokens.clone());
         }
+    }
+}
+
+impl Names {
+    /// Each word of `tokens`, which the parser leaves unread inside a macro or an attribute.
+    fn words(&mut self, tokens: TokenStream) {
+        token_words(tokens, &mut |word| {
+            self.0.insert(word);
+        });
     }
 }
 
@@ -484,16 +497,13 @@ fn edges(nodes: &[Node]) -> Vec<Vec<usize>> {
         .enumerate()
         .map(|(index, node)| targets(node, index, &named))
         .collect();
-    edges.push(
-        (0..nodes.len())
-            .filter(|&index| nodes[index].entered)
-            .collect(),
-    );
+    let entered = (0..).zip(nodes).filter(|(_, node)| node.entered);
+    edges.push(entered.map(|(index, _)| index).collect());
     edges
 }
 
 fn targets(node: &Node, index: usize, named: &HashMap<&str, Vec<usize>>) -> Vec<usize> {
-    let mut to: Vec<usize> = node
+    let mut found: Vec<usize> = node
         .uses
         .iter()
         .filter_map(|word| named.get(word.as_str()))
@@ -501,35 +511,32 @@ fn targets(node: &Node, index: usize, named: &HashMap<&str, Vec<usize>>) -> Vec<
         .copied()
         .filter(|&other| other != index)
         .collect();
-    to.sort_unstable();
-    to.dedup();
-    to
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// Gives the outside an edge to each node it cannot reach, so code nothing calls still keeps what
 /// it calls in the file.
 fn reach_all(edges: &mut [Vec<usize>], root: usize) {
-    let mut reached = vec![false; edges.len()];
-    for node in postorder(edges, root) {
-        reached[node] = true;
+    let reached: HashSet<usize> = postorder(edges, root).into_iter().collect();
+    let missed = (0..edges.len()).filter(|node| !reached.contains(node));
+    if let Some(outside) = edges.get_mut(root) {
+        outside.extend(missed);
     }
-    let missed: Vec<usize> = (0..reached.len()).filter(|&node| !reached[node]).collect();
-    edges[root].extend(missed);
 }
 
 fn postorder(edges: &[Vec<usize>], root: usize) -> Vec<usize> {
-    let mut seen = vec![false; edges.len()];
+    let mut seen = HashSet::from([root]);
     let mut order = Vec::new();
     let mut stack = vec![(root, 0)];
-    seen[root] = true;
     while let Some((node, next)) = stack.pop() {
-        let Some(&child) = edges[node].get(next) else {
+        let Some(&child) = edges.get(node).and_then(|it| it.get(next)) else {
             order.push(node);
             continue;
         };
         stack.push((node, next.saturating_add(1)));
-        if !seen[child] {
-            seen[child] = true;
+        if seen.insert(child) {
             stack.push((child, 0));
         }
     }
@@ -542,24 +549,25 @@ fn dominators(edges: &[Vec<usize>], root: usize) -> Vec<usize> {
     let order = postorder(edges, root);
     let mut rank = vec![0; edges.len()];
     for (at, &node) in order.iter().enumerate() {
-        rank[node] = at;
+        rank.get_mut(node).into_iter().for_each(|it| *it = at);
     }
     let preds = predecessors(edges);
     let mut idom = vec![usize::MAX; edges.len()];
-    idom[root] = root;
+    idom.get_mut(root).into_iter().for_each(|it| *it = root);
     let mut changed = true;
     while changed {
         changed = false;
         for &node in order.iter().rev().skip(1) {
-            let found = preds[node]
-                .iter()
-                .copied()
-                .filter(|&pred| idom[pred] != usize::MAX)
-                .reduce(|left, right| meet(&idom, &rank, left, right));
+            let found = (preds.get(node).into_iter().flatten().copied())
+                .filter(|&pred| matches!(idom.get(pred), Some(&it) if it != usize::MAX))
+                .map(Some)
+                .reduce(|left, right| meet(&idom, &rank, left?, right?))
+                .flatten();
             if let Some(found) = found
-                && idom[node] != found
+                && let Some(slot) = idom.get_mut(node)
+                && *slot != found
             {
-                idom[node] = found;
+                *slot = found;
                 changed = true;
             }
         }
@@ -571,19 +579,21 @@ fn predecessors(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut preds = vec![Vec::new(); edges.len()];
     for (from, to) in edges.iter().enumerate() {
         for &node in to {
-            preds[node].push(from);
+            if let Some(list) = preds.get_mut(node) {
+                list.push(from);
+            }
         }
     }
     preds
 }
 
 /// The nearest node that dominates both, found by walking up from the one ranked lower.
-fn meet(idom: &[usize], rank: &[usize], mut left: usize, mut right: usize) -> usize {
+fn meet(idom: &[usize], rank: &[usize], mut left: usize, mut right: usize) -> Option<usize> {
     loop {
-        match rank[left].cmp(&rank[right]) {
-            Ordering::Less => left = idom[left],
-            Ordering::Greater => right = idom[right],
-            Ordering::Equal => return left,
+        match rank.get(left)?.cmp(rank.get(right)?) {
+            Ordering::Less => left = *idom.get(left)?,
+            Ordering::Greater => right = *idom.get(right)?,
+            Ordering::Equal => return Some(left),
         }
     }
 }
@@ -591,7 +601,8 @@ fn meet(idom: &[usize], rank: &[usize], mut left: usize, mut right: usize) -> us
 /// `node` and each node above it in the dominator tree, short of the outside.
 fn chain(idom: &[usize], node: usize) -> impl Iterator<Item = usize> + '_ {
     let root = idom.len().saturating_sub(1);
-    std::iter::successors(Some(node), move |&at| Some(idom[at])).take_while(move |&at| at != root)
+    std::iter::successors(Some(node), move |&at| idom.get(at).copied())
+        .take_while(move |&at| at != root)
 }
 
 /// The parts whose owner may move and holds enough, where no larger such part holds them. The file
@@ -600,18 +611,22 @@ fn owned(nodes: &[Node], idom: &[usize]) -> Vec<Part> {
     let mut held = vec![(0_usize, 0_usize); nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         for owner in chain(idom, index) {
-            held[owner].0 += node.spans.len();
-            held[owner].1 += node.lines();
+            if let Some((items, lines)) = held.get_mut(owner) {
+                *items = items.saturating_add(node.spans.len());
+                *lines = lines.saturating_add(node.lines());
+            }
         }
     }
     let lines: usize = nodes.iter().map(Node::lines).sum();
     let movable = |index: usize| {
-        let (items, size) = held[index];
-        !nodes[index].pinned && items >= 2 && size >= PART && lines.saturating_sub(size) >= PART
+        let (Some(node), Some(&(items, size))) = (nodes.get(index), held.get(index)) else {
+            return false;
+        };
+        !node.pinned && items >= 2 && size >= PART && lines.saturating_sub(size) >= PART
     };
-    (0..nodes.len())
-        .filter(|&index| movable(index) && !chain(idom, idom[index]).any(movable))
-        .map(|index| part(&nodes[index], held[index]))
+    (nodes.iter().zip(&held).enumerate())
+        .filter(|&(index, _)| movable(index) && !chain(idom, index).skip(1).any(movable))
+        .map(|(_, (node, &held))| part(node, held))
         .collect()
 }
 
@@ -644,7 +659,7 @@ mod tests {
         for call in calls {
             let _ = writeln!(out, "    {call}();");
         }
-        out.push_str(&"\n".repeat(lines.saturating_sub(calls.len() + 2)));
+        out.push_str(&"\n".repeat(lines.saturating_sub(calls.len().saturating_add(2))));
         out.push_str("}\n");
         out
     }
@@ -945,7 +960,7 @@ mod tests {
         let second = Place::at("can move out", "src/config.rs", 200)
             .through(260)
             .item("b");
-        assert_eq!(told.places[1], second);
+        assert_eq!(told.places.get(1), Some(&second));
         assert_eq!(
             told.fix.as_deref(),
             Some(
@@ -996,7 +1011,7 @@ mod tests {
         assert_eq!(read.series.get("src/big.rs"), Some(1));
         assert_eq!(read.series.get("src/flat.rs"), None);
         let told = read.details.remove("src/big.rs").unwrap();
-        assert_eq!(told.places[0].item.as_deref(), Some("a"));
+        assert_eq!(told.places.first().unwrap().item.as_deref(), Some("a"));
         assert!(told.fix.unwrap().ends_with("to `src/big/a.rs`"));
     }
 

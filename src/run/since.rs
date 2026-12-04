@@ -126,10 +126,6 @@ fn ago_text(seconds: u64) -> String {
 mod tests {
     use super::*;
 
-    fn report(gate: &str, verdict: Verdict) -> GateReport {
-        GateReport::new(gate, verdict, &format!("chock run {gate}"))
-    }
-
     fn last(gate: &str, verdict: Verdict, at: u64) -> BTreeMap<String, (Verdict, u64)> {
         BTreeMap::from([(gate.to_string(), (verdict, at))])
     }
@@ -143,7 +139,7 @@ mod tests {
         };
         let said = told(
             &last("testlint", Verdict::Pass, 1_000),
-            &[report("testlint", Verdict::Tripped)],
+            &[GateReport::ruled("testlint", Verdict::Tripped)],
             &modified,
             1_240,
         );
@@ -159,22 +155,17 @@ mod tests {
     #[test]
     fn a_gate_with_the_same_verdict_or_no_earlier_one_says_nothing() {
         let named = |_: SystemTime| Some(vec!["src/a.rs".to_string()]);
-        let passed = last("lint", Verdict::Pass, 1);
-        assert_eq!(
-            told(&passed, &[report("lint", Verdict::Pass)], &named, 9),
-            Vec::<String>::new()
-        );
-        let tripped = last("lint", Verdict::Tripped, 1);
-        assert_eq!(
-            told(&tripped, &[report("lint", Verdict::Tripped)], &named, 9),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            told(&passed, &[report("slop", Verdict::Tripped)], &named, 9),
-            Vec::<String>::new()
-        );
-        let refused = report("lint", Verdict::CannotRun);
-        assert_eq!(told(&passed, &[refused], &named, 9), Vec::<String>::new());
+        let (pass, trip) = (Verdict::Pass, Verdict::Tripped);
+        for (was, (gate, now)) in [
+            (pass, ("lint", pass)),
+            (trip, ("lint", trip)),
+            (pass, ("slop", trip)),
+            (pass, ("lint", Verdict::CannotRun)),
+        ] {
+            let reports = [GateReport::ruled(gate, now)];
+            let said = told(&last("lint", was, 1), &reports, &named, 9);
+            assert_eq!(said, Vec::<String>::new(), "{gate} {was:?} to {now:?}");
+        }
     }
 
     /// A gate with no earlier verdict, or with the same one, does not stop the reading of the gates
@@ -184,15 +175,20 @@ mod tests {
         let named = |_: SystemTime| Some(vec!["src/a.rs".to_string()]);
         let mut before = last("lint", Verdict::Pass, 1);
         before.extend(last("fmt", Verdict::Pass, 1));
-        let alone = told(&before, &[report("lint", Verdict::Tripped)], &named, 9);
+        let alone = told(
+            &before,
+            &[GateReport::ruled("lint", Verdict::Tripped)],
+            &named,
+            9,
+        );
         assert_eq!(
             alone,
             ["chock: lint was ok 8 s ago and is TRIPPED now; changed since then: src/a.rs"]
         );
         let reports = [
-            report("slop", Verdict::Tripped),
-            report("fmt", Verdict::Pass),
-            report("lint", Verdict::Tripped),
+            GateReport::ruled("slop", Verdict::Tripped),
+            GateReport::ruled("fmt", Verdict::Pass),
+            GateReport::ruled("lint", Verdict::Tripped),
         ];
         assert_eq!(told(&before, &reports, &named, 9), alone);
     }
@@ -202,7 +198,7 @@ mod tests {
         let named = |_: SystemTime| Some(["e", "d", "c", "b", "a"].map(String::from).to_vec());
         let said = told(
             &last("slop", Verdict::Tripped, 0),
-            &[report("slop", Verdict::Pass)],
+            &[GateReport::ruled("slop", Verdict::Pass)],
             &named,
             7_200,
         );
@@ -220,7 +216,7 @@ mod tests {
         let none = |_: SystemTime| Some(Vec::new());
         let said = told(
             &last("deps", Verdict::Pass, 0),
-            &[report("deps", Verdict::Tripped)],
+            &[GateReport::ruled("deps", Verdict::Tripped)],
             &none,
             5,
         );
@@ -234,7 +230,7 @@ mod tests {
         let unread = |_: SystemTime| None;
         let said = told(
             &last("deps", Verdict::Pass, 0),
-            &[report("deps", Verdict::Tripped)],
+            &[GateReport::ruled("deps", Verdict::Tripped)],
             &unread,
             5,
         );
@@ -257,7 +253,7 @@ mod tests {
         let dir = crate::testdir::make("since-before");
         assert!(before(&dir).gates.is_empty());
         assert_eq!(before(&dir).chock, None);
-        let mut kept = report("testlint", Verdict::Pass);
+        let mut kept = GateReport::ruled("testlint", Verdict::Pass);
         kept.ran_at = Some(1_000);
         crate::run::report::remember(&dir, &[kept], "0.1.0").unwrap();
         let held = before(&dir);

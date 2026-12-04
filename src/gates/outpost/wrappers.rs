@@ -15,22 +15,22 @@ use syn::{
 use crate::gates::metrics::{dead, lean, prodlines};
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Finding, Place};
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// Counts shipped functions that make one call and have one caller.
-pub const GATE: Gate = Gate {
-    name: "wrappers",
-    about: "shipped Rust functions that are one call and have one caller, which could make that \
-            call itself; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "wrappers",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "wrapper line(s)",
     },
-};
+    "shipped Rust functions that are one call and have one caller, which could make that \
+     call itself; needs `outpost`",
+)
+.reading(OUTPOST);
 
 const FIX: &str = "make each wrapper's call in its one caller, then remove the wrapper";
 
@@ -192,9 +192,11 @@ fn record(read: &mut Measurement, (node, caller, inner): (&Node, &str, &str), wh
         read.findings.push(finding);
         return;
     }
-    let lines = u64::from(node.end_line.saturating_sub(node.line) + 1);
-    read.series
-        .set(&node.file, read.series.get(&node.file).unwrap_or(0) + lines);
+    let lines = u64::from(node.end_line.saturating_sub(node.line).saturating_add(1));
+    read.series.set(
+        &node.file,
+        u64::saturating_add(read.series.get(&node.file).unwrap_or(0), lines),
+    );
     let fix = Some(FIX.to_string());
     let detail = read
         .details
@@ -402,59 +404,54 @@ impl Calls<'_> {
 /// Whether an expression does work or names a fact, which a wrapper's call does not, such as a
 /// branch, arithmetic, a closure, a built value, a literal, or a path to a constant or a variant.
 fn is_work(node: &Expr) -> bool {
-    match node {
-        Expr::Path(path) => path
-            .path
-            .segments
-            .last()
-            .is_some_and(|last| last.ident.to_string().starts_with(char::is_uppercase)),
-        Expr::Unary(unary) => !matches!(unary.op, UnOp::Deref(_)),
-        _ => matches!(
-            node,
-            Expr::Macro(_)
-                | Expr::Closure(_)
-                | Expr::Block(_)
-                | Expr::Unsafe(_)
-                | Expr::Async(_)
-                | Expr::If(_)
-                | Expr::Match(_)
-                | Expr::Loop(_)
-                | Expr::While(_)
-                | Expr::ForLoop(_)
-                | Expr::Assign(_)
-                | Expr::Let(_)
-                | Expr::Return(_)
-                | Expr::Break(_)
-                | Expr::Continue(_)
-                | Expr::Binary(_)
-                | Expr::Lit(_)
-                | Expr::Range(_)
-                | Expr::Struct(_)
-                | Expr::Array(_)
-                | Expr::Repeat(_)
-                | Expr::Tuple(_)
-        ),
+    if let Expr::Path(path) = node {
+        let last = path.path.segments.last();
+        return last.is_some_and(|last| last.ident.to_string().starts_with(char::is_uppercase));
     }
+    if let Expr::Unary(unary) = node {
+        return !matches!(unary.op, UnOp::Deref(_));
+    }
+    matches!(
+        node,
+        Expr::Macro(_)
+            | Expr::Closure(_)
+            | Expr::Block(_)
+            | Expr::Unsafe(_)
+            | Expr::Async(_)
+            | Expr::If(_)
+            | Expr::Match(_)
+            | Expr::Loop(_)
+            | Expr::While(_)
+            | Expr::ForLoop(_)
+            | Expr::Assign(_)
+            | Expr::Let(_)
+            | Expr::Return(_)
+            | Expr::Break(_)
+            | Expr::Continue(_)
+            | Expr::Binary(_)
+            | Expr::Lit(_)
+            | Expr::Range(_)
+            | Expr::Struct(_)
+            | Expr::Array(_)
+            | Expr::Repeat(_)
+            | Expr::Tuple(_)
+    )
 }
 
 impl<'ast> Visit<'ast> for Calls<'_> {
     /// A call's path is its callee, not an argument, so only its arguments are judged as work.
     fn visit_expr(&mut self, node: &'ast Expr) {
-        match node {
-            Expr::Call(call) => {
-                self.call(&call.func);
-                call.args.iter().for_each(|arg| self.visit_expr(arg));
-            }
-            Expr::MethodCall(call) => {
-                self.callees.push(call.method.to_string());
-                self.other |= call.method == *self.own;
-                self.visit_expr(&call.receiver);
-                call.args.iter().for_each(|arg| self.visit_expr(arg));
-            }
-            _ => {
-                self.other |= is_work(node);
-                visit::visit_expr(self, node);
-            }
+        if let Expr::Call(call) = node {
+            self.call(&call.func);
+            call.args.iter().for_each(|arg| self.visit_expr(arg));
+        } else if let Expr::MethodCall(call) = node {
+            self.callees.push(call.method.to_string());
+            self.other |= call.method == *self.own;
+            self.visit_expr(&call.receiver);
+            call.args.iter().for_each(|arg| self.visit_expr(arg));
+        } else {
+            self.other |= is_work(node);
+            visit::visit_expr(self, node);
         }
     }
 
@@ -614,7 +611,10 @@ mod tests {
         );
         let read = wrappers_in(&ctx, &serde_json::from_str(GRAPH).unwrap()).unwrap();
         assert_eq!(read.series, Series([("src/lib.rs".to_string(), 4)].into()));
-        let places: Vec<_> = read.details["src/lib.rs"]
+        let places: Vec<_> = read
+            .details
+            .get("src/lib.rs")
+            .unwrap()
             .places
             .iter()
             .map(|place| (place.line, place.last, place.item.as_deref()))
@@ -667,7 +667,7 @@ mod tests {
         let root: &Path = &scratch;
         let file = root.join(EXPORTED);
         let graph = exported(root, |_, argv| {
-            std::fs::write(argv[5], GRAPH).unwrap();
+            std::fs::write(argv.get(5).unwrap(), GRAPH).unwrap();
             Ok(Output::of(Some(0), "", ""))
         });
         assert_eq!(graph.map(|graph| graph.nodes.len()), Ok(17));
@@ -677,12 +677,12 @@ mod tests {
             exported(root, |_, _| Ok(Output::of(Some(1), "", "no index"))),
             exported(root, |_, _| Ok(Output::of(Some(0), "", ""))),
             exported(root, |_, argv| {
-                std::fs::write(argv[5], "{").unwrap();
+                std::fs::write(argv.get(5).unwrap(), "{").unwrap();
                 Ok(Output::of(Some(0), "", ""))
             }),
             exported(root, |_, argv| {
                 let unread = r#"{"header":{"unknown":[{"language":"rust","why":"cargo metadata failed","files":9}]},"nodes":[],"edges":[]}"#;
-                std::fs::write(argv[5], unread).unwrap();
+                std::fs::write(argv.get(5).unwrap(), unread).unwrap();
                 Ok(Output::of(Some(0), "", ""))
             }),
         ]

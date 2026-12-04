@@ -1,6 +1,7 @@
 //! Code for the tests. The same seed gives the same code.
 #![cfg(test)]
 
+use super::asked::Lines;
 use super::find::{LIMITS, Pair};
 use super::{Tree, written};
 
@@ -43,6 +44,18 @@ pub(crate) fn code(seed: u64, lines: usize) -> String {
     (0..lines).map(line).collect()
 }
 
+/// The code of `parts` seeds, each one of `kinds`, with at least `kinds - 1` lines each.
+pub(crate) fn assorted(dice: &mut Dice, parts: usize, kinds: usize) -> String {
+    let mut roll = || dice.roll(kinds);
+    let part = |_| {
+        code(
+            u64::try_from(roll()).unwrap().saturating_add(1),
+            kinds.saturating_sub(1).saturating_add(roll()),
+        )
+    };
+    (0..parts).map(part).collect()
+}
+
 /// One line of code in one of six forms.
 fn shaped(form: usize, [first, second, third]: &[String; 3], number: u64) -> String {
     match form {
@@ -69,6 +82,11 @@ pub(crate) fn paired(files: &[(&str, &str)]) -> (Tree, Vec<Pair>) {
     let tree = tree(files);
     let pairs = tree.pairs(LIMITS, None);
     (tree, pairs)
+}
+
+pub(crate) fn lines(file: &str, first: u32, last: u32) -> Lines {
+    let file = file.to_string();
+    Lines { file, first, last }
 }
 
 /// Five lines and 53 tokens that each of these tests copies.

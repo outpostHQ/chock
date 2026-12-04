@@ -85,9 +85,10 @@ fn once(root: &Path) -> Result<Held, Refused> {
 
 /// Only `WouldBlock` means another run holds the lock; any other error will not change by waiting.
 fn refused(e: &std::io::Error, path: &Path) -> Refused {
-    match e.kind() {
-        std::io::ErrorKind::WouldBlock => Refused::Held(held_by(path)),
-        _ => Refused::Broken(format!("cannot take {FILE}: {e}")),
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        Refused::Held(held_by(path))
+    } else {
+        Refused::Broken(format!("cannot take {FILE}: {e}"))
     }
 }
 
@@ -164,29 +165,20 @@ mod tests {
         assert_eq!(holder(&text).0, std::process::id().to_string());
     }
 
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_holder_that_never_lets_go_is_refused_once_the_turns_run_out() {
-        let dir = crate::testdir::make("lock-impatient");
-        let first = once(&dir).unwrap();
-        let refused = trying(&dir, 3, &|_| {}).unwrap_err();
-        assert!(
-            refused.starts_with("another chock run holds this tree"),
-            "{refused}"
-        );
-        drop(first);
-    }
-
+    /// A holder that never lets go refuses a waiting run too, once the turns run out.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_second_run_in_the_same_tree_is_refused_while_the_first_holds_it() {
         let dir = crate::testdir::make("lock-contended");
         let first = once(&dir).unwrap();
+        let waited = trying(&dir, 3, &|_| {}).unwrap_err();
         let refused = once(&dir).unwrap_err().why();
-        assert!(
-            refused.starts_with("another chock run holds this tree"),
-            "{refused}"
-        );
+        for told in [&waited, &refused] {
+            assert!(
+                told.starts_with("another chock run holds this tree"),
+                "{told}"
+            );
+        }
         assert!(
             refused.contains("is still running") && !refused.contains("delete"),
             "{refused}"

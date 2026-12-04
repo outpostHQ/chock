@@ -42,7 +42,7 @@ pub(super) fn image(reference: &[u8]) -> bool {
 /// What follows the last `@`, when a name stands before it.
 fn after_last_at(value: &[u8]) -> Option<&[u8]> {
     match value.iter().rposition(|&byte| byte == b'@') {
-        Some(at) if at > 0 => value.get(at + 1..),
+        Some(at) if at > 0 => value.get(at.checked_add(1)?..),
         _ => None,
     }
 }
@@ -81,12 +81,12 @@ mod tests {
         assert_eq!(pin("actions/checkout@v4"), Pin::Movable);
         assert_eq!(pin("cargo-bins/cargo-binstall@main"), Pin::Movable);
         assert_eq!(
-            pin(&format!("actions/checkout@{}", &SHA[..7])),
+            pin(&format!("actions/checkout@{}", SHA.get(..7).unwrap())),
             Pin::Movable
         );
         assert_eq!(pin(&format!("actions/checkout@{SHA}0")), Pin::Movable);
         assert_eq!(
-            pin(&format!("actions/checkout@{}g", &SHA[..39])),
+            pin(&format!("actions/checkout@{}g", SHA.get(..39).unwrap())),
             Pin::Movable
         );
         assert_eq!(pin("actions/checkout"), Pin::Movable);
@@ -112,8 +112,12 @@ mod tests {
     fn an_image_pins_only_by_a_whole_sha256_digest() {
         assert!(image(format!("ghcr.io/org/image@{DIGEST}").as_bytes()));
         assert!(!image(b"node:20"));
-        assert!(!image(format!("node@{}", &DIGEST[..70]).as_bytes()));
-        assert!(!image(format!("node@sha512:{}", &DIGEST[7..]).as_bytes()));
+        assert!(!image(
+            format!("node@{}", DIGEST.get(..70).unwrap()).as_bytes()
+        ));
+        assert!(!image(
+            format!("node@sha512:{}", DIGEST.get(7..).unwrap()).as_bytes()
+        ));
         assert!(!image(DIGEST.as_bytes()));
     }
 }

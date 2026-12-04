@@ -18,6 +18,7 @@ use crate::project;
 use crate::project::release::Release;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 use targets::TARGET_DIRS;
 use testonly::{test_gate, test_modules};
@@ -28,19 +29,18 @@ use scan::Scan;
 use scan::is_crate_root;
 
 /// The `source` gate: lints switched off with no reason, and two security shapes.
-pub const GATE: Gate = Gate {
-    name: "source",
-    about: "lints blanket-disabled or suppressed without a reason, and two security shapes",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("source-v1")),
+pub const GATE: Gate = Gate::new(
+    "source",
+    Group::Quality,
     // A ratchet: a mature tree can hold many suppressions, so the gate only stops them growing.
-    kind: Kind::Ratchet {
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "suppression(s)",
     },
-};
+    "lints blanket-disabled or suppressed without a reason, and two security shapes",
+)
+.reading(Reads::cargo("source-v1"));
 
 const CRATE_LEVEL: &str = "crate_level_allow";
 const STACKED: &str = "stacked_allow_attribute";
@@ -135,7 +135,9 @@ fn declared_beyond(
         let Some(path) = project::in_tree(root, &module) else {
             continue;
         };
-        if !is_new(&path, &module, &known, &found) {
+        // A file that neither the `known` texts nor the `found` ones hold.
+        let held = known.contains(module.as_str()) || found.iter().any(|(it, _)| *it == module);
+        if held || !path.is_file() {
             continue;
         }
         if let Some(src) = readable(&path, &module)? {
@@ -146,24 +148,12 @@ fn declared_beyond(
     Ok(found)
 }
 
-/// Whether `module` is a file at `path` that neither the `known` texts nor the `found` ones hold.
-fn is_new(path: &Path, module: &str, known: &BTreeSet<&str>, found: &[(String, String)]) -> bool {
-    path.is_file() && !known.contains(module) && !found.iter().any(|(it, _)| it == module)
-}
-
 /// The files every `mod x;` in the file `shown` may name, relative to the root.
 fn declared(src: &str, shown: &str, crates: &[String]) -> Vec<String> {
-    let Ok(file) = syn::parse_file(src) else {
-        return Vec::new();
-    };
-    let (dir, base) = (testonly::directory(shown), modules_beside(shown, crates));
-    file.items
+    let base = modules_beside(shown, crates);
+    let found = testonly::module_files(src, testonly::directory(shown), &base, &|_| true);
+    found
         .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(held) if held.semi.is_some() => Some(held),
-            _ => None,
-        })
-        .flat_map(|held| testonly::named_files(held, dir, &base))
         .map(|candidate| candidate.trim_start_matches('/').to_string())
         .collect()
 }
@@ -351,19 +341,18 @@ fn shipped(path: &str, attrs: &[Seen]) -> Vec<Finding> {
             if named.is_empty() {
                 return None;
             }
-            let bang = if seen.inner { "!" } else { "" };
-            let message = format!(
-                "#{bang}[allow({})] lets a panic or an unsafe block into shipped code, which a \
-                 stated reason does not change",
-                named.join(", ")
-            );
-            Some(
-                Finding::at(path, &message)
-                    .line(seen.line)
-                    .item(SHIPPED_SAFETY),
-            )
+            let what = "lets a panic or an unsafe block into shipped code, which a stated reason \
+                        does not change";
+            Some(said(path, seen, &named.join(", "), what, SHIPPED_SAFETY))
         })
         .collect()
+}
+
+/// The finding of `rule` at `seen`: the allow as written, naming `lints`, then `what` it does.
+fn said(path: &str, seen: &Seen, lints: &str, what: &str, rule: &str) -> Finding {
+    let bang = if seen.inner { "!" } else { "" };
+    let message = format!("#{bang}[allow({lints})] {what}");
+    Finding::at(path, &message).line(seen.line).item(rule)
 }
 
 fn stack(path: &str, run: &[Seen]) -> Option<Finding> {
@@ -397,12 +386,7 @@ fn stack(path: &str, run: &[Seen]) -> Option<Finding> {
 }
 
 fn named(meta: &Meta) -> String {
-    meta.path()
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::")
+    crate::gates::metrics::duplication::path_text(meta.path())
 }
 
 /// The file's `use` bindings, so an imported name and its full path resolve to the same item.
@@ -480,8 +464,8 @@ fn sources(ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<String>), String> {
 
 /// Whether the text names the waiver followed by a reason of at least `LEAST_REASON` characters.
 fn reasoned(text: &str, want: &str) -> bool {
-    text.find(want)
-        .is_some_and(|at| text[at + want.len()..].trim().chars().count() >= LEAST_REASON)
+    text.split_once(want)
+        .is_some_and(|(_, rest)| rest.trim().chars().count() >= LEAST_REASON)
 }
 
 /// Short enough to allow a terse reason, long enough that a stray word is not one.
@@ -538,6 +522,7 @@ fn is_target(rest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing;
 
     fn faults(path: &str, src: &str) -> Result<Vec<Finding>, String> {
         judged(path, src, Delivery::Shipped, None)
@@ -548,11 +533,7 @@ mod tests {
     }
 
     fn at(path: &str, src: &str) -> Vec<String> {
-        faults(path, src)
-            .unwrap()
-            .iter()
-            .map(Finding::render)
-            .collect()
+        Finding::rendered(&faults(path, src).unwrap())
     }
 
     /// What `STACKED` says of the two allows at `line`.
@@ -567,12 +548,9 @@ mod tests {
     }
 
     fn only_rule(rule: &str, src: &str) -> Vec<String> {
-        faults("src/lib.rs", src)
-            .unwrap()
-            .iter()
-            .filter(|found| found.item.as_deref() == Some(rule))
-            .map(Finding::render)
-            .collect()
+        let mut found = faults("src/lib.rs", src).unwrap();
+        found.retain(|f| f.item.as_deref() == Some(rule));
+        Finding::rendered(&found)
     }
 
     #[test]
@@ -658,179 +636,127 @@ mod tests {
     }
 
     #[test]
-    fn a_deny_a_warn_and_an_empty_allow_are_not_suppressions() {
-        for quiet in [
-            "#![deny(dead_code)]\n",
-            "#![warn(dead_code)]\n",
-            "#![doc = \"a crate\"]\n",
-            "#![allow()]\n",
+    fn what_suppresses_nothing_or_says_why_is_not_reported() {
+        for (quiet, why) in [
+            ("#![deny(dead_code)]\n", "a deny"),
+            ("#![warn(dead_code)]\n", "a warn"),
+            ("#![doc = \"a crate\"]\n", "an attribute that is no allow"),
+            ("#![allow()]\n", "an empty allow"),
+            (
+                "#[allow(dead_code, reason = \"the surface is public\")]\nfn free() {}\n",
+                "an allow carrying a reason",
+            ),
+            ("#[expect(dead_code)]\nfn free() {}\n", "an expect"),
+            (
+                "#[cfg_attr(test, allow(dead_code))]\nfn free() {}\n",
+                "an allow gated on test",
+            ),
+            ("#[deny(dead_code)]\nfn free() {}\n", "a deny on an item"),
+            (
+                "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::panic,\n    \
+                 reason = \"a failed unwrap in a test is the test failing\"\n)]\nmod tests {}\n",
+                "a reasoned two-lint exemption on a test module",
+            ),
+            (
+                "const A: &str = \"#[allow(dead_code)]\";\nconst B: &str = \"#![allow(a)]\";\n// #[allow(x)]\n",
+                "an allow written inside a string literal or a comment",
+            ),
         ] {
-            assert_eq!(rendered(quiet), Vec::<String>::new(), "{quiet}");
+            assert_eq!(rendered(quiet), Vec::<String>::new(), "{why}: {quiet}");
         }
     }
 
     #[test]
-    fn an_allow_attribute_carrying_a_reason_is_not_reported() {
-        assert_eq!(
-            rendered("#[allow(dead_code, reason = \"the surface is public\")]\nfn free() {}\n"),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn an_allow_attribute_with_no_reason_names_the_lints_it_switched_off() {
-        assert_eq!(
-            only_rule(UNREASONED, "#[allow(dead_code)]\nfn free() {}\n"),
-            [
-                "src/lib.rs:1: unreasoned_allow_attribute: #[allow(dead_code)] switches a lint off with no stated reason"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_inner_allow_with_no_reason_is_reported_as_the_inner_attribute_it_is() {
-        assert_eq!(
-            only_rule(UNREASONED, "#![allow(dead_code)]\n"),
-            [
-                "src/lib.rs:1: unreasoned_allow_attribute: #![allow(dead_code)] switches a lint off with no stated reason"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_expect_attribute_and_a_gated_allow_are_both_left_alone() {
-        for quiet in [
-            "#[expect(dead_code)]\nfn free() {}\n",
-            "#[cfg_attr(test, allow(dead_code))]\nfn free() {}\n",
-            "#[deny(dead_code)]\nfn free() {}\n",
+    fn an_allow_with_no_reason_names_the_lints_it_switched_off_as_it_is_written() {
+        for (src, attribute) in [
+            ("#[allow(dead_code)]\nfn free() {}\n", "#[allow(dead_code)]"),
+            ("#![allow(dead_code)]\n", "#![allow(dead_code)]"),
         ] {
-            assert_eq!(rendered(quiet), Vec::<String>::new(), "{quiet}");
+            let said = "switches a lint off with no stated reason";
+            let want = format!("src/lib.rs:1: {UNREASONED}: {attribute} {said}");
+            assert_eq!(only_rule(UNREASONED, src), [want], "{src}");
         }
     }
 
     #[test]
-    fn a_reasoned_two_lint_exemption_on_a_test_module_is_reported_by_no_rule() {
-        let src = "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::panic,\n    \
-                   reason = \"a failed unwrap in a test is the test failing\"\n)]\nmod tests {}\n";
-        assert_eq!(rendered(src), Vec::<String>::new());
-    }
-
-    #[test]
-    fn two_allow_attributes_on_one_item_are_a_stack() {
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "#[allow(dead_code)]\n#[allow(unused_variables)]\nfn f() {}\n"
+    fn allows_stack_where_one_item_carries_more_than_three_suppressions() {
+        let stack = |what: &str| format!("src/lib.rs:1: {STACKED}: {what} on one item");
+        let comment = |between: &str| format!("#[allow(a)]\n{between}\n#[allow(b)]\nfn f() {{}}\n");
+        let cases = [
+            (
+                "#[allow(dead_code)]\n#[allow(unused_variables)]\nfn f() {}\n".to_string(),
+                vec![stacked(1)],
+                "two allow attributes on one item",
             ),
-            [
-                "src/lib.rs:1: stacked_allow_attribute: 2 allow attributes stack 2 suppressions on one item"
-            ]
-        );
-    }
-
-    #[test]
-    fn one_attribute_naming_four_lints_is_the_same_act_as_four_attributes() {
-        assert_eq!(
-            only_rule(STACKED, "#[allow(a, b, c, d)]\nfn wide() {}\n"),
-            [
-                "src/lib.rs:1: stacked_allow_attribute: #[allow(a, b, c, d)] stacks 4 suppressions on one item"
-            ]
-        );
-    }
-
-    #[test]
-    fn three_lints_under_one_attribute_stay_under_the_bar() {
-        assert_eq!(
-            only_rule(STACKED, "#[allow(a, b, c)]\nfn three() {}\n"),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_reason_is_not_a_lint_so_it_never_pushes_an_attribute_over_the_bar() {
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "#[allow(a, b, c, reason = \"still three lints\")]\nfn f() {}\n"
+            (
+                "#[allow(a, b, c, d)]\nfn wide() {}\n".to_string(),
+                vec![stack("#[allow(a, b, c, d)] stacks 4 suppressions")],
+                "one attribute naming four lints is the same act as four attributes",
             ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn allow_attributes_on_two_different_items_are_not_one_stack() {
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "#[allow(a)]\nfn one() {}\n#[allow(b)]\nfn other() {}\n"
+            (
+                "#[allow(a, b, c)]\nfn three() {}\n".to_string(),
+                vec![],
+                "three lints stay under the bar",
             ),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "#[allow(a)] fn one() {} #[allow(b)] fn other() {}\n"
+            (
+                "#[allow(a, b, c, reason = \"still three lints\")]\nfn f() {}\n".to_string(),
+                vec![],
+                "a reason is not a lint",
             ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn an_unrelated_attribute_between_two_allows_does_not_break_the_stack() {
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "#[allow(a)]\n#[cfg(unix)]\n#[allow(b)]\nfn f() {}\n"
+            (
+                "#[allow(a)]\nfn one() {}\n#[allow(b)]\nfn other() {}\n".to_string(),
+                vec![],
+                "two different items",
             ),
-            [
-                "src/lib.rs:1: stacked_allow_attribute: 2 allow attributes stack 2 suppressions on one item"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_comment_between_two_allows_does_not_break_the_stack() {
-        for joined in [
-            "#[allow(a)]\n// why\n#[allow(b)]\nfn f() {}\n",
-            "#[allow(a)]\n/* why */\n#[allow(b)]\nfn f() {}\n",
-            "#[allow(a)]\n/* /* nested */ */\n#[allow(b)]\nfn f() {}\n",
-            "#[allow(a)]\n/// why\n#[allow(b)]\nfn f() {}\n",
-        ] {
-            assert_eq!(only_rule(STACKED, joined), [stacked(1)], "{joined}");
+            (
+                "#[allow(a)] fn one() {} #[allow(b)] fn other() {}\n".to_string(),
+                vec![],
+                "two different items on one line",
+            ),
+            (
+                comment("#[cfg(unix)]"),
+                vec![stacked(1)],
+                "an unrelated attribute between",
+            ),
+            (
+                comment("// why"),
+                vec![stacked(1)],
+                "a line comment between",
+            ),
+            (
+                comment("/* why */"),
+                vec![stacked(1)],
+                "a block comment between",
+            ),
+            (
+                comment("/* /* nested */ */"),
+                vec![stacked(1)],
+                "a nested comment between",
+            ),
+            (
+                comment("/// why"),
+                vec![stacked(1)],
+                "a doc comment between",
+            ),
+            (
+                "#[allow(a)]\n#[allow(a)]\nfn f() {}\n".to_string(),
+                vec![stack("2 allow attributes stack 1 suppressions")],
+                "the same lint written twice",
+            ),
+            (
+                "mod m {\n    #![allow(a)]\n    #[allow(b)]\n    fn f() {}\n}\n".to_string(),
+                vec![],
+                "an inner allow is no part of the stack below it",
+            ),
+            (
+                "struct S {\n    #[allow(a)]\n    #[allow(b)]\n    field: u8,\n}\n".to_string(),
+                vec![stacked(2)],
+                "a stack on a struct field",
+            ),
+        ];
+        for (src, want, why) in cases {
+            assert_eq!(only_rule(STACKED, &src), want, "{why}: {src}");
         }
-    }
-
-    #[test]
-    fn the_same_lint_written_twice_stacks_two_attributes_over_one_suppression() {
-        assert_eq!(
-            only_rule(STACKED, "#[allow(a)]\n#[allow(a)]\nfn f() {}\n"),
-            [
-                "src/lib.rs:1: stacked_allow_attribute: 2 allow attributes stack 1 suppressions on one item"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_inner_allow_is_no_part_of_the_stack_on_the_item_below_it() {
-        assert_eq!(
-            only_rule(
-                STACKED,
-                "mod m {\n    #![allow(a)]\n    #[allow(b)]\n    fn f() {}\n}\n"
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_stack_on_a_struct_field_is_found_the_same_way_as_one_on_a_function() {
-        let src = "struct S {\n    #[allow(a)]\n    #[allow(b)]\n    field: u8,\n}\n";
-        assert_eq!(only_rule(STACKED, src), [stacked(2)]);
-    }
-
-    #[test]
-    fn an_allow_written_inside_a_string_literal_is_not_an_attribute() {
-        let src = "const A: &str = \"#[allow(dead_code)]\";\nconst B: &str = \"#![allow(a)]\";\n// #[allow(x)]\n";
-        assert_eq!(rendered(src), Vec::<String>::new());
     }
 
     #[test]
@@ -885,44 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn the_same_method_name_on_something_that_is_not_a_reqwest_builder_is_left_alone() {
-        for quiet in [
-            "fn c() {\n    let _ = mine::Client::builder().danger_accept_invalid_certs(true);\n}\n",
-            "fn c() {\n    let _ = self.client.danger_accept_invalid_certs(true);\n}\n",
-            "fn c() {\n    let _ = reqwest::Client::new().danger_accept_invalid_certs(true);\n}\n",
-            "fn c() {\n    let _ = reqwest::Client::builder(cfg).danger_accept_invalid_certs(true);\n}\n",
-        ] {
-            assert_eq!(
-                only_rule(DISABLED_TLS, quiet),
-                Vec::<String>::new(),
-                "{quiet}"
-            );
-        }
-    }
-
-    #[test]
-    fn verification_left_on_is_not_a_finding() {
-        assert_eq!(
-            only_rule(
-                DISABLED_TLS,
-                "fn c() {\n    let _ = reqwest::Client::builder().danger_accept_invalid_certs(false);\n}\n"
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_disabled_verification_in_test_code_is_left_alone() {
-        let gated = "#[cfg(test)]\nmod tests {\n    fn c() {\n        let _ = \
-                     reqwest::Client::builder().danger_accept_invalid_certs(true);\n    }\n}\n";
-        assert_eq!(only_rule(DISABLED_TLS, gated), Vec::<String>::new());
-        let marked = "#[test]\nfn c() {\n    let _ = reqwest::Client::builder().danger_accept_invalid_certs(true);\n}\n";
-        assert_eq!(only_rule(DISABLED_TLS, marked), Vec::<String>::new());
-        let under = "fn c() {\n    let _ = reqwest::Client::builder().danger_accept_invalid_certs(true);\n}\n";
-        assert_eq!(at("tests/wire.rs", under), Vec::<String>::new());
-    }
-
-    #[test]
     fn a_method_is_test_code_only_when_it_is_marked_itself() {
         let src = "impl S {\n    #[test]\n    fn t() {\n        let _ = \
                    reqwest::Client::builder().danger_accept_invalid_certs(true);\n    }\n    \
@@ -937,9 +825,22 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_import_makes_the_provenance_undecidable_and_the_rule_abstains() {
-        let src = "use whatever::*;\nfn c() {\n    let _ = Client::builder().danger_accept_invalid_certs(true);\n}\n";
-        assert_eq!(only_rule(DISABLED_TLS, src), Vec::<String>::new());
+    fn a_builder_that_is_not_reqwests_or_keeps_verification_or_is_test_code_is_left_alone() {
+        let call = "let _ = reqwest::Client::builder().danger_accept_invalid_certs(true);";
+        for (quiet, why) in [
+            ("fn c() {\n    let _ = mine::Client::builder().danger_accept_invalid_certs(true);\n}\n".to_string(), "another crate's builder"),
+            ("fn c() {\n    let _ = self.client.danger_accept_invalid_certs(true);\n}\n".to_string(), "a field"),
+            ("fn c() {\n    let _ = reqwest::Client::new().danger_accept_invalid_certs(true);\n}\n".to_string(), "no builder"),
+            ("fn c() {\n    let _ = reqwest::Client::builder(cfg).danger_accept_invalid_certs(true);\n}\n".to_string(), "a builder with an argument"),
+            (format!("fn c() {{\n    {}\n}}\n", call.replace("true", "false")), "verification left on"),
+            (format!("#[cfg(test)]\nmod tests {{\n    fn c() {{\n        {call}\n    }}\n}}\n"), "a test module"),
+            (format!("#[test]\nfn c() {{\n    {call}\n}}\n"), "a test"),
+            ("use whatever::*;\nfn c() {\n    let _ = Client::builder().danger_accept_invalid_certs(true);\n}\n".to_string(), "a glob import makes the provenance undecidable"),
+        ] {
+            assert_eq!(only_rule(DISABLED_TLS, &quiet), Vec::<String>::new(), "{why}: {quiet}");
+        }
+        let under = format!("fn c() {{\n    {call}\n}}\n");
+        assert_eq!(at("tests/wire.rs", &under), Vec::<String>::new());
     }
 
     #[test]
@@ -967,18 +868,21 @@ mod tests {
         );
     }
 
+    /// A command written out in full, a program that reads `-c` as no script, and a shell handed
+    /// another flag than `-c`.
     #[test]
-    fn a_shell_command_written_out_in_full_is_not_a_finding() {
+    fn a_shell_command_written_out_in_full_or_with_no_script_is_not_a_finding() {
         for quiet in [
             "fn run() {\n    let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(\"ls -l\");\n}\n",
             "fn run() {\n    let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(format!(\"ls {}\", \"here\"));\n}\n",
             "fn run() {\n    let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(format!(\"ls -l\"));\n}\n",
+            "fn run(key: &str) {\n    let _ = std::process::Command::new(\"git\")\n        \
+             .arg(\"-c\")\n        .arg(format!(\"user.name={key}\"));\n}\n",
+            "fn run(f: &str) {\n    let _ = std::process::Command::new(\"sh\")\n        \
+             .arg(\"-x\")\n        .arg(format!(\"{f}\"));\n}\n",
         ] {
-            assert_eq!(
-                only_rule(DYNAMIC_SHELL, quiet),
-                Vec::<String>::new(),
-                "{quiet}"
-            );
+            let found = only_rule(DYNAMIC_SHELL, quiet);
+            assert_eq!(found, Vec::<String>::new(), "{quiet}");
         }
     }
 
@@ -1013,20 +917,6 @@ mod tests {
             "fn run(d: &str) {{\n    // outpost: ignore[interpolated-command]\n{shell}\n}}\n"
         );
         assert_eq!(only_rule(DYNAMIC_SHELL, &silent), reported);
-    }
-
-    #[test]
-    fn a_program_that_reads_dash_c_as_something_other_than_a_script_is_left_alone() {
-        let src = "fn run(key: &str) {\n    let _ = std::process::Command::new(\"git\")\n        \
-                   .arg(\"-c\")\n        .arg(format!(\"user.name={key}\"));\n}\n";
-        assert_eq!(only_rule(DYNAMIC_SHELL, src), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_shell_handed_a_flag_that_is_not_dash_c_is_left_alone() {
-        let src = "fn run(f: &str) {\n    let _ = std::process::Command::new(\"sh\")\n        \
-                   .arg(\"-x\")\n        .arg(format!(\"{f}\"));\n}\n";
-        assert_eq!(only_rule(DYNAMIC_SHELL, src), Vec::<String>::new());
     }
 
     #[test]
@@ -1108,29 +998,27 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_shared_test_module_a_target_declares_is_read_and_an_undeclared_one_is_not() {
-        let dir = crate::testdir::make("source-shared-test-module");
-        for (path, text) in [
-            (
-                "Cargo.toml",
-                "[package]\nname = \"a\"\nversion = \"0.0.0\"\n",
-            ),
-            ("tests/uses.rs", "mod common;\n"),
-            ("tests/common/mod.rs", "mod repo;\n"),
-            ("tests/common/repo.rs", ""),
-            ("tests/orphan/mod.rs", ""),
-            ("examples/tour/main.rs", "mod steps;\n"),
-            ("examples/tour/steps.rs", ""),
-            (
-                "crates/inner/Cargo.toml",
-                "[package]\nname = \"inner\"\nversion = \"0.0.0\"\n",
-            ),
-            ("crates/inner/tests/it.rs", "mod shared;\n"),
-            ("crates/inner/tests/shared/mod.rs", ""),
-        ] {
-            let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
+        let dir = crate::testdir::tree(
+            "source-shared-test-module",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.0.0\"\n",
+                ),
+                ("tests/uses.rs", "mod common;\n"),
+                ("tests/common/mod.rs", "mod repo;\n"),
+                ("tests/common/repo.rs", ""),
+                ("tests/orphan/mod.rs", ""),
+                ("examples/tour/main.rs", "mod steps;\n"),
+                ("examples/tour/steps.rs", ""),
+                (
+                    "crates/inner/Cargo.toml",
+                    "[package]\nname = \"inner\"\nversion = \"0.0.0\"\n",
+                ),
+                ("crates/inner/tests/it.rs", "mod shared;\n"),
+                ("crates/inner/tests/shared/mod.rs", ""),
+            ],
+        );
         assert!(!unread(&dir, "tests/common/mod.rs"));
         assert!(
             !unread(&dir, "tests/common/repo.rs"),
@@ -1211,62 +1099,35 @@ mod tests {
     const MEMBER: &str = "[package]\nname = \"bench-fixture\"\nversion = \"0.0.0\"\n\
                           edition = \"2021\"\n";
 
-    fn ctx_of(files: &[(&str, &str)]) -> crate::testdir::Held {
-        crate::testdir::Held::tree("source-gate", files)
-    }
-
+    /// Neither a reason, nor `expect`, nor a `cfg_attr` that is not test-only lets a panic ship;
+    /// a suppression written across lines is still one.
     #[test]
     fn a_reason_does_not_let_a_panic_ship() {
-        for lint in NEVER_SHIPPED {
-            let src = format!("#[allow({lint}, reason = \"we mean it\")]\nfn f() {{}}\n");
-            assert_eq!(
-                rules("src/gates/a.rs", &src),
-                vec![SHIPPED_SAFETY.to_string()],
-                "{lint}"
-            );
-        }
-    }
-
-    #[test]
-    fn expect_does_not_let_a_panic_ship_either() {
-        for lint in NEVER_SHIPPED {
-            let src = format!("#[expect({lint}, reason = \"we mean it\")]\nfn f() {{}}\n");
-            assert_eq!(
-                rules("src/gates/a.rs", &src),
-                vec![SHIPPED_SAFETY.to_string()],
-                "{lint}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_cfg_attr_that_is_not_test_only_still_ships() {
-        let not_test =
-            "#[cfg_attr(not(test), allow(unsafe_code, reason = \"deliberate\"))]\nfn f() {}\n";
-        assert_eq!(
-            rules("src/gates/a.rs", not_test),
-            vec![SHIPPED_SAFETY.to_string()]
+        let mut ships: Vec<String> = ["allow", "expect"]
+            .into_iter()
+            .flat_map(|attr| {
+                NEVER_SHIPPED.map(|lint| {
+                    format!("#[{attr}({lint}, reason = \"we mean it\")]\nfn f() {{}}\n")
+                })
+            })
+            .collect();
+        ships.extend(
+            [
+                "#[cfg_attr(not(test), allow(unsafe_code, reason = \"deliberate\"))]\nfn f() {}\n",
+                "#[cfg_attr(feature = \"x\", expect(clippy::panic))]\nfn f() {}\n",
+                "#[allow(\n    unsafe_code,\n    reason = \"the only production unsafe\"\n)]\nfn f() {}\n",
+            ]
+            .map(String::from),
         );
-        let feature = "#[cfg_attr(feature = \"x\", expect(clippy::panic))]\nfn f() {}\n";
-        assert_eq!(
-            rules("src/gates/a.rs", feature),
-            vec![SHIPPED_SAFETY.to_string()]
-        );
+        for src in ships {
+            assert_eq!(rules("src/gates/a.rs", &src), [SHIPPED_SAFETY], "{src}");
+        }
     }
 
     #[test]
     fn a_cfg_attr_gated_on_test_is_left_alone() {
         let gated = "#![cfg_attr(test, allow(unsafe_code))]\npub fn f() {}\n";
         assert_eq!(rules("crates/a/src/lib.rs", gated), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_suppression_written_across_lines_is_still_one() {
-        let across = "#[allow(\n    unsafe_code,\n    reason = \"the only production unsafe\"\n)]\nfn f() {}\n";
-        assert_eq!(
-            rules("src/gates/a.rs", across),
-            vec![SHIPPED_SAFETY.to_string()]
-        );
     }
 
     #[test]
@@ -1280,6 +1141,31 @@ mod tests {
     fn an_ordinary_lint_is_still_excused_by_a_reason() {
         let src = "#[allow(dead_code, reason = \"the surface is public\")]\nfn f() {}\n";
         assert_eq!(rules("src/gates/a.rs", src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_module_file_keeps_its_reasoned_inner_allow_and_loses_an_unreasoned_one() {
+        // Not a never-shipped lint, so only scope is tested.
+        let reasoned = "#![allow(dead_code, reason = \"the surface is public\")]\nfn f() {}\n";
+        assert_eq!(
+            rules("crates/a/src/test.rs", reasoned),
+            Vec::<String>::new()
+        );
+        let silent = "#![allow(dead_code)]\nfn f() {}\n";
+        assert_eq!(
+            rules("crates/a/src/test.rs", silent),
+            vec![UNREASONED.to_string()]
+        );
+    }
+
+    #[test]
+    fn a_crate_root_is_still_flagged_however_well_it_explains_itself() {
+        // Not a never-shipped lint, so only scope is tested.
+        let reasoned = "#![allow(dead_code, reason = \"the surface is public\")]\nfn f() {}\n";
+        assert_eq!(
+            rules("crates/a/src/lib.rs", reasoned),
+            vec![CRATE_LEVEL.to_string()]
+        );
     }
 
     #[test]
@@ -1315,58 +1201,27 @@ mod tests {
     }
 
     #[test]
-    fn a_module_file_keeps_its_reasoned_inner_allow_and_loses_an_unreasoned_one() {
-        // Not a never-shipped lint, so only scope is tested.
-        let reasoned = "#![allow(dead_code, reason = \"the surface is public\")]\nfn f() {}\n";
-        assert_eq!(
-            rules("crates/a/src/test.rs", reasoned),
-            Vec::<String>::new()
-        );
-        let silent = "#![allow(dead_code)]\nfn f() {}\n";
-        assert_eq!(
-            rules("crates/a/src/test.rs", silent),
-            vec![UNREASONED.to_string()]
-        );
-    }
-
-    #[test]
-    fn a_crate_root_is_still_flagged_however_well_it_explains_itself() {
-        // Not a never-shipped lint, so only scope is tested.
-        let reasoned = "#![allow(dead_code, reason = \"the surface is public\")]\nfn f() {}\n";
-        assert_eq!(
-            rules("crates/a/src/lib.rs", reasoned),
-            vec![CRATE_LEVEL.to_string()]
-        );
-    }
-
-    #[test]
     fn a_feature_no_shipped_build_enables_makes_an_any_test_cfg_a_test_gate() {
         let src = "#[cfg(any(test, feature = \"test-utils\"))]\n\
                    #[allow(clippy::unwrap_used, reason = \"a helper for tests\")]\n\
                    pub fn helper() {}\n";
+        let shipped = Delivery::Shipped;
+        let judged = |test_only: &dyn Fn(&str) -> bool| {
+            judged_with(
+                "src/lib.rs",
+                src,
+                shipped,
+                Code::Production,
+                &features(test_only),
+            )
+        };
         // Nothing shipped turns `test-utils` on: the never-shipped rule is not about this.
-        let excused = judged_with(
-            "src/lib.rs",
-            src,
-            Delivery::Shipped,
-            Code::Production,
-            &features(&|f| f == "test-utils"),
-        );
-        let excused = excused.unwrap();
-        assert_eq!(excused, Vec::new());
+        assert_eq!(judged(&|f| f == "test-utils").unwrap(), Vec::new());
         // The same feature, reachable from something shipped: it is a suppression that ships.
-        let reported: Vec<String> = judged_with(
-            "src/lib.rs",
-            src,
-            Delivery::Shipped,
-            Code::Production,
-            &features(&|_| false),
-        )
-        .unwrap()
-        .iter()
-        .filter_map(|f| f.item.clone())
-        .collect();
-        assert_eq!(reported, vec![SHIPPED_SAFETY.to_string()]);
+        assert_eq!(
+            testing::items(&judged(&|_| false).unwrap()),
+            [SHIPPED_SAFETY]
+        );
     }
 
     /// An owner whose `test_only` features are given, with no `rust-version`.
@@ -1565,24 +1420,21 @@ mod tests {
         );
         let below = judged("src/lib.rs", src, Delivery::Shipped, Release::parse("1.70")).unwrap();
         assert!(
-            below[0].message.ends_with(
+            below.first().unwrap().message.ends_with(
                 "; rust-version 1.70 cannot build `reason = \"…\"`, so write the reason in a `//` \
                  comment on the line above"
             ),
             "{below:?}"
         );
-        assert!(!newest[0].message.contains("rust-version"), "{newest:?}");
+        let message = &newest.first().unwrap().message;
+        assert!(!message.contains("rust-version"), "{newest:?}");
     }
 
     #[test]
     fn a_member_nobody_receives_still_has_to_say_why_it_suppresses() {
         let src = "#[allow(clippy::unwrap_used)]\nfn f() {}\n";
-        let unshipped: Vec<String> = judged("benchmark/src/lib.rs", src, Delivery::Unshipped, None)
-            .unwrap()
-            .iter()
-            .filter_map(|f| f.item.clone())
-            .collect();
-        assert_eq!(unshipped, vec![UNREASONED.to_string()]);
+        let unshipped = judged("benchmark/src/lib.rs", src, Delivery::Unshipped, None).unwrap();
+        assert_eq!(testing::items(&unshipped), [UNREASONED]);
         let reasoned = "#[allow(clippy::unwrap_used, reason = \"a bench panics\")]\nfn f() {}\n";
         assert_eq!(
             judged("benchmark/src/lib.rs", reasoned, Delivery::Unshipped, None).unwrap(),
@@ -1590,18 +1442,27 @@ mod tests {
         );
     }
 
+    /// A crate cargo can read: `manifest` as its `Cargo.toml`, then `files`.
+    fn crate_of(manifest: &str, files: &[(&str, &str)]) -> crate::testdir::Held {
+        let mut all = vec![("Cargo.toml", manifest)];
+        all.extend_from_slice(files);
+        crate::testdir::Held::tree("source-gate", &all)
+    }
+
+    fn ctx_of(files: &[(&str, &str)]) -> crate::testdir::Held {
+        crate::testdir::Held::tree("source-gate", files)
+    }
+
+    /// What the gate measures in a crate of `MANIFEST` and `files`.
+    fn measured(files: testing::Files<'_>) -> Series {
+        measure(&crate_of(MANIFEST, files)).unwrap()
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_crate_file_that_only_include_reads_may_not_parse() {
-        let files = [
-            ("Cargo.toml", MANIFEST),
-            (
-                "src/lib.rs",
-                "#[allow(dead_code)]\npub const T: [u8; 2] = include!(\"table.rs\");\n",
-            ),
-            ("src/table.rs", "[1, 2]\n"),
-        ];
-        let series = measure(&ctx_of(&files)).unwrap();
+        let lib = "#[allow(dead_code)]\npub const T: [u8; 2] = include!(\"table.rs\");\n";
+        let series = measured(&[("src/lib.rs", lib), ("src/table.rs", "[1, 2]\n")]);
         assert_eq!(series.get(&format!("src/lib.rs#{UNREASONED}")), Some(1));
     }
 
@@ -1609,65 +1470,22 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_module_that_its_parent_gates_on_test_is_test_code() {
         let unverified = "fn c() {\n    let _ = reqwest::Client::builder().danger_accept_invalid_certs(true);\n}\n";
-        let files = [
-            ("Cargo.toml", MANIFEST),
+        let series = measured(&[
             ("src/lib.rs", "mod net;\n#[cfg(test)]\nmod helpers;\n"),
             ("src/net.rs", unverified),
             ("src/helpers.rs", unverified),
-        ];
-        let series = measure(&ctx_of(&files)).unwrap();
+        ]);
         assert_eq!(series.get(&format!("src/net.rs#{DISABLED_TLS}")), Some(1));
         assert_eq!(series.get(&format!("src/helpers.rs#{DISABLED_TLS}")), None);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn the_gate_applies_the_projects_not_shipped_list() {
-        let files = [
-            ("Cargo.toml", WITH_MEMBER),
-            (
-                "src/lib.rs",
-                "#[allow(clippy::panic, reason = \"deliberate\")]\npub fn f() {}\n",
-            ),
-            ("benchmark/Cargo.toml", MEMBER),
-            (
-                "benchmark/src/lib.rs",
-                "#[allow(clippy::panic, reason = \"a bench panics\")]\npub fn f() {}\n",
-            ),
-        ];
-        let everything_ships = measure(&ctx_of(&files)).unwrap();
-        assert_eq!(
-            everything_ships.get(&format!("benchmark/src/lib.rs#{SHIPPED_SAFETY}")),
-            Some(1)
-        );
-        let mut ctx = ctx_of(&files);
-        ctx.not_shipped = vec!["benchmark/**".to_string()];
-        let series = measure(&ctx).unwrap();
-        assert_eq!(
-            series.get(&format!("benchmark/src/lib.rs#{SHIPPED_SAFETY}")),
-            None
-        );
-        // What ships is untouched by the declaration.
-        assert_eq!(series.get(&format!("src/lib.rs#{SHIPPED_SAFETY}")), Some(1));
-    }
-
-    fn rules(path: &str, src: &str) -> Vec<String> {
-        faults(path, src)
-            .unwrap()
-            .iter()
-            .filter_map(|f| f.item.clone())
-            .collect()
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn source_reads_a_real_tree_and_reports_paths_relative_to_its_root() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", MANIFEST),
+        let series = measured(&[
             ("src/lib.rs", "#![allow(dead_code)]\n"),
             ("docs/sample.rs", "#![allow(dead_code)]\n"),
         ]);
-        let series = measure(&ctx).unwrap();
         // cargo does not compile `docs/`, so only the `src/` file counts.
         assert_eq!(series.get(&format!("src/lib.rs#{CRATE_LEVEL}")), Some(1));
         assert_eq!(series.get(&format!("src/lib.rs#{UNREASONED}")), Some(1));
@@ -1677,14 +1495,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_real_tree_with_every_suppression_accounted_for_passes() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", MANIFEST),
-            (
-                "src/lib.rs",
-                "#[allow(dead_code, reason = \"the surface is public\")]\npub fn f() {}\n",
-            ),
-        ]);
-        assert_eq!(measure(&ctx).unwrap(), Series::new());
+        let lib = "#[allow(dead_code, reason = \"the surface is public\")]\npub fn f() {}\n";
+        assert_eq!(measured(&[("src/lib.rs", lib)]), Series::new());
     }
 
     /// A crate with a suppression in each of two places that sit behind `test-utils`.
@@ -1725,33 +1537,11 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_source_file_that_is_not_text_is_stepped_over_rather_than_ending_the_gate() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", MANIFEST),
-            ("src/lib.rs", "#![allow(dead_code)]\n"),
-        ]);
-        std::fs::write(ctx.root.join("src/binary.rs"), [0xff, 0xfe, 0x00]).unwrap();
-        let series = measure(&ctx).unwrap();
-        assert_eq!(series.get(&format!("src/lib.rs#{CRATE_LEVEL}")), Some(1));
-        assert_eq!(series.get(&format!("src/binary.rs#{CRATE_LEVEL}")), None);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_tree_holding_a_file_the_parser_rejects_reports_that_it_could_not_run() {
-        let ctx = ctx_of(&[("Cargo.toml", MANIFEST), ("src/lib.rs", "fn f( {\n")]);
-        assert!(measure(&ctx).unwrap_err().starts_with("src/lib.rs: line 1"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_corpus_file_the_parser_rejects_does_not_stop_the_gate_reading_the_crate() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", MANIFEST),
+        let series = measured(&[
             ("src/lib.rs", "#[allow(dead_code)]\nfn f() {}\n"),
             ("tests/corpus/broken.rs", "fn f( {\n"),
         ]);
-        let series = measure(&ctx).unwrap();
         let key = format!("src/lib.rs#{UNREASONED}");
         assert_eq!(crate::testdir::rows(&series), [(key.as_str(), 1)]);
     }
@@ -1759,8 +1549,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_module_the_integration_tests_share_is_read_where_cargo_compiles_it() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", MANIFEST),
+        let series = measured(&[
             ("src/lib.rs", "mod util;\n"),
             ("src/util.rs", "pub fn u() {}\n"),
             ("tests/it.rs", "mod common;\n#[test]\nfn t() {}\n"),
@@ -1768,7 +1557,6 @@ mod tests {
             ("tests/common/deeper.rs", "#[allow(unused)]\nfn x() {}\n"),
             ("tests/corpus/case.rs", "#[allow(unused)]\nfn y() {}\n"),
         ]);
-        let series = measure(&ctx).unwrap();
         assert_eq!(
             [
                 "tests/common/mod.rs",
@@ -1778,6 +1566,54 @@ mod tests {
             .map(|file| series.get(&format!("{file}#{UNREASONED}"))),
             [Some(1), Some(1), None]
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn the_gate_applies_the_projects_not_shipped_list() {
+        let files = [
+            (
+                "src/lib.rs",
+                "#[allow(clippy::panic, reason = \"deliberate\")]\npub fn f() {}\n",
+            ),
+            ("benchmark/Cargo.toml", MEMBER),
+            (
+                "benchmark/src/lib.rs",
+                "#[allow(clippy::panic, reason = \"a bench panics\")]\npub fn f() {}\n",
+            ),
+        ];
+        let shipped = |not_shipped: &[&str], file: &str| {
+            let mut ctx = crate_of(WITH_MEMBER, &files);
+            ctx.not_shipped = not_shipped.iter().map(ToString::to_string).collect();
+            measure(&ctx)
+                .unwrap()
+                .get(&format!("{file}#{SHIPPED_SAFETY}"))
+        };
+        assert_eq!(shipped(&[], "benchmark/src/lib.rs"), Some(1));
+        assert_eq!(shipped(&["benchmark/**"], "benchmark/src/lib.rs"), None);
+        // What ships is untouched by the declaration.
+        assert_eq!(shipped(&["benchmark/**"], "src/lib.rs"), Some(1));
+    }
+
+    fn rules(path: &str, src: &str) -> Vec<String> {
+        testing::items(&faults(path, src).unwrap())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_source_file_that_is_not_text_is_stepped_over_rather_than_ending_the_gate() {
+        let ctx = crate_of(MANIFEST, &[("src/lib.rs", "#![allow(dead_code)]\n")]);
+        std::fs::write(ctx.root.join("src/binary.rs"), [0xff, 0xfe, 0x00]).unwrap();
+        let series = measure(&ctx).unwrap();
+        assert_eq!(series.get(&format!("src/lib.rs#{CRATE_LEVEL}")), Some(1));
+        assert_eq!(series.get(&format!("src/binary.rs#{CRATE_LEVEL}")), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_tree_holding_a_file_the_parser_rejects_reports_that_it_could_not_run() {
+        let ctx = crate_of(MANIFEST, &[("src/lib.rs", "fn f( {\n")]);
+        assert!(measure(&ctx).unwrap_err().starts_with("src/lib.rs: line 1"));
     }
 
     #[test]
@@ -1814,23 +1650,19 @@ mod tests {
     fn every_module_declaration_names_the_files_rustc_would_look_for() {
         let src = "mod a;\nmod inline {}\n#[path = \"x/y.rs\"]\nmod c;\n";
         let here = [String::new()];
-        assert_eq!(
-            declared(src, "src/lib.rs", &here),
-            ["src/a.rs", "src/a/mod.rs", "src/x/y.rs"]
-        );
-        assert_eq!(
-            declared(src, "build.rs", &here),
-            ["a.rs", "a/mod.rs", "x/y.rs"]
-        );
-        // Outside a crate root or `mod.rs`, a `#[path]` is relative to the file's own directory.
-        assert_eq!(
-            declared(src, "src/step.rs", &here),
-            ["src/step/a.rs", "src/step/a/mod.rs", "src/x/y.rs"]
-        );
-        assert_eq!(
-            declared("mod broken {", "src/lib.rs", &here),
-            Vec::<String>::new()
-        );
+        for (file, names) in [
+            ("src/lib.rs", ["src/a.rs", "src/a/mod.rs", "src/x/y.rs"]),
+            ("build.rs", ["a.rs", "a/mod.rs", "x/y.rs"]),
+            // Outside a crate root or `mod.rs`, a `#[path]` is relative to the file's own directory.
+            (
+                "src/step.rs",
+                ["src/step/a.rs", "src/step/a/mod.rs", "src/x/y.rs"],
+            ),
+        ] {
+            assert_eq!(declared(src, file, &here), names, "{file}");
+        }
+        let broken = declared("mod broken {", "src/lib.rs", &here);
+        assert_eq!(broken, Vec::<String>::new());
     }
 
     #[test]

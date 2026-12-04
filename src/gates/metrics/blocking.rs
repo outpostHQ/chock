@@ -12,18 +12,16 @@ use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 use super::prodlines::{for_each_shipped, tallied};
 
 /// The `blocking-async` gate: a blocking filesystem, sleep or network call inside an async fn.
-pub const GATE: Gate = Gate {
-    name: "blocking-async",
-    about: "a blocking `std::fs`, `std::thread::sleep` or `std::net` call inside an `async fn`",
-    group: Group::Quality,
-    builds: false,
-    reads: None,
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "blocking-async",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "call(s)",
     },
-};
+    "a blocking `std::fs`, `std::thread::sleep` or `std::net` call inside an `async fn`",
+);
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let read = for_each_shipped(ctx, &|src| hits(src))?;
@@ -78,15 +76,15 @@ struct Blocking {
 
 impl Blocking {
     fn within_async(&mut self, body: impl FnOnce(&mut Self)) {
-        self.asyncs += 1;
+        self.asyncs = self.asyncs.saturating_add(1);
         body(self);
-        self.asyncs -= 1;
+        self.asyncs = self.asyncs.saturating_sub(1);
     }
 
     fn within_wrapper(&mut self, body: impl FnOnce(&mut Self)) {
-        self.wrappers += 1;
+        self.wrappers = self.wrappers.saturating_add(1);
         body(self);
-        self.wrappers -= 1;
+        self.wrappers = self.wrappers.saturating_sub(1);
     }
 
     fn fn_item(
@@ -143,9 +141,12 @@ impl<'ast> Visit<'ast> for Blocking {
 
     /// A call whose result is awaited returns a future, which no blocking `std` call does.
     fn visit_expr_await(&mut self, node: &'ast syn::ExprAwait) {
-        match &*node.base {
-            Expr::Call(call) if !is_wrapper_call(call) => syn::visit::visit_expr_call(self, call),
-            _ => syn::visit::visit_expr_await(self, node),
+        if let Expr::Call(call) = &*node.base
+            && !is_wrapper_call(call)
+        {
+            syn::visit::visit_expr_call(self, call);
+        } else {
+            syn::visit::visit_expr_await(self, node);
         }
     }
 }
@@ -222,36 +223,64 @@ fn is_blocking_net(parts: &[String]) -> bool {
 mod tests {
     use super::*;
 
-    fn lines(src: &str, pattern: &str) -> Vec<u32> {
-        crate::gates::metrics::lines_of(hits(src), pattern)
-    }
-
     #[test]
-    fn a_blocking_fs_call_in_an_async_fn_is_caught_fully_qualified_or_short() {
-        let full = "async fn f() {\n    std::fs::read_to_string(\"x\").unwrap();\n}\n";
-        assert_eq!(lines(full, "fs-in-async"), [2]);
-        let short = "use std::fs;\nasync fn f() {\n    fs::read_to_string(\"x\").unwrap();\n}\n";
-        assert_eq!(lines(short, "fs-in-async"), [3]);
-    }
-
-    #[test]
-    fn a_bare_fs_function_brought_in_by_name_is_not_caught() {
-        let src = "use std::fs::read_to_string;\nasync fn f() {\n    read_to_string(\"x\").unwrap();\n}\n";
-        assert_eq!(lines(src, "fs-in-async"), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_blocking_sleep_in_an_async_fn_is_caught() {
-        let src = "async fn f() {\n    std::thread::sleep(std::time::Duration::ZERO);\n}\n";
-        assert_eq!(lines(src, "sleep-in-async"), [2]);
-    }
-
-    #[test]
-    fn a_blocking_net_call_is_caught_qualified_or_by_its_bare_type() {
-        let qualified = "async fn f() {\n    std::net::TcpStream::connect(\"a\").unwrap();\n}\n";
-        assert_eq!(lines(qualified, "net-in-async"), [2]);
-        let bare = "use std::net::TcpStream;\nasync fn f() {\n    TcpStream::connect(\"a\").unwrap();\n}\n";
-        assert_eq!(lines(bare, "net-in-async"), [3]);
+    fn a_blocking_std_call_is_caught_only_in_production_async_code_outside_a_wrapper() {
+        // A blocking `std::fs`, sleep or `std::net` call, fully qualified or short.
+        let fs_path = "async fn f() {\n    std::fs::read_to_string(\"x\").unwrap();\n}\n";
+        let fs_used = "use std::fs;\nasync fn f() {\n    fs::read_to_string(\"x\").unwrap();\n}\n";
+        let sleep = "async fn f() {\n    std::thread::sleep(std::time::Duration::ZERO);\n}\n";
+        let net_path = "async fn f() {\n    std::net::TcpStream::connect(\"a\").unwrap();\n}\n";
+        let net_type = "use std::net::TcpStream;\nasync fn f() {\n    \
+                        TcpStream::connect(\"a\").unwrap();\n}\n";
+        // A bare fs function brought in by name, and a callee that is no path, are not caught.
+        let fs_by_name = "use std::fs::read_to_string;\nasync fn f() {\n    \
+                          read_to_string(\"x\").unwrap();\n}\n";
+        let field_call = "async fn f(obj: &Obj) {\n    (obj.callback)();\n}\n";
+        // An awaited call is no blocking std call, but its arguments may be.
+        let awaited = "async fn f() {\n    TcpListener::bind(&a).await.unwrap();\n}\n";
+        let argument = "async fn f() {\n    send(std::fs::read(\"x\")).await;\n}\n";
+        let unawaited = "async fn f() {\n    let l = TcpListener::bind(&a);\n}\n";
+        // Outside an async fn, or wrapped in `spawn_blocking`, a call blocks no executor.
+        let sync_fn = "fn f() {\n    std::fs::read_to_string(\"x\").unwrap();\n}\n";
+        let wrapped = "async fn f() {\n    \
+                       spawn_blocking(|| std::fs::read_to_string(\"x\")).await.unwrap();\n}\n";
+        // A sync fn nested in an async one does not leave the async context.
+        let nested = "async fn f() {\n    fn helper() {\n        \
+                      std::fs::read(\"x\").unwrap();\n    }\n    helper();\n}\n";
+        // A test async fn or method is not counted; an async method or default body is.
+        let test_fn = "#[test]\nasync fn t() {\n    std::fs::read(\"x\").unwrap();\n}\n";
+        let test_method = "struct S;\nimpl S {\n    #[test]\n    async fn t(&self) {\n        \
+                           std::fs::read(\"x\").unwrap();\n    }\n}\n";
+        let method = "struct S;\nimpl S {\n    async fn f(&self) {\n        \
+                      std::fs::read(\"x\").unwrap();\n    }\n}\n";
+        let default_body = "trait T {\n    async fn f(&self) {\n        \
+                            std::fs::read(\"x\").unwrap();\n    }\n}\n";
+        let no_body = "trait T {\n    async fn f(&self);\n}\n";
+        let no_call = "async fn f() -> u8 {\n    1 + 1\n}\n";
+        crate::gates::metrics::hits_each(
+            hits,
+            &[
+                (fs_path, &[("fs-in-async", 2)]),
+                (fs_used, &[("fs-in-async", 3)]),
+                (sleep, &[("sleep-in-async", 2)]),
+                (net_path, &[("net-in-async", 2)]),
+                (net_type, &[("net-in-async", 3)]),
+                (fs_by_name, &[]),
+                (field_call, &[]),
+                (awaited, &[]),
+                (argument, &[("fs-in-async", 2)]),
+                (unawaited, &[("net-in-async", 2)]),
+                (sync_fn, &[]),
+                (wrapped, &[]),
+                (nested, &[("fs-in-async", 3)]),
+                (test_fn, &[]),
+                (test_method, &[]),
+                (method, &[("fs-in-async", 4)]),
+                (default_body, &[("fs-in-async", 3)]),
+                (no_body, &[]),
+                (no_call, &[]),
+            ],
+        );
     }
 
     #[test]
@@ -260,18 +289,8 @@ mod tests {
         let tokio = format!("use tokio::net::TcpListener;\nuse tokio::fs;\n{call}");
         assert_eq!(hits(&tokio).unwrap(), Vec::<(&str, u32)>::new());
         let std = format!("use std::net::TcpListener;\nuse std::fs;\n{call}");
-        assert_eq!(lines(&std, "net-in-async"), [4]);
-        assert_eq!(lines(&std, "fs-in-async"), [5]);
-    }
-
-    #[test]
-    fn an_awaited_call_is_no_blocking_std_call_but_its_arguments_may_be() {
-        let awaited = "async fn f() {\n    TcpListener::bind(&a).await.unwrap();\n}\n";
-        assert_eq!(hits(awaited).unwrap(), Vec::<(&str, u32)>::new());
-        let inside = "async fn f() {\n    send(std::fs::read(\"x\")).await;\n}\n";
-        assert_eq!(lines(inside, "fs-in-async"), [2]);
-        let unawaited = "async fn f() {\n    let l = TcpListener::bind(&a);\n}\n";
-        assert_eq!(lines(unawaited, "net-in-async"), [2]);
+        let both = [("net-in-async", 4), ("fs-in-async", 5)];
+        assert_eq!(hits(&std).unwrap(), both);
     }
 
     #[test]
@@ -291,65 +310,5 @@ mod tests {
         assert!(!is_blocking_net(&parts(&["other", "TcpStream"])));
         assert!(is_blocking_net(&parts(&["TcpStream"])));
         assert!(!is_blocking_net(&parts(&["Other"])));
-    }
-
-    #[test]
-    fn a_call_whose_callee_is_not_a_path_is_not_classified() {
-        let src = "async fn f(obj: &Obj) {\n    (obj.callback)();\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_blocking_call_outside_any_async_fn_is_not_caught() {
-        let src = "fn f() {\n    std::fs::read_to_string(\"x\").unwrap();\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_blocking_call_wrapped_in_spawn_blocking_is_not_caught() {
-        let src = "async fn f() {\n    spawn_blocking(|| std::fs::read_to_string(\"x\")).await.unwrap();\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_sync_function_nested_inside_an_async_one_does_not_leave_the_async_context() {
-        let src = "async fn f() {\n    fn helper() {\n        std::fs::read(\"x\").unwrap();\n    }\n    helper();\n}\n";
-        assert_eq!(lines(src, "fs-in-async"), [3]);
-    }
-
-    #[test]
-    fn a_call_in_a_test_async_fn_is_not_counted() {
-        let src = "#[test]\nasync fn t() {\n    std::fs::read(\"x\").unwrap();\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_call_in_a_test_async_impl_method_is_not_counted() {
-        let src = "struct S;\nimpl S {\n    #[test]\n    async fn t(&self) {\n        std::fs::read(\"x\").unwrap();\n    }\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_blocking_call_in_an_async_impl_method_is_caught() {
-        let src = "struct S;\nimpl S {\n    async fn f(&self) {\n        std::fs::read(\"x\").unwrap();\n    }\n}\n";
-        assert_eq!(lines(src, "fs-in-async"), [4]);
-    }
-
-    #[test]
-    fn a_blocking_call_in_a_trait_default_method_is_caught() {
-        let src = "trait T {\n    async fn f(&self) {\n        std::fs::read(\"x\").unwrap();\n    }\n}\n";
-        assert_eq!(lines(src, "fs-in-async"), [3]);
-    }
-
-    #[test]
-    fn a_trait_method_with_no_default_body_holds_nothing() {
-        let src = "trait T {\n    async fn f(&self);\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_tree_with_no_blocking_call_holds_nothing() {
-        let src = "async fn f() -> u8 {\n    1 + 1\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
     }
 }

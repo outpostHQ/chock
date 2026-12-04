@@ -56,6 +56,7 @@ Cut code, then show that nothing changed
   chock copies --compare P Q      what two places FILE:A-B have in common, and what differs
   chock mcp [DIR]                 the same for an agent: an MCP server on stdin and stdout
   chock lsp [DIR]                 the same for an editor: a language server, one file at a time
+  chock lsp --with PROGRAM ARG... with another language server behind, such as rust-analyzer
   chock oracle --old A --new B --corpus FILE
                                   run two builds over the same scenarios and compare each answer
   chock sweep REV [PATH...]       prove that only comments changed since REV, file by file
@@ -130,7 +131,7 @@ pub(crate) fn guess(typed: &str, known: &[&str], shown: &str) -> String {
 
 /// The word of `known` that `typed` most likely meant: about one edit in every three letters.
 pub(crate) fn closest<'k>(typed: &str, known: &[&'k str]) -> Option<&'k str> {
-    let most = (typed.chars().count() + 1) / 3;
+    let most = typed.chars().count().saturating_add(1) / 3;
     known
         .iter()
         .map(|word| (edits(typed, word), *word))
@@ -139,22 +140,25 @@ pub(crate) fn closest<'k>(typed: &str, known: &[&'k str]) -> Option<&'k str> {
         .map(|(_, word)| word)
 }
 
-/// How many letters to add, remove or change to make `a` into `b`.
-fn edits(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, letter) in a.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, other) in b.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = (above + 1)
-                .min(row[j] + 1)
-                .min(diagonal + usize::from(letter != *other));
-            diagonal = above;
+/// How many letters to add, remove or change to make `typed` into `word`.
+fn edits(typed: &str, word: &str) -> usize {
+    let word: Vec<char> = word.chars().collect();
+    let mut row: Vec<usize> = (0..=word.len()).collect();
+    for (number, letter) in (1_usize..).zip(typed.chars()) {
+        let mut next = vec![number];
+        for (&[diagonal, above], other) in row.array_windows().zip(&word) {
+            let left = next.last().copied().unwrap_or(number);
+            let change = diagonal.saturating_add(usize::from(letter != *other));
+            next.push(
+                above
+                    .saturating_add(1)
+                    .min(left.saturating_add(1))
+                    .min(change),
+            );
         }
+        row = next;
     }
-    row[b.len()]
+    row.last().copied().unwrap_or(0)
 }
 
 #[cfg(test)]

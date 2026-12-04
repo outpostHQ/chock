@@ -10,21 +10,15 @@ use crate::gates::metrics::testlint::finding;
 use crate::gates::source::targets::TARGET_DIRS;
 use crate::project;
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 use crate::tokens::{Item, Lexed, Tok};
 
 /// The `claims` gate: Markdown that cites a stale line or calls a present thing absent.
-pub const GATE: Gate = Gate {
-    name: "claims",
-    about: "a document citing a line past the end of its file, or naming as absent a thing the tree holds, per file and rule",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("claims-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new("claims", Group::Quality, Kind::Debt {
         inspect,
         unit: "stale claim(s)",
-    },
-};
+    }, "a document citing a line past the end of its file, or naming as absent a thing the tree holds, per file and rule").reading(Reads::tree("claims-v1"));
 
 const ANCHOR: &str = "stale-doc-anchor";
 const REFUTED: &str = "absent-claim-refuted";
@@ -197,29 +191,34 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     Ok(Inspection::debt(found))
 }
 
-/// What a document claims. A fenced block holds sample output and shell transcripts, so it
-/// claims nothing.
+/// Each line of a document with its number, outside the fenced blocks: they hold sample output,
+/// syntax and shell transcripts, so they claim nothing.
+pub(super) fn unfenced(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut fenced = false;
+    (1..).zip(text.lines()).filter(move |(_, line)| {
+        let fence = line.trim_start().starts_with("```");
+        fenced ^= fence;
+        !(fence || fenced)
+    })
+}
+
+/// What a document claims.
 fn read(text: &str) -> Claims {
     let mut claims = Claims::default();
-    let (mut foreign, mut fenced) = (false, false);
-    for (at, text) in text.lines().enumerate() {
-        let fence = text.trim_start().starts_with("```");
-        fenced ^= fence;
-        if fence || fenced {
-            continue;
-        }
+    let mut foreign = false;
+    for (line, text) in unfenced(text) {
         let cited = |(path, last)| Anchor {
-            line: at + 1,
+            line,
             path,
             last,
             foreign,
         };
         match directive(text) {
             Some(("doc-check", side)) => foreign = side == "foreign",
-            Some(("absent", items)) => claims.listed(items, at + 1),
+            Some(("absent", items)) => claims.listed(items, line),
             Some((_, what)) if reason(what).is_none() => {
                 let detail = format!("`absent-by-design: {what}` states no reason");
-                claims.wrong.push((at + 1, WAIVER, detail));
+                claims.wrong.push((line, WAIVER, detail));
             }
             Some(_) => {}
             None => claims
@@ -234,8 +233,8 @@ fn read(text: &str) -> Claims {
 /// code span is a document showing the syntax.
 pub(super) fn directive(line: &str) -> Option<(&str, &str)> {
     let masked = masked(line);
-    let at = masked.find("<!--")? + 4;
-    let end = at + masked.get(at..)?.find("-->")?;
+    let at = masked.find("<!--")?.checked_add(4)?;
+    let end = at.checked_add(masked.get(at..)?.find("-->")?)?;
     let (word, rest) = line.get(at..end)?.split_once(':')?;
     let (word, rest) = (word.trim(), rest.trim());
     let sides = word == "doc-check" && matches!(rest, "foreign" | "ours");
@@ -246,13 +245,13 @@ pub(super) fn directive(line: &str) -> Option<(&str, &str)> {
 /// The line with the text of every code span blanked byte for byte, so an offset holds in both.
 fn masked(line: &str) -> String {
     let mut inside = false;
-    let blank = |c: char| {
-        inside ^= c == '`';
-        let hidden = inside && c != '`';
+    let blank = |character: char| {
+        inside ^= character == '`';
+        let hidden = inside && character != '`';
         if hidden {
-            " ".repeat(c.len_utf8())
+            " ".repeat(character.len_utf8())
         } else {
-            c.to_string()
+            character.to_string()
         }
     };
     line.chars().map(blank).collect()
@@ -337,14 +336,14 @@ fn stale(
 fn refuted(doc: &str, absent: &[Absent], tree: &Tree) -> Vec<Finding> {
     let held = |claim: &Absent| {
         let name = &claim.name;
-        let is = if is_a_path(name) {
+        let found = if is_a_path(name) {
             tree.named(doc, name)
                 .first()
                 .map(|file| format!("is {file}"))
         } else {
             definition(claim, tree)
         };
-        let detail = format!("claimed absent, but `{name}` {}", is?);
+        let detail = format!("claimed absent, but `{name}` {}", found?);
         Some(finding(doc, claim.line, REFUTED, &detail))
     };
     absent.iter().filter_map(held).collect()
@@ -395,19 +394,20 @@ pub(crate) fn test_only(lexed: &Lexed) -> Vec<RangeInclusive<usize>> {
 fn definitions(src: &str) -> Vec<(String, &'static str, usize)> {
     let lexed = Lexed::new(src).unwrap_or_default();
     let tested = test_only(&lexed);
-    let defines = |i: usize| {
-        let word = lexed.ident(i);
-        let is_macro = lexed.calls(i, "macro_rules");
+    let defines = |index: usize| {
+        let word = lexed.ident(index);
+        let is_macro = lexed.calls(index, "macro_rules");
         let kind = KINDS.iter().find(|kind| **kind == word);
-        let (kind, at) = match kind {
-            _ if is_macro => ("macro", i + 2),
-            Some(kind) => (*kind, i + 1),
+        let (kind, name_at) = match kind {
+            _ if is_macro => ("macro", index.checked_add(2)?),
+            Some(kind) => (*kind, index.checked_add(1)?),
             None => return None,
         };
-        let name = lexed.ident(at);
+        let name = lexed.ident(name_at);
         let named = !name.is_empty() && !NOT_A_NAME.contains(&name);
-        let shipped = !tested.iter().any(|span| span.contains(&i));
-        (named && shipped).then(|| (name.to_string(), kind, lexed.line[at]))
+        let shipped = !tested.iter().any(|span| span.contains(&index));
+        let line = *lexed.line.get(name_at)?;
+        (named && shipped).then(|| (name.to_string(), kind, line))
     };
     let places = lexed.toks.iter().enumerate();
     places.filter_map(|(i, _)| defines(i)).collect()
@@ -454,14 +454,14 @@ mod tests {
     #[test]
     fn a_span_is_an_anchor_when_it_is_a_path_with_a_known_extension() {
         let parsed = |span: &str| anchor(span).map(|(path, last)| (path, last.unwrap_or(0)));
-        let at = |path: &str, last| Some((path.to_string(), last));
-        assert_eq!(parsed("src/a.rs"), at("src/a.rs", 0));
+        let place = |path: &str, last| Some((path.to_string(), last));
+        assert_eq!(parsed("src/a.rs"), place("src/a.rs", 0));
         assert_eq!(anchor("b.toml"), Some(("b.toml".to_string(), None)));
-        assert_eq!(parsed(" src/a.rs:12 "), at("src/a.rs", 12));
-        assert_eq!(parsed("src/a.rs:8-30"), at("src/a.rs", 30));
-        assert_eq!(parsed("src/a.rs:30,8"), at("src/a.rs", 30));
-        assert_eq!(parsed("a-b_c/d.yml:1:2"), at("a-b_c/d.yml", 2));
-        assert_eq!(parsed("src/a.rs: 7"), at("src/a.rs", 7));
+        assert_eq!(parsed(" src/a.rs:12 "), place("src/a.rs", 12));
+        assert_eq!(parsed("src/a.rs:8-30"), place("src/a.rs", 30));
+        assert_eq!(parsed("src/a.rs:30,8"), place("src/a.rs", 30));
+        assert_eq!(parsed("a-b_c/d.yml:1:2"), place("a-b_c/d.yml", 2));
+        assert_eq!(parsed("src/a.rs: 7"), place("src/a.rs", 7));
         for prose in [
             "",
             "src/a",
@@ -718,8 +718,6 @@ mod tests {
                 ("notes.txt", "`src/lib.rs:99`\n"),
             ],
         );
-        let inspection = inspect(&ctx).unwrap();
-        assert_eq!(Finding::rendered(&inspection.blockers), [""; 0]);
         let moved = "src/lib.rs has 5 lines; the code it named moved";
         let expected = [
             format!("README.md:1: stale-doc-anchor: `src/lib.rs:40` — {moved}"),
@@ -728,7 +726,7 @@ mod tests {
             "docs/plan.md:2: absent-claim-refuted: claimed absent, but `Evidence` is the struct at src/lib.rs:1".to_string(),
             "docs/plan.md:3: absence-waiver-without-reason: `absent-by-design: undo` states no reason".to_string(),
         ];
-        assert_eq!(Finding::rendered(&inspection.debt), expected);
+        assert_eq!(crate::gates::testing::debt(inspect(&ctx)), expected);
     }
 
     #[test]
@@ -740,11 +738,9 @@ mod tests {
             ("docs/plan.md", "<!-- absent: Evidence -->\n"),
         ];
         let ctx = Held::tree("claims-unread", &files);
-        std::fs::write(ctx.root.join("src/lib.rs"), [0xff, 0xfe]).unwrap();
-        let err = inspect(&ctx).map(|found| found.debt).unwrap_err();
-        assert!(err.starts_with("src/lib.rs: "), "{err}");
-        std::fs::write(ctx.root.join("docs/plan.md"), [0xff, 0xfe]).unwrap();
-        let err = inspect(&ctx).map(|found| found.debt).unwrap_err();
-        assert!(err.starts_with("docs/plan.md: "), "{err}");
+        for file in ["src/lib.rs", "docs/plan.md"] {
+            let err = crate::gates::testing::unreadable(&ctx, file, inspect);
+            assert!(err.starts_with(&format!("{file}: ")), "{err}");
+        }
     }
 }

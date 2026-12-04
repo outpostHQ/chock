@@ -266,14 +266,14 @@ impl Journal {
         let Some(file) = self.file.as_mut() else {
             return self.unchanged_since_its_end(metadata.len());
         };
-        let remaining = metadata.len() - self.read;
+        let remaining = metadata.len().saturating_sub(self.read);
         let mut bytes = Vec::new();
         file.by_ref()
             .take(remaining)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
         let now = started.elapsed();
-        self.read += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.read = (self.read).saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         for byte in bytes {
             if byte == b'\n' {
                 let line = std::str::from_utf8(&self.partial)
@@ -287,16 +287,11 @@ impl Journal {
                 }
             }
         }
-        self.release();
-        Ok(())
-    }
-
-    /// Closes the file once its terminal row is read whole: mutest writes nothing after it, so a
-    /// size check is all the watch needs, and many test binaries keep few handles open.
-    fn release(&mut self) {
+        // Mutest writes nothing after the terminal row, so many test binaries keep few handles open.
         if self.progress.ended() && self.partial.is_empty() {
             self.file = None;
         }
+        Ok(())
     }
 
     /// A finished journal ends at its terminal row, so one byte more is a write after the end.
@@ -397,80 +392,57 @@ mod tests {
         writeln!(out, "{row}").unwrap();
     }
 
-    fn header(watch: &Watch, file: &Path) {
+    /// This process's start in clock ticks, field 22 of `/proc/self/stat`. It is read here, apart
+    /// from `process_ticks`, so the tests of that function have something to compare with.
+    fn own_ticks() -> u64 {
         let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let ticks: u64 = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap()
-            .parse()
-            .unwrap();
-        append(
-            watch,
-            file,
-            0,
-            "header",
-            json!({"pid":std::process::id(),
+        let fields = stat.rsplit_once(')').unwrap().1;
+        fields.split_whitespace().nth(19).unwrap().parse().unwrap()
+    }
+
+    fn header(watch: &Watch, file: &Path) {
+        header_at(watch, file, own_ticks());
+    }
+
+    /// The row a harness writes first, for this process as if it started at `ticks`.
+    fn header_at(watch: &Watch, file: &Path, ticks: u64) {
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        let fields = json!({"pid":std::process::id(),
             "process_start":{"kind":"linux-proc-starttime","ticks":ticks},
-            "exe":std::fs::read_link("/proc/self/exe").unwrap().to_str().unwrap(),
-            "record_limit_bytes":16384,"file_limit_bytes":67_108_864}),
-        );
+            "exe":exe.to_str().unwrap(),"record_limit_bytes":16384,"file_limit_bytes":67_108_864});
+        append(watch, file, 0, "header", fields);
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn watchdog_dispatch_reads_appends_and_correlates_the_header() {
-        let (_root, mut watch, file) = setup();
+    /// A fresh watch whose journal holds its header.
+    fn headed() -> (crate::testdir::Scratch, Watch, PathBuf) {
+        let (root, watch, file) = setup();
         header(&watch, &file);
-        let journal = Journal::open(&file, &watch.nonce).unwrap();
-        assert!(!journal.correlated);
-        assert_eq!(crate::exec::Watchdog::poll(&mut watch), Ok(()));
-        let name = file.file_name().unwrap().to_str().unwrap();
-        let observed = &watch.files[name];
-        assert!(observed.correlated);
-        let observed_header = observed.progress.header().unwrap();
-        assert_eq!(observed_header.pid, std::process::id());
-        assert_eq!(observed_header.instance_id, INSTANCE);
-        assert_eq!(crate::exec::Watchdog::poll(&mut watch), Ok(()));
-        append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
-        append(
-            &watch,
-            &file,
-            2,
-            "terminal",
-            json!({"status":"completed","exit_code":0}),
-        );
-        assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
-        assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
+        (root, watch, file)
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn watchdog_dispatch_takes_a_header_whose_pid_another_process_holds_now() {
-        let (_root, mut watch, file) = setup();
-        append(
-            &watch,
-            &file,
-            0,
-            "header",
-            json!({"pid":std::process::id(),
-                "process_start":{"kind":"linux-proc-starttime","ticks":0},
-                "exe":std::fs::read_link("/proc/self/exe").unwrap().to_str().unwrap(),
-                "record_limit_bytes":16384,"file_limit_bytes":67_108_864}),
-        );
-        append(
-            &watch,
-            &file,
-            1,
-            "terminal",
-            json!({"status":"completed","exit_code":0}),
-        );
-        let watchdog: &mut dyn crate::exec::Watchdog = &mut watch;
-        assert_eq!(watchdog.poll(), Ok(()));
-        assert_eq!(watchdog.complete(), Ok(()));
+    /// The terminal row of a harness that completed with `exit_code`.
+    fn ended(watch: &Watch, file: &Path, seq: u64, exit_code: i32) {
+        let end = json!({"status":"completed","exit_code":exit_code});
+        append(watch, file, seq, "terminal", end);
+    }
+
+    /// A new owner-only file at `path`, open for writing.
+    fn created(path: &Path) -> std::fs::File {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true).mode(0o600);
+        options.open(path).unwrap()
+    }
+
+    /// The file at `path`, open for writing.
+    fn written(path: &Path) -> std::fs::File {
+        OpenOptions::new().write(true).open(path).unwrap()
+    }
+
+    /// Whether the watch's directory is still there once the watch is dropped.
+    fn kept_after(watch: Watch) -> bool {
+        let path = watch.directory.clone();
+        drop(watch);
+        path.exists()
     }
 
     #[test]
@@ -515,106 +487,10 @@ mod tests {
             watch.environment(),
             Err("mutation progress path is not UTF-8".into())
         );
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(watch.directory.join(name))
-            .unwrap();
+        created(&watch.directory.join(name));
         assert_eq!(
             watch.poll(),
             Err("non-UTF-8 mutation progress filename".into())
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn non_utf8_records_cannot_become_progress() {
-        let (_root, mut watch, file) = setup();
-        header(&watch, &file);
-        watch.poll().unwrap();
-        OpenOptions::new()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .write_all(&[0xff, b'\n'])
-            .unwrap();
-        assert_eq!(watch.poll(), Err("mutation progress is not UTF-8".into()));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn observed_journals_reject_truncation_permissions_and_additional_links() {
-        for change in ["truncate", "permissions", "hard-link"] {
-            let (root, mut watch, file) = setup();
-            header(&watch, &file);
-            assert_eq!(watch.poll(), Ok(()));
-            match change {
-                "truncate" => OpenOptions::new()
-                    .write(true)
-                    .open(&file)
-                    .unwrap()
-                    .set_len(0)
-                    .unwrap(),
-                "permissions" => {
-                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))
-                        .unwrap();
-                }
-                _ => std::fs::hard_link(&file, root.join("linked-progress")).unwrap(),
-            }
-            assert_eq!(
-                watch.poll(),
-                Err("mutation progress was replaced, truncated, or exceeded its bound".into()),
-                "{change}"
-            );
-        }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn journal_size_limit_accepts_the_boundary_at_an_existing_read_offset() {
-        use std::io::{Seek, SeekFrom};
-        let (_root, watch, file) = setup();
-        header(&watch, &file);
-        let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-        journal.update(&file, Instant::now()).unwrap();
-        let writer = OpenOptions::new().write(true).open(&file).unwrap();
-        writer.set_len(FILE_LIMIT).unwrap();
-        // Model an already consumed prefix without allocating or reading 64 MiB.
-        journal
-            .file
-            .as_mut()
-            .unwrap()
-            .seek(SeekFrom::End(0))
-            .unwrap();
-        journal.read = FILE_LIMIT;
-        assert_eq!(journal.update(&file, Instant::now()), Ok(()));
-        writer.set_len(FILE_LIMIT + 1).unwrap();
-        assert_eq!(
-            journal.update(&file, Instant::now()),
-            Err("mutation progress was replaced, truncated, or exceeded its bound".into())
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn a_partial_record_can_reach_but_not_cross_its_last_accepted_byte() {
-        let (_root, watch, file) = setup();
-        let mut writer = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&file)
-            .unwrap();
-        let partial = vec![b' '; LINE_LIMIT - 1];
-        writer.write_all(&partial).unwrap();
-        let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-        assert_eq!(journal.update(&file, Instant::now()), Ok(()));
-        assert_eq!(journal.partial, partial);
-        writer.write_all(b" ").unwrap();
-        assert_eq!(
-            journal.update(&file, Instant::now()),
-            Err("mutation progress record exceeds its byte limit".into())
         );
     }
 
@@ -635,7 +511,7 @@ mod tests {
             );
         }
         for instance in [
-            INSTANCE[..31].to_owned(),
+            INSTANCE.get(..31).unwrap().to_owned(),
             format!("{INSTANCE}0"),
             INSTANCE.to_ascii_uppercase(),
             "g123456789abcdef0123456789abcdef".into(),
@@ -645,106 +521,6 @@ mod tests {
                 Err("invalid mutation progress instance ID".into())
             );
         }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn current_completed_records_are_accepted_and_removed_after_use() {
-        let (_root, mut watch, file) = setup();
-        header(&watch, &file);
-        append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
-        append(
-            &watch,
-            &file,
-            2,
-            "terminal",
-            json!({"status":"completed","exit_code":2}),
-        );
-        assert_eq!(watch.complete(), Ok(()));
-        watch.accept().unwrap();
-        let path = watch.directory.clone();
-        drop(watch);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn missing_partial_and_incomplete_records_never_establish_completion() {
-        let (_root, mut watch, file) = setup();
-        assert!(
-            watch
-                .complete()
-                .unwrap_err()
-                .contains("no progress records")
-        );
-        header(&watch, &file);
-        watch.poll().unwrap();
-        assert_eq!(
-            watch.complete(),
-            Err("missing completed terminal event".into())
-        );
-        OpenOptions::new()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .write_all(b"{")
-            .unwrap();
-        assert_eq!(
-            watch.complete(),
-            Err("mutest ended with a partial progress record".into())
-        );
-        let path = watch.directory.clone();
-        drop(watch);
-        assert!(path.exists());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn symlinks_and_special_progress_files_are_refused_without_blocking() {
-        let (_root, mut watch, file) = setup();
-        let target = watch.directory.join("other");
-        std::fs::write(&target, b"not a journal").unwrap();
-        std::os::unix::fs::symlink(&target, &file).unwrap();
-        assert!(Journal::open(&file, &watch.nonce).is_err());
-        assert!(watch.poll().is_err());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn observed_files_cannot_be_removed_or_replaced() {
-        let (_root, mut watch, file) = setup();
-        header(&watch, &file);
-        watch.poll().unwrap();
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(
-            watch.poll(),
-            Err("mutation progress file was removed during execution".into())
-        );
-        header(&watch, &file);
-        assert!(watch.poll().unwrap_err().contains("replaced"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn progress_permissions_and_size_limits_are_checked() {
-        let (_root, mut watch, file) = setup();
-        header(&watch, &file);
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(watch.poll().unwrap_err().contains("owner-only"));
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-        OpenOptions::new()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_len(FILE_LIMIT + 1)
-            .unwrap();
-        assert!(
-            journal
-                .update(&file, Instant::now())
-                .unwrap_err()
-                .contains("bound")
-        );
     }
 
     #[test]
@@ -772,28 +548,6 @@ mod tests {
             Ok(())
         );
         assert!(journal_name("bad.jsonl", "0123456789abcdef0123456789abcdef").is_err());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn changed_private_directory_and_header_names_are_refused() {
-        let (_root, mut watch, file) = setup();
-        header(&watch, &file);
-        let renamed = watch
-            .directory
-            .join(format!("{}-1-{INSTANCE}.jsonl", watch.nonce));
-        std::fs::rename(&file, &renamed).unwrap();
-        assert!(
-            watch
-                .poll()
-                .unwrap_err()
-                .contains("filename does not match")
-        );
-        std::fs::set_permissions(&watch.directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            watch.poll(),
-            Err("private mutation progress directory changed".into())
-        );
     }
 
     #[test]
@@ -825,74 +579,7 @@ mod tests {
     fn finished(watch: &Watch, file: &Path) {
         header(watch, file);
         append(watch, file, 1, "phase", json!({"phase":"evaluation"}));
-        let end = json!({"status":"completed","exit_code":0});
-        append(watch, file, 2, "terminal", end);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn a_run_has_more_finished_test_binaries_than_journals_open_at_once() {
-        let (_root, mut watch, _) = setup();
-        let pid = std::process::id();
-        let mut names = Vec::new();
-        for i in 0..=FILES_LIMIT {
-            let name = format!("{}-{pid}-{i:032x}.jsonl", watch.nonce);
-            finished(&watch, &watch.directory.join(&name));
-            names.push(name);
-        }
-        assert_eq!(watch.poll(), Ok(()));
-        assert_eq!(
-            watch.files.keys().collect::<Vec<_>>(),
-            Vec::from_iter(&names)
-        );
-        assert!(watch.files.values().all(|it| it.file.is_none()));
-        assert_eq!(watch.complete(), Ok(()));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn a_finished_journal_takes_no_byte_after_its_terminal_row() {
-        let (_root, mut watch, file) = setup();
-        finished(&watch, &file);
-        assert_eq!(watch.poll(), Ok(()));
-        assert_eq!(watch.poll(), Ok(()));
-        append(&watch, &file, 3, "phase", json!({"phase":"evaluation"}));
-        let grown = Err("mutation progress grew after its terminal row".into());
-        assert_eq!(watch.poll(), grown);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn too_many_journals_and_overlong_records_are_refused() {
-        let (_root, mut watch, _) = setup();
-        for i in 0..=FILES_LIMIT {
-            let file = watch
-                .directory
-                .join(format!("{}-1-{i:032x}.jsonl", watch.nonce));
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(file)
-                .unwrap();
-        }
-        let refused =
-            format!("too many mutation progress files: {FILES_LIMIT} test binaries run at once");
-        assert_eq!(watch.poll(), Err(refused));
-        let (_other, watch, file) = setup();
-        let mut out = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&file)
-            .unwrap();
-        out.write_all(&vec![b'x'; LINE_LIMIT]).unwrap();
-        let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-        assert_eq!(
-            journal.update(&file, Instant::now()),
-            Err("mutation progress record exceeds its byte limit".into())
-        );
-        assert!(journal_name(&format!("{}-1-bad.jsonl", watch.nonce), &watch.nonce).is_err());
+        ended(watch, file, 2, 0);
     }
 
     #[test]
@@ -939,40 +626,283 @@ mod tests {
         ignore = "Miri answers a read of `/proc/<pid>/exe` with not found"
     )]
     fn malformed_executable_identity_is_refused_but_an_exited_process_can_be_read() {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let ticks = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap()
-            .parse()
-            .unwrap();
         assert_eq!(
-            correlate(std::process::id(), ticks, "/wrong/executable"),
+            correlate(std::process::id(), own_ticks(), "/wrong/executable"),
             Err("mutation progress executable identity changed".into())
         );
         assert_eq!(correlate(u32::MAX, 1, "/gone"), Ok(()));
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a file with O_NONBLOCK")]
-    fn active_test_deadlines_do_not_wait_for_the_outer_build_limit() {
-        let (_root, mut watch, file) = setup();
-        header(&watch, &file);
-        append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
-        append(
-            &watch,
-            &file,
-            2,
-            "test_start",
-            json!({"phase":"evaluation","invocation_id":7,
-            "test_name":"stalled test","mutation_ids":[3],"strategy":"isolated","execution_timeout_ms":100,
-            "startup_timeout_ms":5000,"cleanup_timeout_ms":10000,"report_timeout_ms":1000,"join_timeout_ms":1000}),
-        );
-        watch.poll().unwrap();
-        watch.started = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
-        assert!(watch.poll().unwrap_err().contains("invocation 7 exceeded"));
+    /// Miri cannot open a file with `O_NONBLOCK`, so these run outside it.
+    #[cfg(not(miri))]
+    mod journals {
+        use super::*;
+
+        #[test]
+        fn watchdog_dispatch_reads_appends_and_correlates_the_header() {
+            let (_root, mut watch, file) = headed();
+            let journal = Journal::open(&file, &watch.nonce).unwrap();
+            assert!(!journal.correlated);
+            assert_eq!(crate::exec::Watchdog::poll(&mut watch), Ok(()));
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let observed = watch.files.get(name).unwrap();
+            assert!(observed.correlated);
+            let observed_header = observed.progress.header().unwrap();
+            assert_eq!(observed_header.pid, std::process::id());
+            assert_eq!(observed_header.instance_id, INSTANCE);
+            assert_eq!(crate::exec::Watchdog::poll(&mut watch), Ok(()));
+            append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
+            ended(&watch, &file, 2, 0);
+            assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
+            assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
+        }
+
+        #[test]
+        fn watchdog_dispatch_takes_a_header_whose_pid_another_process_holds_now() {
+            let (_root, mut watch, file) = setup();
+            header_at(&watch, &file, 0);
+            ended(&watch, &file, 1, 0);
+            let watchdog: &mut dyn crate::exec::Watchdog = &mut watch;
+            assert_eq!(watchdog.poll(), Ok(()));
+            assert_eq!(watchdog.complete(), Ok(()));
+        }
+
+        #[test]
+        fn observed_journals_reject_bytes_that_are_no_text_truncation_permissions_and_links() {
+            let changed = "mutation progress was replaced, truncated, or exceeded its bound";
+            for (change, want) in [
+                ("bytes", "mutation progress is not UTF-8"),
+                ("truncate", changed),
+                ("permissions", changed),
+                ("hard-link", changed),
+            ] {
+                let (root, mut watch, file) = headed();
+                assert_eq!(watch.poll(), Ok(()));
+                match change {
+                    "bytes" => OpenOptions::new()
+                        .append(true)
+                        .open(&file)
+                        .unwrap()
+                        .write_all(&[0xff, b'\n'])
+                        .unwrap(),
+                    "truncate" => written(&file).set_len(0).unwrap(),
+                    "permissions" => {
+                        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))
+                            .unwrap();
+                    }
+                    _ => std::fs::hard_link(&file, root.join("linked-progress")).unwrap(),
+                }
+                assert_eq!(watch.poll(), Err(want.into()), "{change}");
+            }
+        }
+
+        #[test]
+        fn journal_size_limit_accepts_the_boundary_at_an_existing_read_offset() {
+            use std::io::{Seek, SeekFrom};
+            let (_root, watch, file) = headed();
+            let mut journal = Journal::open(&file, &watch.nonce).unwrap();
+            journal.update(&file, Instant::now()).unwrap();
+            let writer = written(&file);
+            writer.set_len(FILE_LIMIT).unwrap();
+            // Model an already consumed prefix without allocating or reading 64 MiB.
+            journal
+                .file
+                .as_mut()
+                .unwrap()
+                .seek(SeekFrom::End(0))
+                .unwrap();
+            journal.read = FILE_LIMIT;
+            assert_eq!(journal.update(&file, Instant::now()), Ok(()));
+            writer.set_len(FILE_LIMIT + 1).unwrap();
+            assert_eq!(
+                journal.update(&file, Instant::now()),
+                Err("mutation progress was replaced, truncated, or exceeded its bound".into())
+            );
+        }
+
+        #[test]
+        fn a_partial_record_can_reach_but_not_cross_its_last_accepted_byte() {
+            let (_root, watch, file) = setup();
+            let mut writer = created(&file);
+            let partial = vec![b' '; LINE_LIMIT - 1];
+            writer.write_all(&partial).unwrap();
+            let mut journal = Journal::open(&file, &watch.nonce).unwrap();
+            assert_eq!(journal.update(&file, Instant::now()), Ok(()));
+            assert_eq!(journal.partial, partial);
+            writer.write_all(b" ").unwrap();
+            assert_eq!(
+                journal.update(&file, Instant::now()),
+                Err("mutation progress record exceeds its byte limit".into())
+            );
+        }
+
+        #[test]
+        fn current_completed_records_are_accepted_and_removed_after_use() {
+            let (_root, mut watch, file) = headed();
+            append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
+            ended(&watch, &file, 2, 2);
+            assert_eq!(watch.complete(), Ok(()));
+            watch.accept().unwrap();
+            assert!(!kept_after(watch));
+        }
+
+        #[test]
+        fn missing_partial_and_incomplete_records_never_establish_completion() {
+            let (_root, mut watch, file) = setup();
+            assert!(
+                watch
+                    .complete()
+                    .unwrap_err()
+                    .contains("no progress records")
+            );
+            header(&watch, &file);
+            watch.poll().unwrap();
+            assert_eq!(
+                watch.complete(),
+                Err("missing completed terminal event".into())
+            );
+            OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(b"{")
+                .unwrap();
+            assert_eq!(
+                watch.complete(),
+                Err("mutest ended with a partial progress record".into())
+            );
+            assert!(kept_after(watch));
+        }
+
+        #[test]
+        fn symlinks_and_special_progress_files_are_refused_without_blocking() {
+            let (_root, mut watch, file) = setup();
+            let target = watch.directory.join("other");
+            std::fs::write(&target, b"not a journal").unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            assert!(Journal::open(&file, &watch.nonce).is_err());
+            assert!(watch.poll().is_err());
+        }
+
+        #[test]
+        fn observed_files_cannot_be_removed_or_replaced() {
+            let (_root, mut watch, file) = headed();
+            watch.poll().unwrap();
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(
+                watch.poll(),
+                Err("mutation progress file was removed during execution".into())
+            );
+            header(&watch, &file);
+            assert!(watch.poll().unwrap_err().contains("replaced"));
+        }
+
+        #[test]
+        fn progress_permissions_and_size_limits_are_checked() {
+            let (_root, mut watch, file) = headed();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(watch.poll().unwrap_err().contains("owner-only"));
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut journal = Journal::open(&file, &watch.nonce).unwrap();
+            written(&file).set_len(FILE_LIMIT + 1).unwrap();
+            assert!(
+                journal
+                    .update(&file, Instant::now())
+                    .unwrap_err()
+                    .contains("bound")
+            );
+        }
+
+        #[test]
+        fn changed_private_directory_and_header_names_are_refused() {
+            let (_root, mut watch, file) = headed();
+            let renamed = watch
+                .directory
+                .join(format!("{}-1-{INSTANCE}.jsonl", watch.nonce));
+            std::fs::rename(&file, &renamed).unwrap();
+            assert!(
+                watch
+                    .poll()
+                    .unwrap_err()
+                    .contains("filename does not match")
+            );
+            std::fs::set_permissions(&watch.directory, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                watch.poll(),
+                Err("private mutation progress directory changed".into())
+            );
+        }
+
+        #[test]
+        fn a_run_has_more_finished_test_binaries_than_journals_open_at_once() {
+            let (_root, mut watch, _) = setup();
+            let pid = std::process::id();
+            let mut names = Vec::new();
+            for i in 0..=FILES_LIMIT {
+                let name = format!("{}-{pid}-{i:032x}.jsonl", watch.nonce);
+                finished(&watch, &watch.directory.join(&name));
+                names.push(name);
+            }
+            assert_eq!(watch.poll(), Ok(()));
+            assert_eq!(
+                watch.files.keys().collect::<Vec<_>>(),
+                Vec::from_iter(&names)
+            );
+            assert!(watch.files.values().all(|it| it.file.is_none()));
+            assert_eq!(watch.complete(), Ok(()));
+        }
+
+        #[test]
+        fn a_finished_journal_takes_no_byte_after_its_terminal_row() {
+            let (_root, mut watch, file) = setup();
+            finished(&watch, &file);
+            assert_eq!(watch.poll(), Ok(()));
+            assert_eq!(watch.poll(), Ok(()));
+            append(&watch, &file, 3, "phase", json!({"phase":"evaluation"}));
+            let grown = Err("mutation progress grew after its terminal row".into());
+            assert_eq!(watch.poll(), grown);
+        }
+
+        #[test]
+        fn too_many_journals_and_overlong_records_are_refused() {
+            let (_root, mut watch, _) = setup();
+            for i in 0..=FILES_LIMIT {
+                let file = watch
+                    .directory
+                    .join(format!("{}-1-{i:032x}.jsonl", watch.nonce));
+                created(&file);
+            }
+            let refused = format!(
+                "too many mutation progress files: {FILES_LIMIT} test binaries run at once"
+            );
+            assert_eq!(watch.poll(), Err(refused));
+            let (_other, watch, file) = setup();
+            created(&file).write_all(&vec![b'x'; LINE_LIMIT]).unwrap();
+            let mut journal = Journal::open(&file, &watch.nonce).unwrap();
+            assert_eq!(
+                journal.update(&file, Instant::now()),
+                Err("mutation progress record exceeds its byte limit".into())
+            );
+            assert!(journal_name(&format!("{}-1-bad.jsonl", watch.nonce), &watch.nonce).is_err());
+        }
+
+        #[test]
+        fn active_test_deadlines_do_not_wait_for_the_outer_build_limit() {
+            let (_root, mut watch, file) = headed();
+            append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
+            append(
+                &watch,
+                &file,
+                2,
+                "test_start",
+                json!({"phase":"evaluation","invocation_id":7,
+                "test_name":"stalled test","mutation_ids":[3],"strategy":"isolated","execution_timeout_ms":100,
+                "startup_timeout_ms":5000,"cleanup_timeout_ms":10000,"report_timeout_ms":1000,"join_timeout_ms":1000}),
+            );
+            watch.poll().unwrap();
+            watch.started = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+            assert!(watch.poll().unwrap_err().contains("invocation 7 exceeded"));
+        }
     }
 }

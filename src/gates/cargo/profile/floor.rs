@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::{CLIPPY, MANIFEST, RUST};
-use super::{Doc, Review, Sources, Tool, Value, advisory, levels, parse};
+use super::{Doc, Review, Sources, Value, advisory, levels, parse};
 use crate::project::release::{LINT_REASONS, Release};
 use crate::run::report::Finding;
 
@@ -132,7 +132,8 @@ pub(super) fn hold(table: &Table<'_>, floor: Floor, promise: Option<Release>, re
         let set = set_levels(table.doc, table.key, tool.name);
         let line = header(table.doc, table.key, tool.name);
         for (name, level) in gaps(&set, named, pedantic) {
-            if repeats_a_failure(&tool, name, level) {
+            // `permissive` already fails an `allow` on a lint it catalogues: one fault, named once.
+            if level == Some("allow") && tool.cost(name).is_some() {
                 continue;
             }
             let advice = advice(&format!("{}.{}", table.key, tool.name), name, level);
@@ -172,12 +173,6 @@ fn gaps<'a>(
         .filter_map(below)
         .chain(pedantic.iter().filter_map(below).filter(lowered))
         .collect()
-}
-
-/// Whether `permissive` already fails this gap, an `allow` on a lint it catalogues, so one fault
-/// is named once.
-fn repeats_a_failure(tool: &Tool, name: &str, level: Option<&str>) -> bool {
-    level == Some("allow") && tool.cost(name).is_some()
 }
 
 /// The line of the table a gap belongs under: the tool's own, else the lint table, else 1.
@@ -263,6 +258,7 @@ pub(super) fn clippy_config(sources: &Sources, review: &mut Review) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::super::review;
+    use super::super::tests::{failures, inheriting, named};
     use super::*;
 
     /// A lint table that meets each entry of the floor, written out in full: `[lints.clippy]` is
@@ -319,24 +315,10 @@ mod tests {
         sources
     }
 
-    /// The item of each failure and floor advisory, without the `advisory, ` label.
+    /// The item of each failure and floor advisory.
     fn gaps_in(sources: &Sources) -> Vec<String> {
         let read = review(sources).unwrap();
-        read.failures
-            .iter()
-            .chain(&read.floor)
-            .filter_map(|finding| finding.item.clone())
-            .map(|item| item.trim_start_matches("advisory, ").to_string())
-            .collect()
-    }
-
-    fn failures(sources: &Sources) -> Vec<String> {
-        review(sources)
-            .unwrap()
-            .failures
-            .iter()
-            .map(Finding::render)
-            .collect()
+        named(&read.failures, &read.floor)
     }
 
     #[test]
@@ -355,157 +337,86 @@ mod tests {
         assert_eq!(items.join(" "), EVERY_LINT);
     }
 
+    /// A lint the table lowers or leaves out is a gap for that lint alone. A lint `FLOOR` never
+    /// names is no gap when unset, and a group still meets each of its members.
     #[test]
-    fn allow_falls_below_the_floor_where_warn_deny_and_forbid_meet_it() {
-        let set = |level: &str| {
-            FLOOR.replace(
-                "missing_docs = \"deny\"",
-                &format!("missing_docs = \"{level}\""),
-            )
+    fn each_lint_a_table_lowers_or_leaves_out_is_a_gap_for_that_lint_alone() {
+        let named = |gaps: &[&str]| gaps.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let allowed = |lints: &[&str]| {
+            let lowered = lints.iter().map(|lint| format!("{lint} = \"allow\"\n"));
+            format!("{FLOOR}{}", lowered.collect::<String>())
         };
-        assert_eq!(
-            gaps_in(&crate_of(&set("allow"), Floor::Enforced)),
-            ["rust::missing_docs"]
-        );
-        for level in ["warn", "deny", "forbid"] {
-            let met = gaps_in(&crate_of(&set(level), Floor::Enforced));
-            assert_eq!(met, Vec::<String>::new(), "{level}");
-        }
-    }
-
-    #[test]
-    fn a_level_in_the_detailed_form_or_spelled_with_hyphens_is_read_like_a_plain_one() {
+        let without = |lines: &[&str]| {
+            lines
+                .iter()
+                .fold(FLOOR.to_string(), |t, l| t.replace(l, ""))
+        };
+        let docs = |level: &str| {
+            let set = format!("missing_docs = \"{level}\"");
+            FLOOR.replace("missing_docs = \"deny\"", &set)
+        };
+        let idioms = "rust_2018_idioms = { level = \"deny\", priority = -1 }\n";
+        let outlives = format!("{idioms}explicit_outlives_requirements = \"allow\"\n");
         let detailed = FLOOR.replace(
             "missing_debug_implementations = \"deny\"",
             "missing-debug-implementations = { level = \"warn\", priority = 1 }",
         );
-        assert_eq!(
-            gaps_in(&crate_of(&detailed, Floor::Enforced)),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn the_pedantic_group_holds_its_named_lints_unless_the_table_allows_one() {
-        let allowed = format!("{FLOOR}missing_panics_doc = \"allow\"\ncast_sign_loss = \"warn\"\n");
-        assert_eq!(
-            gaps_in(&crate_of(&allowed, Floor::Enforced)),
-            ["clippy::missing_panics_doc"]
-        );
-        let no_group = FLOOR.replace("pedantic = { level = \"warn\", priority = -1 }\n", "");
-        assert_eq!(
-            gaps_in(&crate_of(&no_group, Floor::Enforced)),
-            ["clippy::pedantic"]
-        );
-    }
-
-    /// `FLOOR` names none of the shortening lints, so leaving each unset is no gap; a crate table
-    /// that lowers one back to `allow` is a gap for that lint alone.
-    #[test]
-    fn a_shortening_lint_left_unset_is_no_gap_but_lowered_to_allow_it_is_one() {
-        assert_eq!(
-            gaps_in(&crate_of(FLOOR, Floor::Enforced)),
-            Vec::<String>::new()
-        );
-        for name in SHORTENING_LINTS {
-            let allowed = format!("{FLOOR}{name} = \"allow\"\n");
-            assert_eq!(
-                gaps_in(&crate_of(&allowed, Floor::Enforced)),
-                [format!("clippy::{name}")],
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_table_allowing_one_of_four_more_pedantic_lints_has_a_gap_for_only_that_one() {
-        for lint in [
+        let mut cases = vec![
+            (FLOOR.to_string(), named(&[])),
+            (docs("allow"), named(&["rust::missing_docs"])),
+            (docs("warn"), named(&[])),
+            (docs("deny"), named(&[])),
+            (docs("forbid"), named(&[])),
+            (detailed, named(&[])),
+            (
+                format!("{FLOOR}missing_panics_doc = \"allow\"\ncast_sign_loss = \"warn\"\n"),
+                named(&["clippy::missing_panics_doc"]),
+            ),
+            (
+                without(&["pedantic = { level = \"warn\", priority = -1 }\n"]),
+                named(&["clippy::pedantic"]),
+            ),
+            (
+                FLOOR.replace(idioms, &outlives),
+                named(&["rust::explicit_outlives_requirements"]),
+            ),
+            (without(&[idioms]), named(&["rust::rust_2018_idioms"])),
+            (
+                without(&["unused_lifetimes = \"deny\"\n"]),
+                named(&["rust::unused_lifetimes"]),
+            ),
+            (
+                allowed(&["module_name_repetitions", "must-use-candidate"]),
+                named(&[]),
+            ),
+            (
+                without(&[
+                    "panic_in_result_fn = \"deny\"\n",
+                    "as_conversions = \"deny\"\n",
+                ]),
+                named(&["clippy::panic_in_result_fn", "clippy::as_conversions"]),
+            ),
+            (
+                without(&["redundant_clone = \"deny\"\n", "rc_buffer = \"deny\"\n"]),
+                named(&["clippy::redundant_clone", "clippy::rc_buffer"]),
+            ),
+        ];
+        let more_pedantic = [
             "needless_pass_by_value",
             "implicit_clone",
             "cloned_instead_of_copied",
             "option_as_ref_cloned",
-        ] {
-            let allowed = format!("{FLOOR}{lint} = \"allow\"\n");
+        ];
+        for lint in SHORTENING_LINTS.iter().chain(&more_pedantic) {
+            cases.push((allowed(&[lint]), vec![format!("clippy::{lint}")]));
+        }
+        for (table, want) in cases {
             assert_eq!(
-                gaps_in(&crate_of(&allowed, Floor::Enforced)),
-                [format!("clippy::{lint}")]
+                gaps_in(&crate_of(&table, Floor::Enforced)),
+                want,
+                "{want:?}"
             );
         }
-    }
-
-    /// `explicit_outlives_requirements` is a member of `rust_2018_idioms`, so the group meets it
-    /// unless the table lowers that one lint itself, the same shape as a pedantic lint.
-    #[test]
-    fn the_rust_2018_idioms_group_holds_explicit_outlives_requirements_unless_the_table_allows_it()
-    {
-        let allowed = FLOOR.replace(
-            "rust_2018_idioms = { level = \"deny\", priority = -1 }\n",
-            "rust_2018_idioms = { level = \"deny\", priority = -1 }\n\
-             explicit_outlives_requirements = \"allow\"\n",
-        );
-        assert_eq!(
-            gaps_in(&crate_of(&allowed, Floor::Enforced)),
-            ["rust::explicit_outlives_requirements"]
-        );
-        let no_group = FLOOR.replace(
-            "rust_2018_idioms = { level = \"deny\", priority = -1 }\n",
-            "",
-        );
-        assert_eq!(
-            gaps_in(&crate_of(&no_group, Floor::Enforced)),
-            ["rust::rust_2018_idioms"]
-        );
-    }
-
-    /// `unused_lifetimes` sits outside every rustc group the floor checks, so only the table can
-    /// turn it on: a table without it has a gap, and `FLOOR`, which sets it, has none.
-    #[test]
-    fn a_table_without_unused_lifetimes_has_a_gap() {
-        let without = FLOOR.replace("unused_lifetimes = \"deny\"\n", "");
-        assert_eq!(
-            gaps_in(&crate_of(&without, Floor::Enforced)),
-            ["rust::unused_lifetimes"]
-        );
-    }
-
-    #[test]
-    fn allowing_module_name_repetitions_or_must_use_candidate_is_no_gap() {
-        let allowed =
-            format!("{FLOOR}module_name_repetitions = \"allow\"\nmust-use-candidate = \"allow\"\n");
-        assert_eq!(
-            gaps_in(&crate_of(&allowed, Floor::Enforced)),
-            Vec::<String>::new()
-        );
-    }
-
-    /// Both are restriction lints outside every group, so only the table turns them on: a table
-    /// without them has one gap for each, and `FLOOR`, which sets both, has none.
-    #[test]
-    fn a_table_without_panic_in_result_fn_or_as_conversions_has_one_gap_for_each() {
-        let without = FLOOR
-            .replace("panic_in_result_fn = \"deny\"\n", "")
-            .replace("as_conversions = \"deny\"\n", "");
-        assert_eq!(
-            gaps_in(&crate_of(&without, Floor::Enforced)),
-            ["clippy::panic_in_result_fn", "clippy::as_conversions"]
-        );
-        assert_eq!(
-            gaps_in(&crate_of(FLOOR, Floor::Enforced)),
-            Vec::<String>::new()
-        );
-    }
-
-    /// `redundant_clone` (nursery) and `rc_buffer` (restriction) sit outside every group this floor
-    /// turns on, so only the table itself can hold them.
-    #[test]
-    fn a_table_without_redundant_clone_or_rc_buffer_has_one_gap_for_each() {
-        let without = FLOOR
-            .replace("redundant_clone = \"deny\"\n", "")
-            .replace("rc_buffer = \"deny\"\n", "");
-        assert_eq!(
-            gaps_in(&crate_of(&without, Floor::Enforced)),
-            ["clippy::redundant_clone", "clippy::rc_buffer"]
-        );
     }
 
     #[test]
@@ -566,13 +477,11 @@ mod tests {
         let failed = review(&crate_of(&allowed, Floor::Enforced))
             .unwrap()
             .failures;
-        let items: Vec<&str> = failed
-            .iter()
-            .filter_map(|finding| finding.item.as_deref())
-            .collect();
+        let items = crate::gates::testing::items(&failed);
         assert_eq!(items, ["clippy::unwrap_used", "clippy::print_stderr"]);
+        let message = &failed.first().unwrap().message;
         assert!(
-            failed[0].message.contains("allowed for the whole crate"),
+            message.contains("allowed for the whole crate"),
             "{failed:?}"
         );
     }
@@ -584,12 +493,7 @@ mod tests {
             .replace("todo = \"deny\"\n", "");
         let mut sources = crate_of(&format!("[workspace]\n{inherited}"), Floor::Enforced);
         sources.members.clear();
-        for member in ["crates/one/Cargo.toml", "crates/two/Cargo.toml"] {
-            sources.members.insert(
-                member.to_string(),
-                "[lints]\nworkspace = true\n".to_string(),
-            );
-        }
+        inheriting(&mut sources);
         assert_eq!(
             failures(&sources),
             ["Cargo.toml:9: clippy::todo: add todo = \"deny\" under [workspace.lints.clippy]"]

@@ -130,11 +130,7 @@ mod tests {
 
     fn holding(gate: &str, pairs: &[(&str, u64)]) -> Baseline {
         let mut baseline = Baseline::empty("0.1.0");
-        let mut series = Series::new();
-        for (key, count) in pairs {
-            series.set(key, *count);
-        }
-        baseline.record(gate, "over-long comment block(s)", series);
+        baseline.record(gate, "over-long comment block(s)", Series::of(pairs));
         baseline
     }
 
@@ -203,11 +199,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_that_keeps_its_own_record_has_its_debt_shown_with_the_rest() {
-        let dir = crate::testdir::make("debt-own-record");
-        let file = dir.join(crate::gates::own_baseline("crap").unwrap());
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let record = r#"{"entries":[{"file":"src/a.rs","function":"parse","line":1,"crap":42.4}]}"#;
-        std::fs::write(&file, record).unwrap();
+        let (dir, file) = crate::testdir::crap_record("debt-own-record");
         let told = shown(&dir, Format::Text).unwrap();
         assert!(
             told.contains(

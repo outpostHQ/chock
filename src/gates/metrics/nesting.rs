@@ -1,31 +1,34 @@
 //! How deep blocks nest inside each function, ratcheted apart from the complexity score.
 
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// Depth a function may reach before it is keyed; shallower nesting is too common to be signal.
 pub const SHALLOW: u32 = 4;
 
 /// The `nesting` gate: how deep the blocks of each function nest.
-pub const GATE: Gate = Gate {
-    name: "nesting",
-    about: "how deeply blocks nest inside a function, past a depth of four",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("nesting-v1")),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "nesting",
+    Group::Quality,
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "level(s) past four",
     },
-};
+    "how deeply blocks nest inside a function, past a depth of four",
+)
+.reading(Reads::tree("nesting-v1"));
 
 fn measure(ctx: &Ctx) -> Result<Series, String> {
     let mut series = Series::new();
     for (shown, found) in crate::gates::metrics::prodlines::for_each_source(ctx, &depths)? {
         for (name, depth) in found {
             if depth > SHALLOW {
-                series.set(&format!("{shown}#{name}"), u64::from(depth - SHALLOW));
+                series.set(
+                    &format!("{shown}#{name}"),
+                    u64::from(depth.saturating_sub(SHALLOW)),
+                );
             }
         }
     }
@@ -73,20 +76,46 @@ fn in_expr(expr: &syn::Expr, at: u32) -> u32 {
         syn::Expr::While(inner) => deepest(&inner.body, deeper).max(in_expr(&inner.cond, at)),
         syn::Expr::ForLoop(inner) => deepest(&inner.body, deeper).max(in_expr(&inner.expr, at)),
         syn::Expr::If(inner) => in_if(inner, at),
-        syn::Expr::Match(inner) => inner
-            .arms
-            .iter()
-            .map(|arm| in_expr(&arm.body, deeper))
-            .max()
-            .unwrap_or(deeper)
-            .max(in_expr(&inner.expr, at)),
+        syn::Expr::Match(inner) => {
+            let arms = inner.arms.iter().map(|arm| in_expr(&arm.body, deeper));
+            arms.max().unwrap_or(deeper).max(in_expr(&inner.expr, at))
+        }
         syn::Expr::Try(inner) => in_expr(&inner.expr, at),
         syn::Expr::Return(inner) => inner.expr.as_ref().map_or(at, |e| in_expr(e, at)),
         syn::Expr::Let(inner) => in_expr(&inner.expr, at),
         syn::Expr::MethodCall(inner) => in_expr(&inner.receiver, at),
         // A closure or an async block lands here: not charged to the enclosing function, and
         // `bodies` does not list a closure on its own.
-        _ => at,
+        syn::Expr::Array(_)
+        | syn::Expr::Assign(_)
+        | syn::Expr::Async(_)
+        | syn::Expr::Await(_)
+        | syn::Expr::Binary(_)
+        | syn::Expr::Break(_)
+        | syn::Expr::Call(_)
+        | syn::Expr::Cast(_)
+        | syn::Expr::Closure(_)
+        | syn::Expr::Const(_)
+        | syn::Expr::Continue(_)
+        | syn::Expr::Field(_)
+        | syn::Expr::Group(_)
+        | syn::Expr::Index(_)
+        | syn::Expr::Infer(_)
+        | syn::Expr::Lit(_)
+        | syn::Expr::Macro(_)
+        | syn::Expr::Paren(_)
+        | syn::Expr::Path(_)
+        | syn::Expr::Range(_)
+        | syn::Expr::RawAddr(_)
+        | syn::Expr::Reference(_)
+        | syn::Expr::Repeat(_)
+        | syn::Expr::Struct(_)
+        | syn::Expr::TryBlock(_)
+        | syn::Expr::Tuple(_)
+        | syn::Expr::Unary(_)
+        | syn::Expr::Verbatim(_)
+        | syn::Expr::Yield(_)
+        | _ => at,
     }
 }
 

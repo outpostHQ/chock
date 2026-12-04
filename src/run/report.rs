@@ -344,7 +344,8 @@ impl Place {
             .map(|(code, number)| format!("{number:>5} | {code}"))
             .collect();
         if last > shown_last {
-            out.push(format!("      | {} more line(s)", last - shown_last));
+            let more = last.saturating_sub(shown_last);
+            out.push(format!("      | {more} more line(s)"));
         }
         out
     }
@@ -451,9 +452,14 @@ pub fn remember(
 
 #[cfg(test)]
 impl GateReport {
+    /// A report of `verdict` for `gate`, as a test needs one.
+    pub(crate) fn ruled(gate: &str, verdict: Verdict) -> Self {
+        Self::new(gate, verdict, &format!("chock run {gate}"))
+    }
+
     /// A pass of `gate`, as a test needs one.
     pub(crate) fn passing(gate: &str) -> Self {
-        Self::new(gate, Verdict::Pass, &format!("chock run {gate}"))
+        Self::ruled(gate, Verdict::Pass)
     }
 }
 
@@ -788,7 +794,7 @@ fn block(gate: &GateReport, leaves: Leaves) -> String {
 fn headed(gate: &GateReport) -> String {
     match gate.verdict {
         Verdict::Pass => format!("advisory, and it passed — {}", gate.rerun),
-        _ => gate.rerun.clone(),
+        Verdict::Tripped | Verdict::CannotRun => gate.rerun.clone(),
     }
 }
 
@@ -834,9 +840,44 @@ mod tests {
     use super::*;
     use crate::run::baseline::Baseline;
 
+    /// A gate that could not run, which `chock run GATE` reruns.
+    fn refused(gate: &str, why: &str) -> GateReport {
+        GateReport::cannot_run(gate, &format!("chock run {gate}"), why)
+    }
+
+    /// `slop` tripped on one over-long block.
+    fn slop_tripped() -> GateReport {
+        let mut tripped = GateReport::new("slop", Verdict::Tripped, "chock run slop");
+        tripped.findings = vec![Finding::at("src/a.rs", "block of 5 lines").line(4)];
+        tripped
+    }
+
+    /// `gate` passed and measured these counts.
+    fn tightened(gate: &str, counts: &[(&str, u64)]) -> GateReport {
+        let mut report = GateReport::passing(gate);
+        report.tightened = Some(Series::of(counts));
+        report
+    }
+
+    /// A record that holds `gate` at these counts.
+    fn record_of(gate: &str, counts: &[(&str, u64)]) -> Baseline {
+        let mut held = Baseline::empty("0.0.9");
+        held.set(gate, Series::of(counts));
+        held
+    }
+
+    fn run_of(gates: Vec<GateReport>) -> Run {
+        Run::new("0.1.0", gates)
+    }
+
+    /// A run of these gates as text, with a row for each.
+    fn text_of(gates: Vec<GateReport>) -> String {
+        run_of(gates).render(Rows::Every, Leaves::default())
+    }
+
     #[test]
     fn a_verdict_taken_now_reads_without_the_recalled_mark() {
-        let mut report = GateReport::new("probe", Verdict::Pass, "chock run probe");
+        let mut report = GateReport::passing("probe");
         assert_eq!(report.summary(), "  probe      ok");
         report.recalled = true;
         let recalled = format!("  probe      ok{}recalled", " ".repeat(11));
@@ -852,18 +893,14 @@ mod tests {
 
     #[test]
     fn a_run_carries_the_worst_verdict_in_it() {
-        assert_eq!(
-            Verdict::worst([Verdict::Pass, Verdict::Pass]),
-            Verdict::Pass
-        );
-        assert_eq!(
-            Verdict::worst([Verdict::Pass, Verdict::Tripped]),
-            Verdict::Tripped
-        );
-        assert_eq!(
-            Verdict::worst([Verdict::Tripped, Verdict::CannotRun]),
-            Verdict::CannotRun
-        );
+        use Verdict::{CannotRun, Pass, Tripped};
+        for (two, worst) in [
+            ([Pass, Pass], Pass),
+            ([Pass, Tripped], Tripped),
+            ([Tripped, CannotRun], CannotRun),
+        ] {
+            assert_eq!(Verdict::worst(two), worst, "{two:?}");
+        }
     }
 
     #[test]
@@ -964,7 +1001,7 @@ mod tests {
 
     #[test]
     fn a_gate_with_no_baseline_yet_says_so_rather_than_showing_a_zero() {
-        let mut report = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let mut report = GateReport::passing("slop");
         report.measured = Some(3);
         assert_eq!(
             report.summary(),
@@ -974,22 +1011,19 @@ mod tests {
 
     #[test]
     fn a_pass_fail_gate_summarises_to_its_name_and_verdict_alone() {
-        assert_eq!(
-            GateReport::new("lint", Verdict::Pass, "chock run lint").summary(),
-            "  lint       ok"
-        );
+        assert_eq!(GateReport::passing("lint").summary(), "  lint       ok");
     }
 
     #[test]
     fn a_finished_gate_says_its_verdict_and_its_whole_seconds() {
-        let mut done = GateReport::new("mutest", Verdict::Pass, "chock run mutest");
+        let mut done = GateReport::passing("mutest");
         done.duration_ms = 249_904;
         assert_eq!(done.progress(), "chock: mutest ok after 249 s");
     }
 
     #[test]
     fn a_recalled_verdict_says_it_was_recalled_and_never_a_time() {
-        let mut kept = GateReport::new("coverage", Verdict::Pass, "chock run coverage");
+        let mut kept = GateReport::passing("coverage");
         kept.recalled = true;
         assert_eq!(
             kept.progress(),
@@ -1007,7 +1041,7 @@ mod tests {
             tripped.progress(),
             format!(
                 "chock: slop TRIPPED after 2 s\n  slop       TRIPPED\nslop — chock run slop\n  {}",
-                tripped.findings[0].render()
+                tripped.findings.first().unwrap().render()
             )
         );
         let refused = GateReport::cannot_run("binsize", "chock run binsize", "no record");
@@ -1020,7 +1054,7 @@ mod tests {
     #[test]
     fn a_gate_a_tool_stopped_says_the_install_in_the_run_as_it_ends_and_in_baseline() {
         let reason = "`cargo-machete` is not installed, so this gate has nothing to run";
-        let mut stopped = GateReport::cannot_run("machete", "chock run machete", reason);
+        let mut stopped = refused("machete", reason);
         stopped.fix = Some("run `chock init --global`".to_string());
         let block = "\nmachete — chock run machete\n  fix: run `chock init --global`";
         assert_eq!(
@@ -1029,11 +1063,7 @@ mod tests {
                 "chock: machete CANNOT RUN after 0 s\n  machete    CANNOT RUN  {reason}{block}"
             )
         );
-        let run = Run::new("0.1.0", vec![stopped]);
-        assert!(
-            run.render(Rows::Every, Leaves::default())
-                .contains(&format!("{block}\n"))
-        );
+        assert!(text_of(vec![stopped]).contains(&format!("{block}\n")));
         assert_eq!(
             skipped("mutest", crate::gates::mutation::tool::FOREIGN),
             format!(
@@ -1050,11 +1080,9 @@ mod tests {
 
     #[test]
     fn a_tripped_gate_says_what_to_do_beneath_its_findings_and_in_explain() {
-        let mut tripped = GateReport::new("slop", Verdict::Tripped, "chock run slop");
-        tripped.findings = vec![Finding::at("src/a.rs", "block of 5 lines").line(4)];
+        let mut tripped = slop_tripped();
         tripped.fix = Some("cut the comment to two lines".to_string());
-        let rendered =
-            Run::new("0.1.0", vec![tripped.clone()]).render(Rows::Every, Leaves::default());
+        let rendered = text_of(vec![tripped.clone()]);
         let told = "slop — chock run slop\n  src/a.rs:4: block of 5 lines\n  fix: cut the comment to two lines\n";
         assert!(rendered.contains(told), "{rendered}");
         assert_eq!(
@@ -1075,7 +1103,7 @@ mod tests {
             Finding::at("src/b.rs", "timed out").candidate(),
             Finding::at("src/c.rs", "timed out").candidate(),
         ];
-        let mut passed = GateReport::new("lean", Verdict::Pass, "chock run lean");
+        let mut passed = GateReport::passing("lean");
         passed.findings = vec![Finding::at("src/d.rs", "only one type").candidate()];
         assert_eq!(
             block(&tripped, Leaves::default()),
@@ -1090,14 +1118,12 @@ mod tests {
     }
 
     fn tripped_and_advised() -> Run {
-        let mut tripped = GateReport::new("slop", Verdict::Tripped, "chock run slop");
-        tripped.findings = vec![Finding::at("src/a.rs", "block of 5 lines").line(4)];
-        let mut advised = GateReport::new("profile", Verdict::Pass, "chock run profile");
+        let mut advised = GateReport::passing("profile");
         advised.findings = vec![
             Finding::at("Cargo.toml", "opt-level is z").line(9),
             Finding::at("Cargo.toml", "no lto").line(12),
         ];
-        Run::new("0.1.0", vec![tripped, advised])
+        run_of(vec![slop_tripped(), advised])
     }
 
     /// Progress put the tripped block on the reader's stream, so the report keeps its row and the
@@ -1136,17 +1162,8 @@ mod tests {
 
     #[test]
     fn a_run_renders_a_line_per_gate_then_the_findings_beneath() {
-        let mut tripped = GateReport::new("slop", Verdict::Tripped, "chock run slop");
-        tripped.findings = vec![Finding::at("src/a.rs", "block of 5 lines").line(4)];
-        let run = Run::new(
-            "0.1.0",
-            vec![
-                GateReport::new("lint", Verdict::Pass, "chock run lint"),
-                tripped,
-            ],
-        );
         assert_eq!(
-            run.render(Rows::Every, Leaves::default()),
+            text_of(vec![GateReport::passing("lint"), slop_tripped()]),
             "  lint       ok\n  \
              slop       TRIPPED\n\n\
              slop — chock run slop\n  \
@@ -1160,11 +1177,9 @@ mod tests {
     #[test]
     fn a_run_of_a_stage_gives_a_row_only_to_a_gate_that_did_not_pass() {
         let passed = GateReport::passing;
-        let mut tripped = GateReport::new("slop", Verdict::Tripped, "chock run slop");
-        tripped.findings = vec![Finding::at("src/a.rs", "block of 5 lines").line(4)];
         let mut advised = passed("profile");
         advised.findings = vec![Finding::at("Cargo.toml", "opt-level is z").line(9)];
-        let run = Run::new("0.1.0", vec![passed("lint"), tripped, advised]);
+        let run = run_of(vec![passed("lint"), slop_tripped(), advised]);
         assert_eq!(
             run.render(Rows::NotPassed, Leaves::default()),
             "  slop       TRIPPED\n\n\
@@ -1174,7 +1189,7 @@ mod tests {
              Cargo.toml:9: opt-level is z\n\n\
              1 of 3 gates tripped (slop).\n"
         );
-        let clean = Run::new("0.1.0", vec![passed("lint"), passed("fmt")]);
+        let clean = run_of(vec![passed("lint"), passed("fmt")]);
         assert_eq!(
             clean.render(Rows::NotPassed, Leaves::default()),
             "2 gates ok.\n"
@@ -1190,9 +1205,9 @@ mod tests {
 
     #[test]
     fn a_passing_gate_with_findings_heads_them_as_advisory() {
-        let mut passed = GateReport::new("miri", Verdict::Pass, "chock run miri");
+        let mut passed = GateReport::passing("miri");
         passed.findings = vec![Finding::at("src/a.rs", "deprecated: fetch_update").line(9)];
-        let text = Run::new("0.1.0", vec![passed]).render(Rows::Every, Leaves::default());
+        let text = text_of(vec![passed]);
         assert!(
             text.contains("miri — advisory, and it passed — chock run miri"),
             "{text}"
@@ -1203,26 +1218,20 @@ mod tests {
     /// Each gate words the refusal its own way, so the shared cause is read from the compiler's output.
     #[test]
     fn several_gates_refused_by_one_compile_error_say_so_once_beneath_the_tally() {
-        let refused =
-            |gate: &str, why: &str| GateReport::cannot_run(gate, &format!("chock run {gate}"), why);
-        let run = Run::new(
-            "0.1.0",
-            vec![
-                refused(
-                    "machete",
-                    "cargo machete could not run: error: could not compile `chock` (lib)",
-                ),
-                refused(
-                    "coverage",
-                    "the coverage run failed: error[E0425]: cannot find function `f` in this scope",
-                ),
-                refused(
-                    "idempotent",
-                    "the suite fails on its first run, so a second says nothing",
-                ),
-            ],
-        );
-        let text = run.render(Rows::Every, Leaves::default());
+        let text = text_of(vec![
+            refused(
+                "machete",
+                "cargo machete could not run: error: could not compile `chock` (lib)",
+            ),
+            refused(
+                "coverage",
+                "the coverage run failed: error[E0425]: cannot find function `f` in this scope",
+            ),
+            refused(
+                "idempotent",
+                "the suite fails on its first run, so a second says nothing",
+            ),
+        ]);
         assert!(
             text.contains("2 of those could not run because this tree does not compile"),
             "{text}"
@@ -1232,25 +1241,19 @@ mod tests {
 
     #[test]
     fn several_gates_refused_by_one_failing_suite_say_so_once_beneath_the_tally() {
-        let refused =
-            |gate: &str, why: &str| GateReport::cannot_run(gate, &format!("chock run {gate}"), why);
         let mut failed = GateReport::new("test", Verdict::Tripped, "chock run test");
         failed.findings = vec![Finding::at("", "this test failed").item("a_case")];
-        let run = Run::new(
-            "0.1.0",
-            vec![
-                failed,
-                refused(
-                    "coverage",
-                    "the coverage run failed, so there is nothing to measure: error: test run failed",
-                ),
-                refused(
-                    "crap",
-                    "the coverage run failed, so there is nothing to measure: error: test run failed",
-                ),
-            ],
-        );
-        let text = run.render(Rows::Every, Leaves::default());
+        let text = text_of(vec![
+            failed,
+            refused(
+                "coverage",
+                "the coverage run failed, so there is nothing to measure: error: test run failed",
+            ),
+            refused(
+                "crap",
+                "the coverage run failed, so there is nothing to measure: error: test run failed",
+            ),
+        ]);
         assert!(
             text.contains(
                 "2 of those could not run because this project's own suite does not pass"
@@ -1262,86 +1265,58 @@ mod tests {
 
     #[test]
     fn a_tree_that_does_not_compile_is_named_ahead_of_a_suite_that_could_not_run() {
-        let refused =
-            |gate: &str, why: &str| GateReport::cannot_run(gate, &format!("chock run {gate}"), why);
-        let run = Run::new(
-            "0.1.0",
-            vec![
-                refused("machete", "error[E0425]: cannot find function `f`"),
-                refused(
-                    "binsize",
-                    "the release build failed: error[E0432]: unresolved import",
-                ),
-                refused(
-                    "coverage",
-                    "the coverage run failed: error: test run failed",
-                ),
-                refused("crap", "the coverage run failed: error: test run failed"),
-            ],
-        );
-        let text = run.render(Rows::Every, Leaves::default());
+        let text = text_of(vec![
+            refused("machete", "error[E0425]: cannot find function `f`"),
+            refused(
+                "binsize",
+                "the release build failed: error[E0432]: unresolved import",
+            ),
+            refused(
+                "coverage",
+                "the coverage run failed: error: test run failed",
+            ),
+            refused("crap", "the coverage run failed: error: test run failed"),
+        ]);
         assert!(text.contains("does not compile"), "{text}");
         assert!(!text.contains("own suite does not pass"), "{text}");
     }
 
     #[test]
     fn a_single_refusal_is_left_to_name_itself() {
-        let run = Run::new(
-            "0.1.0",
-            vec![GateReport::cannot_run(
-                "coverage",
-                "chock run coverage",
-                "the coverage run failed: error: test run failed",
-            )],
-        );
-        let text = run.render(Rows::Every, Leaves::default());
+        let text = text_of(vec![refused(
+            "coverage",
+            "the coverage run failed: error: test run failed",
+        )]);
         assert!(!text.contains("which is one problem"), "{text}");
     }
 
     /// A missing tool is not a compile failure, however many gates it refuses.
     #[test]
     fn a_single_compile_refusal_and_a_refusal_of_another_kind_add_no_line() {
-        let one = Run::new(
-            "0.1.0",
-            vec![GateReport::cannot_run(
-                "coverage",
-                "chock run coverage",
-                "error[E0425]: cannot find function `f`",
-            )],
-        );
+        let one = run_of(vec![refused(
+            "coverage",
+            "error[E0425]: cannot find function `f`",
+        )]);
         assert_eq!(one.not_compiling(), None);
-        let other = Run::new(
-            "0.1.0",
-            vec![
-                GateReport::cannot_run("acl", "chock run acl", "cargo-acl is not installed"),
-                GateReport::cannot_run(
-                    "machete",
-                    "chock run machete",
-                    "cargo-machete is not installed",
-                ),
-            ],
-        );
+        let other = run_of(vec![
+            refused("acl", "cargo-acl is not installed"),
+            refused("machete", "cargo-machete is not installed"),
+        ]);
         assert_eq!(other.not_compiling(), None);
     }
 
     #[test]
     fn a_run_reports_the_worst_of_its_gates() {
-        let run = Run::new(
-            "0.1.0",
-            vec![
-                GateReport::new("lint", Verdict::Pass, "chock run lint"),
-                GateReport::cannot_run("crap", "chock run crap", "no lcov"),
-            ],
-        );
+        let run = run_of(vec![
+            GateReport::passing("lint"),
+            refused("crap", "no lcov"),
+        ]);
         assert_eq!(run.verdict(), Verdict::CannotRun);
     }
 
     #[test]
     fn a_run_round_trips_through_its_json() {
-        let run = Run::new(
-            "0.1.0",
-            vec![GateReport::new("lint", Verdict::Pass, "chock run lint")],
-        );
+        let run = run_of(vec![GateReport::passing("lint")]);
         let text = run.render_json();
         assert_eq!(serde_json::from_str::<Run>(&text).unwrap(), run);
     }
@@ -1350,14 +1325,11 @@ mod tests {
     fn the_json_spells_the_verdict_the_way_the_contract_names_it() {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../../schema/run-v1.json")).unwrap();
-        let named = &schema["$defs"]["gate"]["properties"]["verdict"]["enum"];
+        let named = schema.pointer("/$defs/gate/properties/verdict/enum");
         let written = [Verdict::Pass, Verdict::Tripped, Verdict::CannotRun]
             .map(|verdict| serde_json::to_value(verdict).unwrap());
-        assert_eq!(named.as_array().unwrap().as_slice(), written.as_slice());
-        let run = Run::new(
-            "0.1.0",
-            vec![GateReport::cannot_run("crap", "chock run crap", "no lcov")],
-        );
+        assert_eq!(named.unwrap().as_array().unwrap(), &written);
+        let run = run_of(vec![refused("crap", "no lcov")]);
         assert!(run.render_json().contains("\"verdict\": \"cannot_run\""));
     }
 
@@ -1373,17 +1345,18 @@ mod tests {
         finding.places = vec![place];
         finding.fix = Some("merge them".to_string());
         let written = serde_json::to_value(finding.candidate()).unwrap();
-        for (value, def) in [(&written, "finding"), (&written["places"][0], "place")] {
+        let written_place = written.pointer("/places/0").unwrap();
+        for (value, def) in [(&written, "finding"), (written_place, "place")] {
             let names = |it: &serde_json::Value| -> std::collections::BTreeSet<String> {
                 it.as_object().unwrap().keys().cloned().collect()
             };
-            let declared = &schema["$defs"][def]["properties"];
+            let declared = schema.pointer(&format!("/$defs/{def}/properties")).unwrap();
             assert_eq!(names(value), names(declared), "{def}");
         }
-        let grades = &schema["$defs"]["finding"]["properties"]["grade"]["enum"];
+        let grades = schema.pointer("/$defs/finding/properties/grade/enum");
         let spelled =
             [Grade::Finding, Grade::Candidate].map(|grade| serde_json::to_value(grade).unwrap());
-        assert_eq!(grades.as_array().unwrap().as_slice(), spelled.as_slice());
+        assert_eq!(grades.unwrap().as_array().unwrap(), &spelled);
         assert!(
             !serde_json::to_string(&Finding::at("a", "m"))
                 .unwrap()
@@ -1393,10 +1366,7 @@ mod tests {
 
     #[test]
     fn an_absent_optional_field_is_left_out_rather_than_written_null() {
-        let run = Run::new(
-            "0.1.0",
-            vec![GateReport::new("lint", Verdict::Pass, "chock run lint")],
-        );
+        let run = run_of(vec![GateReport::passing("lint")]);
         let text = run.render_json();
         assert!(!text.contains("null"));
         assert!(!text.contains("findings"));
@@ -1405,13 +1375,12 @@ mod tests {
     /// The exit code ranks a refusal above a trip, so the tally is where both are counted.
     #[test]
     fn a_run_that_both_tripped_and_refused_says_both() {
-        let of = |name: &str, verdict: Verdict| GateReport::new(name, verdict, "chock run x");
         let mut gates: Vec<GateReport> = (0..21)
-            .map(|i| of(&format!("ok{i}"), Verdict::Pass))
+            .map(|i| GateReport::ruled(&format!("ok{i}"), Verdict::Pass))
             .collect();
-        gates.extend((0..7).map(|i| of(&format!("bad{i}"), Verdict::Tripped)));
-        gates.push(of("history", Verdict::CannotRun));
-        let run = Run::new("0.1.0", gates);
+        gates.extend((0..7).map(|i| GateReport::ruled(&format!("bad{i}"), Verdict::Tripped)));
+        gates.push(GateReport::ruled("history", Verdict::CannotRun));
+        let run = run_of(gates);
         assert_eq!(
             run.tally(),
             "7 of 29 gates tripped (bad0, bad1, bad2, bad3, bad4, bad5, bad6) and 1 could not run \
@@ -1422,27 +1391,29 @@ mod tests {
 
     #[test]
     fn nothing_was_measured_is_claimed_only_when_no_check_ran() {
-        let of = |name: &str, verdict: Verdict| GateReport::new(name, verdict, "chock run x");
-        let all_refused = Run::new(
-            "0.1.0",
-            vec![of("a", Verdict::CannotRun), of("b", Verdict::CannotRun)],
-        );
+        let all_refused = run_of(vec![
+            GateReport::ruled("a", Verdict::CannotRun),
+            GateReport::ruled("b", Verdict::CannotRun),
+        ]);
         assert_eq!(
             all_refused.tally(),
             "no gate could run, so nothing was measured."
         );
-        let some_refused = Run::new(
-            "0.1.0",
-            vec![of("a", Verdict::Pass), of("b", Verdict::CannotRun)],
-        );
+        let some_refused = run_of(vec![
+            GateReport::ruled("a", Verdict::Pass),
+            GateReport::ruled("b", Verdict::CannotRun),
+        ]);
         assert_eq!(some_refused.tally(), "1 of 2 gates could not run (b).");
         assert!(!some_refused.tally().contains("nothing was measured"));
     }
 
     #[test]
     fn a_run_with_nothing_wrong_counts_what_it_checked() {
-        let of = |name: &str| GateReport::new(name, Verdict::Pass, "chock run x");
-        let run = Run::new("0.1.0", vec![of("a"), of("b"), of("c")]);
+        let run = run_of(
+            ["a", "b", "c"]
+                .map(|name| GateReport::ruled(name, Verdict::Pass))
+                .to_vec(),
+        );
         assert_eq!(run.tally(), "3 gates ok.");
         let text = run.render(Rows::Every, Leaves::default());
         assert!(text.ends_with("3 gates ok.\n"), "{text}");
@@ -1450,22 +1421,20 @@ mod tests {
 
     #[test]
     fn a_run_that_only_tripped_does_not_mention_running() {
-        let of = |name: &str, verdict: Verdict| GateReport::new(name, verdict, "chock run x");
-        let run = Run::new(
-            "0.1.0",
-            vec![of("a", Verdict::Pass), of("b", Verdict::Tripped)],
-        );
+        let run = run_of(vec![
+            GateReport::ruled("a", Verdict::Pass),
+            GateReport::ruled("b", Verdict::Tripped),
+        ]);
         assert_eq!(run.tally(), "1 of 2 gates tripped (b).");
     }
 
     #[test]
     fn running_one_gate_keeps_what_every_other_gate_last_found() {
-        let of = |name: &str, verdict: Verdict| GateReport::new(name, verdict, "chock run x");
         let held = vec![
-            of("binsize", Verdict::CannotRun),
-            of("slop", Verdict::Tripped),
+            GateReport::ruled("binsize", Verdict::CannotRun),
+            GateReport::ruled("slop", Verdict::Tripped),
         ];
-        let now = vec![of("slop", Verdict::Pass)];
+        let now = vec![GateReport::ruled("slop", Verdict::Pass)];
         let kept = merged(held, now);
         let named: Vec<(&str, Verdict)> = kept
             .iter()
@@ -1484,7 +1453,7 @@ mod tests {
         tripped.findings = vec![Finding::at("Cargo.toml", "built twice").item("syn")];
         let root = crate::testdir::make("report-explained");
         assert_eq!(tripped.explained(&root), ["Cargo.toml: syn: built twice"]);
-        let passed = GateReport::new("dupdeps", Verdict::Pass, "chock run dupdeps");
+        let passed = GateReport::passing("dupdeps");
         assert_eq!(passed.explained(&root), Vec::<String>::new());
         assert!(!passed.recalled);
     }
@@ -1579,7 +1548,7 @@ mod tests {
         let dir = crate::testdir::make("report-remember-merged");
         let earlier = GateReport::cannot_run("binsize", "chock run binsize", "no baseline");
         remember(&dir, std::slice::from_ref(&earlier), "0.1.0").unwrap();
-        let now = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let now = GateReport::passing("slop");
         remember(&dir, std::slice::from_ref(&now), "0.1.0").unwrap();
         let held = remembered(&dir);
         let named: Vec<(&str, bool)> = held
@@ -1598,8 +1567,9 @@ mod tests {
         let report = GateReport::cannot_run("probe", "chock run probe", "specific failure");
         remember(&dir, std::slice::from_ref(&report), "0.1.0").unwrap();
         let content = std::fs::read_to_string(dir.join(LAST_RUN)).unwrap();
+        let gates = remembered(&dir).gates;
         assert_eq!(
-            remembered(&dir).gates[0].cannot_run_reason.as_deref(),
+            gates.first().unwrap().cannot_run_reason.as_deref(),
             Some("specific failure")
         );
         remember(&dir, &[], "0.1.0").unwrap();
@@ -1614,7 +1584,7 @@ mod tests {
     fn a_record_with_nowhere_to_go_writes_nothing_and_touches_nothing() {
         let dir = crate::testdir::make("report-remember-no-room");
         std::fs::write(dir.join(".chock"), "not a directory").unwrap();
-        let report = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let report = GateReport::passing("slop");
         assert!(remember(&dir, std::slice::from_ref(&report), "0.1.0").is_err());
         remember_or_say(&dir, std::slice::from_ref(&report), "0.1.0");
         assert_eq!(
@@ -1625,7 +1595,7 @@ mod tests {
 
     #[test]
     fn nothing_lowered_writes_no_record() {
-        let report = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let report = GateReport::passing("slop");
         assert_eq!(
             locked_in(&Baseline::empty("0.1.0"), &[report], Gating::Commit),
             None
@@ -1634,17 +1604,10 @@ mod tests {
 
     #[test]
     fn a_run_says_the_first_records_it_wrote_before_the_ones_it_lowered() {
-        let mut held = Baseline::empty("0.1.0");
-        let mut was = Series::new();
-        was.set("src/a.rs", 9);
-        held.set("slop", was);
-        let wrote = |gate: &str, unit: Option<&str>| {
-            let mut report = GateReport::new(gate, Verdict::Pass, "chock run");
-            let mut now = Series::new();
-            now.set("src/a.rs", 4);
-            report.tightened = Some(now);
-            report.unit = unit.map(str::to_string);
-            report
+        let held = record_of("slop", &[("src/a.rs", 9)]);
+        let wrote = |gate: &str, unit: Option<&str>| GateReport {
+            unit: unit.map(str::to_string),
+            ..tightened(gate, &[("src/a.rs", 4)])
         };
         let reports = [
             wrote("slop", Some("lines")),
@@ -1711,11 +1674,8 @@ mod tests {
         let file = crate::run::baseline::FILE;
         let root = crate::testdir::repo("report-staged", &[(file, "{}\n")]);
         let git = |args: &[&str]| crate::exec::run("git", args, &root).unwrap().stdout;
-        let held = crate::run::baseline::Baseline::empty("0.0.9");
-        let mut first = GateReport::new("typos", Verdict::Pass, "chock run typos");
-        let mut series = crate::run::baseline::Series::new();
-        series.set("src/a.rs", 2);
-        first.tightened = Some(series);
+        let held = Baseline::empty("0.0.9");
+        let first = tightened("typos", &[("src/a.rs", 2)]);
         let written = |committing: Gating| {
             let settled = locked_in(&held, std::slice::from_ref(&first), committing).unwrap();
             settled.written(&root, "0.1.0", committing, &[])
@@ -1755,11 +1715,8 @@ mod tests {
         let (next, real) = (dir.join("next-index-1.lock"), dir.join("index.lock"));
         let holds_the_file =
             |index: &std::path::Path| git_on(&root, Some(index), &["diff", "--quiet", "--", file]);
-        let held = crate::run::baseline::Baseline::empty("0.0.9");
-        let mut first = GateReport::new("typos", Verdict::Pass, "chock run typos");
-        let mut series = crate::run::baseline::Series::new();
-        series.set("src/a.rs", 2);
-        first.tightened = Some(series);
+        let held = Baseline::empty("0.0.9");
+        let first = tightened("typos", &[("src/a.rs", 2)]);
         let written = || {
             std::fs::copy(dir.join("index"), &next).unwrap();
             let settled = locked_in(&held, std::slice::from_ref(&first), Gating::Commit).unwrap();
@@ -1791,14 +1748,9 @@ mod tests {
     /// the lower record does not drop it.
     #[test]
     fn a_new_measure_is_recorded_beside_a_record_the_same_commit_lowers() {
-        let mut held = crate::run::baseline::Baseline::empty("0.19.0");
-        let mut was = crate::run::baseline::Series::new();
-        was.set("clippy::redundant_clone", 4);
-        held.set("codeslop", was);
-        let mut report = GateReport::new("codeslop", Verdict::Pass, "chock run codeslop");
-        let mut lower = crate::run::baseline::Series::new();
-        lower.set("clippy::redundant_clone", 2);
-        report.tightened = Some(lower.clone());
+        let held = record_of("codeslop", &[("clippy::redundant_clone", 4)]);
+        let mut report = tightened("codeslop", &[("clippy::redundant_clone", 2)]);
+        let mut lower = Series::of(&[("clippy::redundant_clone", 2)]);
         report.new_measures.set("chock::long_literal", 3);
         let settled = locked_in(&held, &[report], Gating::Commit).unwrap();
         lower.set("chock::long_literal", 3);
@@ -1819,31 +1771,15 @@ mod tests {
         let files = [(file, "{}\n"), ("src/a.rs", "fn a() {}\n")];
         let root = crate::testdir::repo("report-left-out", &files);
         let git = |args: &[&str]| crate::exec::run("git", args, &root).unwrap().stdout;
-        let mut held = crate::run::baseline::Baseline::empty("0.0.9");
-        let mut was = crate::run::baseline::Series::new();
-        was.set("src/a.rs", 4);
-        held.set("slop", was);
-        let mut gained = GateReport::new("slop", Verdict::Pass, "chock run slop");
-        let mut lower = crate::run::baseline::Series::new();
-        lower.set("src/a.rs", 2);
-        gained.tightened = Some(lower.clone());
-        let settled = |held: &Baseline| {
-            settles(
-                &root,
-                held,
-                std::slice::from_ref(&gained),
-                "0.1.0",
-                Gating::Commit,
-            )
+        let mut held = record_of("slop", &[("src/a.rs", 4)]);
+        let gained = tightened("slop", &[("src/a.rs", 2)]);
+        let lower = Series::of(&[("src/a.rs", 2)]);
+        let settled_at = |held: &Baseline, gating| {
+            settles(&root, held, std::slice::from_ref(&gained), "0.1.0", gating)
         };
+        let settled = |held: &Baseline| settled_at(held, Gating::Commit);
         // Outside a commit a gain waits, and the tree leaves nothing out.
-        let outside = settles(
-            &root,
-            &held,
-            std::slice::from_ref(&gained),
-            "0.1.0",
-            Gating::Other,
-        );
+        let outside = settled_at(&held, Gating::Other);
         let names = |said: &[String], path: &str| {
             let left = format!("this commit leaves out {path}");
             said.iter().any(|line| line.starts_with(&left))
@@ -1866,7 +1802,7 @@ mod tests {
         // The commit message is refused, git drops the index, and the retry measures the record.
         git(&["reset", "--quiet", "--", file]);
         held.set("slop", lower);
-        let level = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let level = GateReport::passing("slop");
         let notice =
             format!("{file} holds a record that this commit leaves out; stage it to commit it");
         let levels = std::slice::from_ref(&level);
@@ -1897,7 +1833,7 @@ mod tests {
         held.gates.insert("mutest@windows".to_string(), windows);
         assert_eq!(forgotten(&held, None, &|_| false), None, "nothing gone");
         let gone = |file: &str| ["src/gone.rs", "serde"].contains(&file);
-        let mut report = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let mut report = GateReport::passing("slop");
         report.tightened = Some(series(&[("src/a.rs", 1), ("src/gone.rs", 2)]));
         let settled = forgotten(&held, locked_in(&held, &[report], Gating::Commit), &gone).unwrap();
         assert_eq!(
@@ -1926,8 +1862,7 @@ mod tests {
         }
         let mut held = Baseline::empty("0.1.0");
         held.set("slop", was.clone());
-        let mut lines = Series::new();
-        lines.set("total", 5);
+        let lines = Series::of(&[("total", 5)]);
         held.set("lines", lines.clone());
         assert_eq!(
             forgets(&root, &held, None, Gating::Other),
@@ -1950,14 +1885,9 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gain_waits_for_a_commit_and_a_first_record_with_nowhere_to_go_writes_nothing() {
         let dir = crate::testdir::make("report-settle");
-        let mut held = crate::run::baseline::Baseline::empty("0.0.9");
-        let mut was = crate::run::baseline::Series::new();
-        was.set("src/a.rs", 4);
-        held.set("slop", was.clone());
-        let mut gained = GateReport::new("slop", Verdict::Pass, "chock run slop");
-        let mut lower = crate::run::baseline::Series::new();
-        lower.set("src/a.rs", 2);
-        gained.tightened = Some(lower.clone());
+        let held = record_of("slop", &[("src/a.rs", 4)]);
+        let gained = tightened("slop", &[("src/a.rs", 2)]);
+        let lower = Series::of(&[("src/a.rs", 2)]);
         let written = || -> crate::run::baseline::Baseline {
             let text = std::fs::read_to_string(dir.join(crate::run::baseline::FILE)).unwrap();
             crate::project::document::parse(&text, "baseline").unwrap()
@@ -1974,8 +1904,7 @@ mod tests {
             "a gain outside a commit waits for the pre-commit hook"
         );
         // A first record goes in with its unit, beside what the run held for the other gates.
-        let mut first = GateReport::new("typos", Verdict::Pass, "chock run typos");
-        first.tightened = Some(lower.clone());
+        let mut first = tightened("typos", &[("src/a.rs", 2)]);
         first.unit = Some("typo(s)".to_string());
         settle(
             &dir,
@@ -1987,7 +1916,7 @@ mod tests {
         assert_eq!(written().chock, "0.1.0", "the chock that wrote the file");
         assert_eq!(written().gate("typos"), lower);
         assert_eq!(written().unit("typos"), Some("typo(s)"));
-        assert_eq!(written().gate("slop"), was);
+        assert_eq!(written().gate("slop"), Series::of(&[("src/a.rs", 4)]));
         let blocked = crate::testdir::make("report-settle-blocked");
         std::fs::write(blocked.join(".chock"), "not a directory").unwrap();
         settle(&blocked, &held, &[first], "0.1.0", Gating::Other);
@@ -2020,7 +1949,7 @@ mod tests {
     fn a_record_that_cannot_be_written_in_place_is_an_error_not_a_silence() {
         let dir = crate::testdir::make("report-remember-occupied");
         std::fs::create_dir_all(dir.join(LAST_RUN)).unwrap();
-        let report = GateReport::new("slop", Verdict::Pass, "chock run slop");
+        let report = GateReport::passing("slop");
         assert!(remember(&dir, std::slice::from_ref(&report), "0.1.0").is_err());
         assert!(
             dir.join(LAST_RUN).is_dir(),

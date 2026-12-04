@@ -6,6 +6,8 @@ use std::time::Duration;
 
 /// The waits before each new try: a link that drops for a moment is back within them.
 pub const PAUSES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
+/// How many times a run is tried: once, then once after each of `PAUSES`.
+const TRIES: usize = PAUSES.len() + 1;
 
 /// What rustup, git and cargo print, in lower case, when a connection failed.
 const OFFLINE: [&str; 6] = [
@@ -32,7 +34,7 @@ pub fn patiently<'a>(start: Start<'a>, wait: &'a dyn Fn(Duration)) -> Box<Starte
             }
             println!(
                 "  waiting   `{program}` could not reach the network; try {tried} of {} in {} s",
-                PAUSES.len() + 1,
+                TRIES,
                 pause.as_secs()
             );
             wait(pause);
@@ -46,7 +48,7 @@ pub fn patiently<'a>(start: Start<'a>, wait: &'a dyn Fn(Duration)) -> Box<Starte
                     "`{program} {}` failed {} times: {}; check the connection, a VPN or a proxy, \
                      then run `chock init --global` again, which keeps what is installed",
                     args.join(" "),
-                    PAUSES.len() + 1,
+                    TRIES,
                     out.why_it_failed()
                 ),
                 printed: None,
@@ -85,8 +87,8 @@ mod tests {
         let runs = RefCell::new(0);
         let waited = RefCell::new(Vec::new());
         let start = |_: &str, _: &[&str], _: &Path, _: &[(&str, &str)]| {
-            let at = runs.replace_with(|n| *n + 1);
-            answers[at].clone()
+            let at = runs.replace_with(|n| usize::saturating_add(*n, 1));
+            answers.get(at).unwrap().clone()
         };
         let wait = |pause: Duration| waited.borrow_mut().push(pause.as_secs());
         let args = ["toolchain", "install", "nightly-2026-10-17"];

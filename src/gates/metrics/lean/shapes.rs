@@ -56,22 +56,24 @@ fn first_argument(path: &syn::Path) -> Option<String> {
     let PathArguments::AngleBracketed(given) = &path.segments.last()?.arguments else {
         return None;
     };
-    given.args.iter().find_map(|it| match it {
-        GenericArgument::Type(ty) => named(ty),
-        _ => None,
+    given.args.iter().find_map(|it| {
+        let GenericArgument::Type(ty) = it else {
+            return None;
+        };
+        named(ty)
     })
 }
 
 /// The name of the type that an item declares.
 fn declared(item: &Item) -> Option<String> {
-    let name = match item {
-        Item::Struct(it) => &it.ident,
-        Item::Enum(it) => &it.ident,
-        Item::Union(it) => &it.ident,
-        Item::Type(it) => &it.ident,
-        _ => return None,
+    let (Item::Struct(syn::ItemStruct { ident, .. })
+    | Item::Enum(syn::ItemEnum { ident, .. })
+    | Item::Union(syn::ItemUnion { ident, .. })
+    | Item::Type(syn::ItemType { ident, .. })) = item
+    else {
+        return None;
     };
-    Some(name.to_string())
+    Some(ident.to_string())
 }
 
 /// Each trait that tokens implement, as `Keyed` for `impl Keyed for $t`: the last name outside
@@ -87,7 +89,7 @@ fn written(tokens: TokenStream, traits: &mut Vec<String>) {
         let word = token.to_string();
         match word.as_str() {
             "impl" => (open, depth, name) = (true, 0, None),
-            "<" => depth += 1,
+            "<" => depth = depth.saturating_add(1),
             ">" => depth = depth.saturating_sub(1),
             "for" if open && depth == 0 => {
                 traits.extend(name.take());
@@ -128,10 +130,8 @@ impl Seen {
         let Ok(file) = prodlines::parse_rust(src) else {
             return;
         };
-        let public = |item: &Item| match item {
-            Item::Use(it) => !matches!(it.vis, Visibility::Inherited),
-            _ => false,
-        };
+        let public =
+            |item: &Item| matches!(item, Item::Use(it) if !matches!(it.vis, Visibility::Inherited));
         let only_uses = !file.items.is_empty() && file.items.iter().all(public);
         if only_uses && code == Code::Production && !shown.ends_with("lib.rs") {
             self.reexports.push(shown.to_string());
@@ -143,20 +143,20 @@ impl Seen {
     fn items(&mut self, items: &[Item], shown: &str, code: Code) {
         for item in items {
             self.types.extend(declared(item));
-            match item {
-                Item::Struct(it) if code == Code::Production => {
-                    let fields = field_names(&it.fields);
-                    (self.structs).push(place(&it.ident.to_string(), shown, it, fields));
-                }
-                Item::Trait(it) if code == Code::Production => {
-                    (self.traits).push(place(&it.ident.to_string(), shown, it, Vec::new()));
-                }
-                Item::Impl(it) => self.implemented(it, shown, code),
-                Item::Mod(it) => {
-                    let inner = it.content.as_ref().map(|(_, items)| items.as_slice());
-                    self.items(inner.unwrap_or_default(), shown, code.within(&it.attrs));
-                }
-                _ => {}
+            if let Item::Struct(it) = item
+                && code == Code::Production
+            {
+                let fields = field_names(&it.fields);
+                (self.structs).push(place(&it.ident.to_string(), shown, it, fields));
+            } else if let Item::Trait(it) = item
+                && code == Code::Production
+            {
+                (self.traits).push(place(&it.ident.to_string(), shown, it, Vec::new()));
+            } else if let Item::Impl(it) = item {
+                self.implemented(it, shown, code);
+            } else if let Item::Mod(it) = item {
+                let inner = it.content.as_ref().map(|(_, items)| items.as_slice());
+                self.items(inner.unwrap_or_default(), shown, code.within(&it.attrs));
             }
         }
     }
@@ -194,15 +194,15 @@ impl Seen {
             Some([Some(ty)]) => self.types.contains(ty),
             _ => false,
         };
-        for it in self.traits.iter().filter(sole) {
+        for named in self.traits.iter().filter(sole) {
             let fix = format!(
                 "one type implements `{0}`: move its methods into an inherent `impl`, then remove \
                  `{0}`",
-                it.name
+                named.name
             );
-            let whole = u64::from(it.last + 1 - it.line);
-            let cut = Cut::estimate("single_impl_trait", (it.line, it.last), whole, &fix);
-            cuts.push((it.file.as_str(), cut));
+            let whole = u64::from(named.last.saturating_add(1).saturating_sub(named.line));
+            let cut = Cut::estimate("single_impl_trait", (named.line, named.last), whole, &fix);
+            cuts.push((named.file.as_str(), cut));
         }
         cuts.extend(
             self.conversions
@@ -224,7 +224,8 @@ impl Seen {
              its `From`",
             copy.name, source.name
         );
-        let whole = u64::from(copy.last + 1 - copy.line) + u64::from(by.last + 1 - by.line);
+        let lines = |it: &Named| u64::from(it.last.saturating_add(1).saturating_sub(it.line));
+        let whole = lines(copy).saturating_add(lines(by));
         let mut cut = Cut::estimate("mirror_type", (copy.line, copy.last), whole, &fix);
         cut.twin = Some(format!("{}:{}", source.file, source.line));
         Some((copy.file.as_str(), cut))
@@ -284,6 +285,11 @@ mod tests {
             found,
             [("src/names.rs".to_string(), "reexport_module", 1, 2, 2)]
         );
+        assert_eq!(
+            first_argument(&syn::parse_quote!(From<A>)).as_deref(),
+            Some("A")
+        );
+        assert_eq!(first_argument(&syn::parse_quote!(From)), None);
     }
 
     #[test]
@@ -308,20 +314,11 @@ mod tests {
     fn a_trait_one_type_implements_is_named_with_the_lines_of_its_declaration() {
         let shape = "\npub trait Shape {\n    fn area(&self) -> u32;\n}\n";
         let square = "struct Square;\nimpl crate::a::Shape for Square {\n}\n";
+        let fix = "one type implements `Shape`: move its methods into an inherent `impl`, then \
+                   remove `Shape`";
+        let one = Cut::estimate("single_impl_trait", (2, 4), 3, fix);
         let found = cuts(&[("src/a.rs", shape), ("src/b.rs", square)]);
-        let files: Vec<&str> = found.iter().map(|(file, _)| file.as_str()).collect();
-        assert_eq!(files, ["src/a.rs"]);
-        let cut = &found[0].1;
-        assert_eq!(
-            (cut.kind, cut.line, cut.end_line, cut.removable_lines),
-            ("single_impl_trait", 2, 4, 3)
-        );
-        assert_eq!(cut.evidence, "estimate");
-        assert_eq!(
-            cut.fix,
-            "one type implements `Shape`: move its methods into an inherent `impl`, then remove \
-             `Shape`"
-        );
+        assert_eq!(found, [("src/a.rs".to_string(), one)]);
     }
 
     #[test]
@@ -426,57 +423,48 @@ mod tests {
         let copy = "mod inner {\n    struct Dot {\n        y: u32,\n        x: u32,\n    }\n}\n\
                     impl From<crate::a::Point> for Dot {\n    fn from(p: Point) -> Self {\n        \
                     Dot { x: p.x, y: p.y }\n    }\n}\n";
+        let fix = "`Dot` has the fields of `Point`: use `Point` where `Dot` is used, then remove \
+                   `Dot` and its `From`";
+        let mut mirror = Cut::estimate("mirror_type", (2, 5), 9, fix);
+        mirror.twin = Some("src/a.rs:1".to_string());
         let found = cuts(&[("src/a.rs", POINT), ("src/b.rs", copy)]);
-        let files: Vec<&str> = found.iter().map(|(file, _)| file.as_str()).collect();
-        assert_eq!(files, ["src/b.rs"]);
-        let cut = &found[0].1;
-        assert_eq!(
-            (cut.kind, cut.line, cut.end_line, cut.removable_lines),
-            ("mirror_type", 2, 5, 9)
-        );
-        assert_eq!(cut.twin.as_deref(), Some("src/a.rs:1"));
-        assert_eq!(
-            cut.fix,
-            "`Dot` has the fields of `Point`: use `Point` where `Dot` is used, then remove `Dot` \
-             and its `From`"
-        );
+        assert_eq!(found, [("src/b.rs".to_string(), mirror)]);
     }
 
+    /// Nor is a `From` in test code, a `From` of itself or of a reference, or a struct declared only
+    /// in test code that a production `From` builds.
     #[test]
     fn a_struct_with_other_fields_one_field_or_no_from_is_not_a_mirror() {
         let from = "impl From<Point> for Dot {}\n";
+        let dot = "struct Dot {\n    x: u32,\n    y: u32,\n}\n";
         let other = format!("struct Dot {{\n    x: u32,\n    z: u32,\n}}\n{from}");
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", &other)]), []);
         let one = format!(
             "struct One {{ x: u32 }}\nstruct Dot {{ x: u32 }}\n{}",
             from.replace("Point", "One")
         );
-        assert_eq!(kinds(&[("src/b.rs", &one)]), []);
-        let none = "struct Dot {\n    x: u32,\n    y: u32,\n}\n";
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", none)]), []);
         let tuple = format!("struct Dot(u32, u32);\n{from}");
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", &tuple)]), []);
-    }
-
-    #[test]
-    fn a_from_in_test_code_a_from_of_itself_or_a_from_of_a_reference_is_not_a_mirror() {
-        let dot = "struct Dot {\n    x: u32,\n    y: u32,\n}\n";
         let gated =
             format!("{dot}#[cfg(test)]\nmod tests {{\n    impl From<Point> for Dot {{}}\n}}\n");
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", &gated)]), []);
         let own = format!("{dot}impl From<Dot> for Dot {{}}\n");
-        assert_eq!(kinds(&[("src/b.rs", &own)]), []);
         let borrowed = format!("{dot}impl From<&Point> for Dot {{}}\n");
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", &borrowed)]), []);
         let lifetime = format!("{dot}impl From<Wrap<'static>> for Dot {{}}\n");
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", &lifetime)]), []);
-    }
-
-    #[test]
-    fn a_struct_declared_only_in_test_code_is_not_the_mirror_a_production_from_builds() {
         let built = "impl From<Point> for Dot {}\n#[cfg(test)]\nmod tests {\n    \
                      struct Dot {\n        x: u32,\n        y: u32,\n    }\n}\n";
-        assert_eq!(kinds(&[("src/a.rs", POINT), ("src/b.rs", built)]), []);
+        let beside = |b| vec![("src/a.rs", POINT), ("src/b.rs", b)];
+        let cases = [
+            beside(other.as_str()),
+            vec![("src/b.rs", one.as_str())],
+            beside(dot),
+            beside(tuple.as_str()),
+            beside(gated.as_str()),
+            vec![("src/b.rs", own.as_str())],
+            beside(borrowed.as_str()),
+            beside(lifetime.as_str()),
+            beside(built),
+        ];
+        for files in cases {
+            assert_eq!(kinds(&files), [], "{files:?}");
+        }
     }
 
     #[test]

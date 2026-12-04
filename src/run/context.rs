@@ -50,6 +50,8 @@ pub struct Ctx {
     pub vcs: Option<crate::project::vcs::Kind>,
     /// The suite's first run, shared by `test` and `idempotent` so a green tree runs it once.
     pub suite: FirstRun,
+    /// The coverage run that tested nothing, where the suite then ran on its own for `test`.
+    pub covered: std::sync::Arc<std::sync::OnceLock<crate::exec::Output>>,
     /// The feature flags cargo builds with.
     pub features: Vec<String>,
     /// The target and profile flags in cargo's spelling; empty is the host and default profiles.
@@ -117,6 +119,7 @@ impl Ctx {
             listing: std::sync::Arc::default(),
             vcs: None,
             suite: std::sync::Arc::default(),
+            covered: std::sync::Arc::default(),
             features: Vec::new(),
             build: Vec::new(),
             commands: Vec::new(),
@@ -276,9 +279,9 @@ impl Ctx {
     #[must_use]
     pub fn build_flag(&self, flag: &str) -> Option<&str> {
         self.build
-            .windows(2)
-            .find(|pair| pair[0] == flag)
-            .map(|pair| pair[1].as_str())
+            .array_windows()
+            .find(|[name, _]| name == flag)
+            .map(|[_, value]| value.as_str())
     }
 
     /// `program` and `args` under the project's `test_wrapper`, which then runs them.
@@ -367,13 +370,10 @@ pub fn default_runner() -> Runner {
 /// Custom commands are complete argv; only commands chock owns receive Cargo feature flags.
 #[must_use]
 pub fn runner_for(config: Option<&crate::project::config::Config>) -> Runner {
-    if let Some(argv) = config.and_then(|set| set.runner.clone()) {
-        return Runner {
-            argv: under_wrapper(config, argv),
-            tools: config
-                .and_then(|set| set.runner_tools.clone())
-                .unwrap_or_default(),
-        };
+    let own =
+        config.and_then(|set| own_command(set, set.runner.as_ref(), set.runner_tools.as_ref()));
+    if let Some((argv, tools)) = own {
+        return Runner { argv, tools };
     }
     let mut runner = default_runner();
     runner
@@ -394,6 +394,16 @@ pub fn runner_for(config: Option<&crate::project::config::Config>) -> Runner {
     runner
 }
 
+/// The project's own command after its wrapper, and the tools it names, where it names a command.
+fn own_command(
+    set: &Config,
+    argv: Option<&Vec<String>>,
+    tools: Option<&Vec<String>>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let tools = tools.cloned().unwrap_or_default();
+    Some((under_wrapper(Some(set), argv?.clone()), tools))
+}
+
 /// `argv` after the project's `test_wrapper`, which then runs it.
 fn under_wrapper(config: Option<&Config>, argv: Vec<String>) -> Vec<String> {
     let wrapper = config.and_then(|set| set.test_wrapper.clone());
@@ -407,12 +417,12 @@ fn under_wrapper(config: Option<&Config>, argv: Vec<String>) -> Vec<String> {
 /// The coverage command the config names, or chock's own when it names none.
 #[must_use]
 pub fn coverage_for(config: Option<&crate::project::config::Config>) -> Coverage {
-    if let Some(argv) = config.and_then(|set| set.coverage.clone()) {
+    let own =
+        config.and_then(|set| own_command(set, set.coverage.as_ref(), set.coverage_tools.as_ref()));
+    if let Some((argv, tools)) = own {
         return Coverage {
-            tools: config
-                .and_then(|set| set.coverage_tools.clone())
-                .unwrap_or_default(),
-            ..under_wrapper(config, argv).into()
+            tools,
+            ..argv.into()
         };
     }
     let mut coverage = default_coverage();
@@ -574,20 +584,10 @@ mod tests {
     /// A project's own command hides what it calls, so the names it gives are all a key holds.
     #[test]
     fn the_tools_a_project_names_for_its_own_commands_reach_the_run() {
-        let named = Config {
-            runner: Some(vec!["bin/test-rust".to_string()]),
-            runner_tools: Some(vec!["cargo-nextest".to_string()]),
-            coverage: Some(vec!["bin/coverage-rust".to_string(), LCOV.to_string()]),
-            coverage_tools: Some(vec!["cargo-llvm-cov".to_string()]),
-            ..Config::of(["test"])
-        };
+        let unnamed = Config::of(["test"]).own_commands();
+        let named = unnamed.clone().naming_tools();
         assert_eq!(runner_for(Some(&named)).tools, ["cargo-nextest"]);
         assert_eq!(coverage_for(Some(&named)).tools, ["cargo-llvm-cov"]);
-        let unnamed = Config {
-            runner_tools: None,
-            coverage_tools: None,
-            ..named
-        };
         assert_eq!(runner_for(Some(&unnamed)).tools, Vec::<String>::new());
         assert_eq!(coverage_for(Some(&unnamed)).tools, Vec::<String>::new());
     }
@@ -626,11 +626,7 @@ mod tests {
             coverage_for(Some(&configured)).argv,
             after(default_coverage().argv)
         );
-        let own = Config {
-            runner: Some(vec!["bin/test-rust".to_string()]),
-            coverage: Some(vec!["bin/coverage-rust".to_string(), LCOV.to_string()]),
-            ..configured.clone()
-        };
+        let own = configured.clone().own_commands();
         assert_eq!(
             runner_for(Some(&own)).argv,
             ["scripts/with-db", "--", "bin/test-rust"]

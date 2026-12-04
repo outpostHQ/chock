@@ -8,30 +8,27 @@ use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// The declared commands that need no compiler, so a commit waits for them.
-pub const GATE: Gate = Gate {
-    name: "commands",
-    about: "the project's own declared checks that need no compiler",
-    group: Group::OptIn,
-    builds: false,
-    reads: None,
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "commands",
+    Group::OptIn,
+    Kind::Debt {
         inspect: quick,
         unit: "declared finding(s)",
     },
-};
+    "the project's own declared checks that need no compiler",
+);
 
 /// The declared commands that compile, so the push runs them rather than every commit.
-pub const BUILDS: Gate = Gate {
-    name: "commands-build",
-    about: "the project's own declared checks that need a compiler",
-    group: Group::OptIn,
-    builds: true,
-    reads: None,
-    kind: Kind::Debt {
+pub const BUILDS: Gate = Gate::new(
+    "commands-build",
+    Group::OptIn,
+    Kind::Debt {
         inspect: building,
         unit: "declared finding(s)",
     },
-};
+    "the project's own declared checks that need a compiler",
+)
+.building();
 
 fn quick(ctx: &Ctx) -> Result<Inspection, String> {
     inspect(ctx, Needs::NoCompiler)
@@ -179,14 +176,17 @@ mod tests {
             .collect()
     }
 
-    /// How many findings each `file#item` key holds: what the ratchet will compare.
-    fn tallied(findings: &[Finding]) -> BTreeMap<String, usize> {
+    /// Asserts that `found` charges each `doc-check` key its count, as the ratchet will count each
+    /// `file#item` key: one per finding.
+    fn charged(found: &Inspection, counts: [(&str, usize); 2]) {
         let mut keys = BTreeMap::<String, usize>::new();
-        for finding in findings {
+        for finding in &found.debt {
             let item = finding.item.clone().unwrap_or_default();
-            *keys.entry(format!("{}#{item}", finding.file)).or_default() += 1;
+            let count = keys.entry(format!("{}#{item}", finding.file)).or_default();
+            *count = count.saturating_add(1);
         }
-        keys
+        let expected = counts.map(|(key, count)| (format!("doc-check#{key}"), count));
+        assert_eq!(keys, BTreeMap::from(expected));
     }
 
     #[test]
@@ -213,27 +213,19 @@ mod tests {
         let mut check: Command = serde_json::from_str(old).unwrap();
         assert_eq!(check.cannot_run_codes, Vec::<i32>::new());
         let harness = exec::Output::of(Some(2), "", "error: the harness could not start");
-        let failed = |out: &exec::Output| {
-            [(
-                "contracts".to_string(),
-                format!("failed: {}", out.why_it_failed()),
-            )]
+        let fails = |check: &Command, out: &exec::Output| {
+            let failed = format!("failed: {}", out.why_it_failed());
+            let blockers = judged(check, out).unwrap().blockers;
+            assert_eq!(said_by(&blockers), [("contracts".to_string(), failed)]);
         };
-        assert_eq!(
-            said_by(&judged(&check, &harness).unwrap().blockers),
-            failed(&harness)
-        );
+        fails(&check, &harness);
         let new = r#"{"name": "contracts", "run": ["scripts/contracts"], "cannot_run_codes": [2]}"#;
         check = serde_json::from_str(new).unwrap();
         assert_eq!(
             judged(&check, &harness).unwrap_err(),
             "`contracts` could not check (exit code 2): error: the harness could not start"
         );
-        let one = said(1, "");
-        assert_eq!(
-            said_by(&judged(&check, &one).unwrap().blockers),
-            failed(&one)
-        );
+        fails(&check, &said(1, ""));
         assert_eq!(judged(&check, &said(0, "")), Ok(Inspection::default()));
     }
 
@@ -241,13 +233,7 @@ mod tests {
     fn a_counting_command_charges_each_key_its_count() {
         let docs = declared("doc-check", &["true"], Says::Counts, Needs::NoCompiler);
         let found = judged(&docs, &said(0, "{\"stale\": 2, \"absent\": 1}\n")).unwrap();
-        assert_eq!(
-            tallied(&found.debt),
-            BTreeMap::from([
-                ("doc-check#absent".to_string(), 1),
-                ("doc-check#stale".to_string(), 2)
-            ])
-        );
+        charged(&found, [("absent", 1), ("stale", 2)]);
         assert_eq!(found.blockers, Vec::new());
     }
 
@@ -284,13 +270,7 @@ mod tests {
             );
         }
         let at_the_bound = judged(&docs, &said(0, "{\"a\": 99999, \"b\": 1}")).unwrap();
-        assert_eq!(
-            tallied(&at_the_bound.debt),
-            BTreeMap::from([
-                ("doc-check#a".to_string(), 99_999),
-                ("doc-check#b".to_string(), 1)
-            ])
-        );
+        charged(&at_the_bound, [("a", 99_999), ("b", 1)]);
     }
 
     #[test]

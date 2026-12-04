@@ -11,18 +11,16 @@ use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 use super::prodlines::{IntoHits, for_each_shipped, tallied, visited};
 
 /// The `clone-abuse` gate: a `.clone()` chained on another, or inside a loop.
-pub const GATE: Gate = Gate {
-    name: "clone-abuse",
-    about: "a `.clone()` chained on another clone, or made on every pass through a loop",
-    group: Group::Quality,
-    builds: false,
-    reads: None,
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "clone-abuse",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "clone(s)",
     },
-};
+    "a `.clone()` chained on another clone, or made on every pass through a loop",
+);
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let read = for_each_shipped(ctx, &|src| hits(src))?;
@@ -56,9 +54,9 @@ impl IntoHits for Clones {
 
 impl Clones {
     fn within_loop(&mut self, body: impl FnOnce(&mut Self)) {
-        self.depth += 1;
+        self.depth = self.depth.saturating_add(1);
         body(self);
-        self.depth -= 1;
+        self.depth = self.depth.saturating_sub(1);
     }
 }
 
@@ -121,105 +119,62 @@ impl<'ast> Visit<'ast> for Clones {
 mod tests {
     use super::*;
 
-    fn lines(src: &str, pattern: &str) -> Vec<u32> {
-        crate::gates::metrics::lines_of(hits(src), pattern)
-    }
-
     #[test]
-    fn a_clone_made_on_another_clone_is_a_chain() {
-        let src = "fn f(a: &A) -> A {\n    a.clone().clone()\n}\n";
-        assert_eq!(lines(src, "clone-chain"), [2]);
-        assert_eq!(lines(src, "clone-in-loop"), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_clone_in_a_runtime_s_own_test_function_is_test_code() {
-        let src = "#[tokio::test(flavor = \"multi_thread\")]\nasync fn t(a: &[A]) {\n    \
-                   for x in a {\n        x.clone();\n    }\n}\n";
-        assert_eq!(lines(src, "clone-in-loop"), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_clone_made_once_is_neither_pattern() {
-        let src = "fn f(a: &A) -> A {\n    a.clone()\n}\n";
-        assert_eq!(lines(src, "clone-chain"), Vec::<u32>::new());
-        assert_eq!(lines(src, "clone-in-loop"), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_clone_inside_a_for_loop_is_made_every_pass() {
-        let src =
-            "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {\n        let _ = a.clone();\n    }\n}\n";
-        assert_eq!(lines(src, "clone-in-loop"), [3]);
-    }
-
-    #[test]
-    fn a_clone_inside_a_while_or_a_bare_loop_is_also_in_loop() {
-        let while_src = "fn f(a: &A, mut n: u8) {\n    while n > 0 {\n        let _ = a.clone();\n        n -= 1;\n    }\n}\n";
-        assert_eq!(lines(while_src, "clone-in-loop"), [3]);
-        let loop_src =
-            "fn f(a: &A) {\n    loop {\n        let _ = a.clone();\n        break;\n    }\n}\n";
-        assert_eq!(lines(loop_src, "clone-in-loop"), [3]);
-    }
-
-    /// `for x in xs.clone()` clones once. Inside another loop it clones on each pass of that one.
-    #[test]
-    fn what_a_for_loop_iterates_is_cloned_once_unless_an_outer_loop_repeats_it() {
-        let once = "fn f(xs: &V) {\n    for _ in xs.clone() {\n        g();\n    }\n}\n";
-        assert_eq!(lines(once, "clone-in-loop"), Vec::<u32>::new());
-        let nested = "fn f(xs: &V) {\n    loop {\n        for _ in xs.clone() {}\n    }\n}\n";
-        assert_eq!(lines(nested, "clone-in-loop"), [3]);
-        let pattern =
-            "fn f(xs: &V) {\n    for _ in xs {\n        for _ in xs.clone() {}\n    }\n}\n";
-        assert_eq!(lines(pattern, "clone-in-loop"), [3]);
-    }
-
-    #[test]
-    fn a_clone_after_a_loop_is_not_in_one() {
-        let src = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {}\n    let _ = a.clone();\n}\n";
-        assert_eq!(lines(src, "clone-in-loop"), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_chain_inside_a_loop_still_reads_as_a_chain() {
-        let src = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {\n        let _ = a.clone().clone();\n    }\n}\n";
-        assert_eq!(lines(src, "clone-chain"), [3]);
-        assert_eq!(lines(src, "clone-in-loop"), [3]);
-    }
-
-    #[test]
-    fn a_closure_made_inside_a_loop_does_not_leave_it() {
-        let src = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {\n        let g = || a.clone();\n        g();\n    }\n}\n";
-        assert_eq!(lines(src, "clone-in-loop"), [3]);
-    }
-
-    #[test]
-    fn a_clone_in_a_test_function_is_not_counted() {
-        let src = "#[test]\nfn t(a: &A) {\n    for _ in 0..1 {\n        let _ = a.clone().clone();\n    }\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_clone_in_a_test_impl_method_is_not_counted() {
-        let src = "struct S;\nimpl S {\n    #[test]\n    fn t(&self, a: &A) {\n        let _ = a.clone().clone();\n    }\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_clone_in_a_non_test_impl_method_is_counted() {
-        let src = "struct S;\nimpl S {\n    fn f(&self, a: &A) -> A {\n        a.clone().clone()\n    }\n}\n";
-        assert_eq!(lines(src, "clone-chain"), [4]);
-    }
-
-    #[test]
-    fn a_method_call_that_is_not_clone_is_ignored() {
-        let src = "fn f(a: &A) -> A {\n    a.other()\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
-    }
-
-    #[test]
-    fn a_tree_with_no_abusive_clone_holds_nothing() {
-        let src = "fn f(a: &A) -> A {\n    a.clone()\n}\nfn g() -> u8 {\n    1 + 1\n}\n";
-        assert_eq!(hits(src).unwrap(), Vec::<(&str, u32)>::new());
+    fn a_clone_chained_on_a_clone_or_made_on_every_pass_of_a_loop_is_abuse() {
+        // A clone made on another clone is a chain; one made once is neither pattern.
+        let chain = "fn f(a: &A) -> A {\n    a.clone().clone()\n}\n";
+        let once = "fn f(a: &A) -> A {\n    a.clone()\n}\n";
+        let chain_in_method = "struct S;\nimpl S {\n    fn f(&self, a: &A) -> A {\n        \
+                               a.clone().clone()\n    }\n}\n";
+        let other_call = "fn f(a: &A) -> A {\n    a.other()\n}\n";
+        let once_then_more = "fn f(a: &A) -> A {\n    a.clone()\n}\nfn g() -> u8 {\n    1 + 1\n}\n";
+        // A clone in a `for`, a `while`, a `loop` or a closure made in one runs every pass.
+        let in_for = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {\n        \
+                      let _ = a.clone();\n    }\n}\n";
+        let in_while = "fn f(a: &A, mut n: u8) {\n    while n > 0 {\n        \
+                        let _ = a.clone();\n        n -= 1;\n    }\n}\n";
+        let in_loop = "fn f(a: &A) {\n    loop {\n        let _ = a.clone();\n        break;\n    \
+                       }\n}\n";
+        let in_closure = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {\n        \
+                          let g = || a.clone();\n        g();\n    }\n}\n";
+        let after_loop = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {}\n    let _ = a.clone();\n\
+                          }\n";
+        let chain_in_for = "fn f(a: &A, xs: &[u8]) {\n    for _ in xs {\n        \
+                            let _ = a.clone().clone();\n    }\n}\n";
+        // `for x in xs.clone()` clones once; inside another loop, once on each of its passes.
+        let cloned_source = "fn f(xs: &V) {\n    for _ in xs.clone() {\n        g();\n    }\n}\n";
+        let source_in_loop = "fn f(xs: &V) {\n    loop {\n        for _ in xs.clone() {}\n    }\n\
+                              }\n";
+        let source_in_for = "fn f(xs: &V) {\n    for _ in xs {\n        \
+                             for _ in xs.clone() {}\n    }\n}\n";
+        // A clone in test code is not counted.
+        let tokio_test = "#[tokio::test(flavor = \"multi_thread\")]\nasync fn t(a: &[A]) {\n    \
+                          for x in a {\n        x.clone();\n    }\n}\n";
+        let test_fn = "#[test]\nfn t(a: &A) {\n    for _ in 0..1 {\n        \
+                       let _ = a.clone().clone();\n    }\n}\n";
+        let test_method = "struct S;\nimpl S {\n    #[test]\n    fn t(&self, a: &A) {\n        \
+                           let _ = a.clone().clone();\n    }\n}\n";
+        crate::gates::metrics::hits_each(
+            hits,
+            &[
+                (chain, &[("clone-chain", 2)]),
+                (once, &[]),
+                (chain_in_method, &[("clone-chain", 4)]),
+                (other_call, &[]),
+                (once_then_more, &[]),
+                (in_for, &[("clone-in-loop", 3)]),
+                (in_while, &[("clone-in-loop", 3)]),
+                (in_loop, &[("clone-in-loop", 3)]),
+                (in_closure, &[("clone-in-loop", 3)]),
+                (after_loop, &[]),
+                (chain_in_for, &[("clone-chain", 3), ("clone-in-loop", 3)]),
+                (cloned_source, &[]),
+                (source_in_loop, &[("clone-in-loop", 3)]),
+                (source_in_for, &[("clone-in-loop", 3)]),
+                (tokio_test, &[]),
+                (test_fn, &[]),
+                (test_method, &[]),
+            ],
+        );
     }
 }

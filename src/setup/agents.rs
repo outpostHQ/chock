@@ -69,17 +69,17 @@ fn merge_editor_hook(existing: &str) -> Hook {
         "matcher": "Write|Edit",
         "hooks": [{ "type": "command", "command": ON_EDIT }],
     });
-    let Some(root) = settings.as_object_mut() else {
-        return Hook::Unreadable;
-    };
-    let hooks = root.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    let Some(hooks) = hooks.as_object_mut() else {
-        return Hook::Unreadable;
-    };
-    let on_write = hooks
-        .entry("PostToolUse")
-        .or_insert_with(|| serde_json::json!([]));
-    let Some(on_write) = on_write.as_array_mut() else {
+    let on_write = settings
+        .as_object_mut()
+        .map(|root| root.entry("hooks").or_insert_with(|| serde_json::json!({})))
+        .and_then(serde_json::Value::as_object_mut)
+        .map(|hooks| {
+            hooks
+                .entry("PostToolUse")
+                .or_insert_with(|| serde_json::json!([]))
+        })
+        .and_then(serde_json::Value::as_array_mut);
+    let Some(on_write) = on_write else {
         return Hook::Unreadable;
     };
     on_write.push(entry);
@@ -204,42 +204,47 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn settings_chock_cannot_read_are_left_untouched_and_reported() {
         assert!(matches!(merge_editor_hook("{not json"), Hook::Unreadable));
-        let dir = crate::testdir::make("init-editor-unreadable");
-        std::fs::create_dir_all(dir.join(".claude")).unwrap();
-        std::fs::write(dir.join(".claude/settings.json"), "{not json").unwrap();
+        let settings = [(".claude/settings.json", "{not json")];
+        let dir = crate::testdir::tree("init-editor-unreadable", &settings);
         let said = install_editor_hook(&dir).unwrap();
         assert!(said.contains("not JSON chock can read"), "{said}");
-        assert_eq!(
-            std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap(),
-            "{not json"
-        );
+        assert_eq!(text(&dir, ".claude/settings.json"), "{not json");
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn settings_that_are_not_utf8_are_left_byte_for_byte_and_absent_ones_are_created() {
-        let dir = crate::testdir::make("init-editor-not-utf8");
-        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let dir = crate::testdir::tree("init-editor-not-utf8", &[(".claude/settings.json", "")]);
         let path = dir.join(".claude/settings.json");
         let theirs = [b'{', 0xff, b'}'];
-        std::fs::write(&path, theirs).unwrap();
+        fs::write(&path, theirs).unwrap();
         let said = install_editor_hook(&dir).unwrap();
         assert!(said.contains("not JSON chock can read"), "{said}");
-        assert_eq!(std::fs::read(&path).unwrap(), theirs);
-        std::fs::remove_file(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+        fs::remove_file(&path).unwrap();
         install_editor_hook(&dir).unwrap();
-        let written = std::fs::read_to_string(&path).unwrap();
+        let written = text(&dir, ".claude/settings.json");
         assert!(written.contains(ON_EDIT), "{written}");
-        let heard = std::fs::read(dir.join(crate::edited::HEARTBEAT)).unwrap();
+        let heard = fs::read(dir.join(crate::edited::HEARTBEAT)).unwrap();
         assert!(heard.is_empty(), "wired, and no edit answered yet");
+    }
+
+    /// A tree that holds `files` once the agent contract is written into it, and what that said.
+    fn contracted(name: &str, files: &[(&str, &str)]) -> (crate::testdir::Scratch, String) {
+        let dir = crate::testdir::tree(name, files);
+        let report = write_agent_contract(&dir).unwrap();
+        (dir, report)
+    }
+
+    /// The text of the file `name` under `dir`.
+    fn text(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).unwrap()
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn the_contract_an_agent_needs_is_written_where_it_will_be_read() {
-        let dir = crate::testdir::make("init-agents");
-        write_agent_contract(&dir).unwrap();
-        let held = fs::read_to_string(dir.join(AGENT_FILE)).unwrap();
+        let held = text(&contracted("init-agents", &[]).0, AGENT_FILE);
         assert!(held.contains("`cannot_run` is not a pass"), "{held}");
         assert!(
             held.contains("Never move a baseline to make a gate pass"),
@@ -247,71 +252,43 @@ mod tests {
         );
     }
 
+    /// A host file the project keeps gets the pointer once, on its own line after exactly one
+    /// blank line, whether or not it ended in a newline. One it does not keep is not created.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_host_file_the_project_keeps_gains_a_pointer_and_one_it_does_not_is_not_created() {
-        let dir = crate::testdir::make("init-agents-pointer");
-        fs::write(dir.join("CLAUDE.md"), "# house rules\n").unwrap();
-        write_agent_contract(&dir).unwrap();
-        let claude = fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
-        assert!(claude.starts_with("# house rules\n"), "{claude}");
-        assert!(claude.contains(AGENT_FILE), "{claude}");
-        assert!(!dir.join("GEMINI.md").exists());
-    }
-
-    /// What a `CLAUDE.md` holding `before` reads as once the contract is written beside it.
-    fn pointed(name: &str, before: &str) -> String {
-        let dir = crate::testdir::make(name);
-        fs::write(dir.join("CLAUDE.md"), before).unwrap();
-        write_agent_contract(&dir).unwrap();
-        fs::read_to_string(dir.join("CLAUDE.md")).unwrap()
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_host_file_with_no_trailing_newline_still_gets_the_pointer_on_its_own_line() {
-        let after = pointed("init-agents-no-newline", "# house rules");
-        assert_eq!(after, format!("# house rules\n\n{}\n", pointer()));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_host_file_that_ends_in_a_newline_gains_exactly_one_blank_line_before_the_pointer() {
-        let after = pointed("init-agents-newline", "# house rules\n");
-        assert_eq!(after, format!("# house rules\n\n{}\n", pointer()));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_second_run_does_not_add_the_pointer_again() {
-        let dir = crate::testdir::make("init-agents-twice");
-        fs::write(dir.join("AGENTS.md"), "# house rules\n").unwrap();
-        write_agent_contract(&dir).unwrap();
-        let once = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
-        write_agent_contract(&dir).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), once);
+    fn a_host_file_the_project_keeps_gains_the_pointer_once_on_its_own_line() {
+        for (host, before) in [
+            ("CLAUDE.md", "# house rules\n"),
+            ("CLAUDE.md", "# house rules"),
+            ("AGENTS.md", "# house rules\n"),
+        ] {
+            let (dir, _) = contracted("init-agents-pointer", &[(host, before)]);
+            let once = text(&dir, host);
+            assert!(once.starts_with("# house rules\n"), "{once}");
+            assert!(once.contains(AGENT_FILE), "{once}");
+            let pointed = format!("# house rules\n\n{}\n", pointer());
+            assert_eq!(once, pointed, "{host} held {before:?}");
+            assert!(!dir.join("GEMINI.md").exists());
+            write_agent_contract(&dir).unwrap();
+            assert_eq!(
+                text(&dir, host),
+                once,
+                "a second run adds no second pointer"
+            );
+        }
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_contract_from_an_older_chock_is_replaced_and_no_copy_lands_beside_it() {
-        let dir = crate::testdir::make("init-agents-older");
-        fs::create_dir_all(dir.join(".chock")).unwrap();
         let heading = AGENT_CONTRACT.lines().next().unwrap();
-        fs::write(
-            dir.join(AGENT_FILE),
-            format!("{heading}\n\nan older text\n"),
-        )
-        .unwrap();
-        let report = write_agent_contract(&dir).unwrap();
+        let older = format!("{heading}\n\nan older text\n");
+        let (dir, report) = contracted("init-agents-older", &[(AGENT_FILE, &older)]);
         assert_eq!(
             report,
             format!("  updated   {AGENT_FILE} to this version of chock\n")
         );
-        assert_eq!(
-            fs::read_to_string(dir.join(AGENT_FILE)).unwrap(),
-            AGENT_CONTRACT
-        );
+        assert_eq!(text(&dir, AGENT_FILE), AGENT_CONTRACT);
         assert!(!dir.join(".chock/agents.md.chock").exists());
         let again = write_agent_contract(&dir).unwrap();
         assert_eq!(again, format!("  unchanged {AGENT_FILE}\n"));
@@ -320,31 +297,21 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_the_project_wrote_under_the_contract_name_is_kept() {
-        let dir = crate::testdir::make("init-agents-theirs");
-        fs::create_dir_all(dir.join(".chock")).unwrap();
-        fs::write(dir.join(AGENT_FILE), "# our own notes\n").unwrap();
-        let report = write_agent_contract(&dir).unwrap();
+        let (dir, report) = contracted("init-agents-theirs", &[(AGENT_FILE, "# our own notes\n")]);
         assert!(report.starts_with("  conflict  "), "{report}");
-        assert_eq!(
-            fs::read_to_string(dir.join(AGENT_FILE)).unwrap(),
-            "# our own notes\n"
-        );
+        assert_eq!(text(&dir, AGENT_FILE), "# our own notes\n");
     }
 
     #[cfg(unix)]
     #[test]
     fn a_contract_behind_a_symlink_is_not_written_through() {
-        let dir = crate::testdir::make("init-agents-link");
-        fs::create_dir_all(dir.join(".chock")).unwrap();
         let heading = AGENT_CONTRACT.lines().next().unwrap();
-        let target = dir.join("elsewhere.md");
-        fs::write(&target, format!("{heading}\nolder\n")).unwrap();
-        std::os::unix::fs::symlink(&target, dir.join(AGENT_FILE)).unwrap();
+        let older = format!("{heading}\nolder\n");
+        let dir = crate::testdir::tree("init-agents-link", &[("elsewhere.md", &older)]);
+        fs::create_dir_all(dir.join(".chock")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere.md"), dir.join(AGENT_FILE)).unwrap();
         write_agent_contract(&dir).unwrap();
-        assert_eq!(
-            fs::read_to_string(&target).unwrap(),
-            format!("{heading}\nolder\n")
-        );
+        assert_eq!(text(&dir, "elsewhere.md"), older);
     }
 
     #[test]

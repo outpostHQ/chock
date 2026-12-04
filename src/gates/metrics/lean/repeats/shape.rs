@@ -65,20 +65,17 @@ pub(super) fn shape(
 ) -> usize {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut count = tokens.len();
-    for (at, token) in tokens.iter().enumerate() {
-        let before = at.checked_sub(1).and_then(|it| tokens.get(it));
+    for (index, token) in tokens.iter().enumerate() {
+        let before = index.checked_sub(1).and_then(|it| tokens.get(it));
         match token {
             TokenTree::Group(group) => {
                 format!("{:?}", group.delimiter()).hash(hasher);
-                count += shape(
-                    group.stream(),
-                    within(&tokens[..at], inside),
-                    hasher,
-                    leaves,
-                );
+                let earlier = tokens.get(..index).unwrap_or_default();
+                let inner = shape(group.stream(), within(earlier, inside), hasher, leaves);
+                count = count.saturating_add(inner);
                 0_u8.hash(hasher);
             }
-            TokenTree::Ident(ident) if kept(ident, before, tokens.get(at + 1)) => {
+            TokenTree::Ident(ident) if kept(ident, before, tokens.get(index.saturating_add(1))) => {
                 ident.to_string().hash(hasher);
             }
             TokenTree::Ident(ident) => {

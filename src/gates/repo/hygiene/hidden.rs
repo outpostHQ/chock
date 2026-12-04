@@ -12,15 +12,15 @@ const FLAG: char = '\u{1F3F4}';
 
 /// The first hidden character of each line, as a finding at that line.
 pub(super) fn found(path: &str, text: &str) -> Vec<Finding> {
-    text.lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
+    (1..)
+        .zip(text.lines())
+        .filter_map(|(number, line)| {
             let (column, what) = first(line)?;
             let message = format!(
                 "holds {what} at column {column}, which no reader sees: delete it, or write it \
                  as an escape"
             );
-            let line = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let line = u32::try_from(number).unwrap_or(u32::MAX);
             Some(Finding::at(path, &message).line(line).item(RULE))
         })
         .collect()
@@ -31,41 +31,37 @@ fn first(line: &str) -> Option<(usize, &'static str)> {
     let mut previous: Option<char> = None;
     // Whether the run of tag characters going on began right after `FLAG`.
     let mut flagged = false;
-    for (index, c) in line.chars().enumerate() {
-        let what = if is_tag(c) {
+    for (column, character) in (1..).zip(line.chars()) {
+        // A tag character: an emoji flag sequence uses one after `FLAG`, and nothing else should.
+        let what = if ('\u{E0000}'..='\u{E007F}').contains(&character) {
             flagged |= previous == Some(FLAG);
             (!flagged).then_some("a Unicode tag character")
         } else {
             flagged = false;
             // The same selector twice, as an emoji typed with its `U+FE0F` twice, carries no bytes.
-            if is_selector(c) && previous.is_some_and(|before| is_selector(before) && before != c) {
+            if is_selector(character)
+                && previous.is_some_and(|before| is_selector(before) && before != character)
+            {
                 Some("two different variation selectors in a row")
             } else {
-                is_bidi(c).then_some("a bidirectional control")
+                // The embeddings, overrides and isolates of Trojan Source (CVE-2021-42574). The
+                // marks U+200E and U+200F, which right-to-left text needs, are not among them.
+                let bidi = ('\u{202A}'..='\u{202E}').contains(&character)
+                    || ('\u{2066}'..='\u{2069}').contains(&character);
+                bidi.then_some("a bidirectional control")
             }
         };
         if let Some(what) = what {
-            return Some((index + 1, what));
+            return Some((column, what));
         }
-        previous = Some(c);
+        previous = Some(character);
     }
     None
-}
-
-/// U+E0000 to U+E007F, which an emoji flag sequence uses after `FLAG` and nothing else should.
-fn is_tag(c: char) -> bool {
-    ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 
 /// One variation selector picks one glyph; text never needs two different ones in a row.
 fn is_selector(c: char) -> bool {
     ('\u{FE00}'..='\u{FE0F}').contains(&c) || ('\u{E0100}'..='\u{E01EF}').contains(&c)
-}
-
-/// The embeddings, overrides and isolates of Trojan Source (CVE-2021-42574). The marks U+200E and
-/// U+200F, which right-to-left text needs, are not among them.
-fn is_bidi(c: char) -> bool {
-    ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 
 #[cfg(test)]

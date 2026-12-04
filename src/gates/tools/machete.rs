@@ -41,7 +41,8 @@ pub(super) fn unified(resolved: &str, root: &Path) -> Result<BTreeSet<String>, S
     let read: serde_json::Value = serde_json::from_str(resolved)
         .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))?;
     let unread = || "cargo metadata printed no resolved dependency graph".to_string();
-    let nodes = read["resolve"]["nodes"].as_array().ok_or_else(unread)?;
+    let field = |pointer: &str| read.pointer(pointer).ok_or_else(unread);
+    let nodes = field("/resolve/nodes")?.as_array().ok_or_else(unread)?;
     let edges: BTreeMap<&str, Vec<&str>> = nodes
         .iter()
         .filter_map(|node| {
@@ -52,12 +53,12 @@ pub(super) fn unified(resolved: &str, root: &Path) -> Result<BTreeSet<String>, S
             ))
         })
         .collect();
-    let packages = read["packages"].as_array().ok_or_else(unread)?;
+    let packages = field("/packages")?.as_array().ok_or_else(unread)?;
     let name_of: BTreeMap<&str, &str> = packages
         .iter()
         .filter_map(|package| Some((package["id"].as_str()?, package["name"].as_str()?)))
         .collect();
-    let members: BTreeSet<&str> = read["workspace_members"]
+    let members: BTreeSet<&str> = field("/workspace_members")?
         .as_array()
         .ok_or_else(unread)?
         .iter()
@@ -205,8 +206,9 @@ pub(crate) fn names_crate(sources: &[String], dependency: &str) -> bool {
 /// A whole-identifier match, so a longer name that starts with this one does not count.
 fn mentions(src: &str, ident: &str) -> bool {
     src.match_indices(ident).any(|(at, _)| {
-        let before = src[..at].chars().next_back();
-        let after = src[at + ident.len()..].chars().next();
+        let (head, tail) = src.split_at_checked(at).unwrap_or_default();
+        let before = head.chars().next_back();
+        let after = tail.get(ident.len()..).and_then(|rest| rest.chars().next());
         !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
     })
 }
@@ -251,14 +253,7 @@ fn owns(manifest: &str, shown: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn root() -> &'static Path {
-        Path::new("/w/proj")
-    }
-
-    fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output::of(code, stdout, "it broke")
-    }
+    use crate::gates::testing::{ran, root};
 
     fn ctx_of(files: &[(&str, &str)]) -> crate::testdir::Held {
         crate::testdir::Held::tree("gate-machete", files)
@@ -308,10 +303,7 @@ mod tests {
                    machbad -- ./Cargo.toml:\n\tserde\n\tregex\n\n\
                    If you believe cargo-machete has detected an unused dependency incorrectly,\n\
                    `[package.metadata.cargo-machete]` section of the appropriate Cargo.toml.\n";
-        let found: Vec<String> = unused_deps(out, root())
-            .iter()
-            .map(Finding::render)
-            .collect();
+        let found = Finding::rendered(&unused_deps(out, root()));
         assert_eq!(
             found,
             [

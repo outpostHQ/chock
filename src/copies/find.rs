@@ -52,8 +52,8 @@ pub(crate) const LIMITS: Limits = Limits {
     shapes: false,
 };
 
-/// Equal windows past this many are compared only with their neighbors: a row of a table repeats
-/// thousands of times, and each place still reaches every other one through its neighbors.
+/// Equal windows past this many are a crowd, as a row of a table that repeats thousands of times. A
+/// window of a crowd meets those that say the same and its neighbors in its own file only.
 const CROWD: usize = 50;
 
 /// How many neighbors a window of a crowd is compared with.
@@ -199,7 +199,11 @@ fn windows(files: &[Code<'_>], limits: Limits) -> Vec<Window> {
     let mut found = Vec::new();
     for (file, code) in files.iter().enumerate() {
         let shapes: Vec<u64> = code.tokens.iter().map(shape).collect();
-        let lang = if limits.across { 0 } else { tag(code.lang) };
+        let lang = if limits.across {
+            0
+        } else {
+            super::lex::hash(format!("{:?}", code.lang).as_bytes())
+        };
         found.extend(shapes.windows(limits.gram).enumerate().map(|(at, shapes)| {
             let shape = shapes.iter().fold(lang, |hash, next| mixed(hash, *next));
             Window { shape, file, at }
@@ -207,11 +211,6 @@ fn windows(files: &[Code<'_>], limits: Limits) -> Vec<Window> {
     }
     found.sort_unstable();
     found
-}
-
-/// A number for a language, so equal windows of two languages differ.
-fn tag(lang: Lang) -> u64 {
-    super::lex::hash(format!("{lang:?}").as_bytes())
 }
 
 fn seeds(files: &[Code<'_>], limits: Limits, of: Option<usize>) -> Vec<Seed> {
@@ -225,15 +224,28 @@ fn seeds(files: &[Code<'_>], limits: Limits, of: Option<usize>) -> Vec<Seed> {
     found
 }
 
-/// The seeds of windows with one shape: each with each, or in a crowd each with its neighbors.
+/// The seeds of windows with one shape: each with each, or in a crowd as [`crowded`] says, so no
+/// other file changes which windows of two files meet.
 fn crowd(files: &[Code<'_>], same: &[Window], limits: Limits, of: Option<usize>) -> Vec<Seed> {
     if let Some(of) = of {
         return with(same, of, limits);
     }
-    let crowded = same.len() > CROWD;
-    let reach = if crowded { NEIGHBORS } else { same.len() };
-    let sorted = by_text(files, if crowded { same } else { &[] }, limits);
-    [near(same, reach, limits), near(&sorted, NEIGHBORS, limits)].concat()
+    if same.len() > CROWD {
+        return crowded(files, same, limits);
+    }
+    near(same, same.len(), limits)
+}
+
+/// Each window of a crowd with its neighbors in its file and with the windows that say the same.
+fn crowded(files: &[Code<'_>], same: &[Window], limits: Limits) -> Vec<Seed> {
+    let own = same.chunk_by(|x, y| x.file == y.file);
+    let mut found: Vec<Seed> = own.flat_map(|file| near(file, NEIGHBORS, limits)).collect();
+    for all in by_text(files, same, limits).chunk_by(|x, y| x.0 == y.0) {
+        let reach = if all.len() > CROWD { NEIGHBORS } else { CROWD };
+        let alike: Vec<Window> = all.iter().map(|(_, window)| *window).collect();
+        found.extend(near(&alike, reach, limits));
+    }
+    found
 }
 
 /// Each window of the file `of` with each window that is equal to it.
@@ -248,18 +260,19 @@ fn with(same: &[Window], of: usize, limits: Limits) -> Vec<Seed> {
     asked.take(CROWD).flat_map(each).collect()
 }
 
-/// Each window with the `reach` windows after it.
+/// Each window with the `reach` windows after it that share no token with it.
 fn near(same: &[Window], reach: usize, limits: Limits) -> Vec<Seed> {
-    let after = |(at, window): (usize, &Window)| {
-        let others = same.iter().skip(at.saturating_add(1)).take(reach);
-        let seeds = others.filter_map(|other| seed(*window, *other, limits));
-        seeds.collect::<Vec<Seed>>()
-    };
-    same.iter().enumerate().flat_map(after).collect()
+    let mut found = Vec::new();
+    for (at, window) in same.iter().enumerate() {
+        let later = same.get(at.saturating_add(1)..).unwrap_or_default().iter();
+        let seeds = later.filter_map(|other| seed(*window, *other, limits));
+        found.extend(seeds.take(reach));
+    }
+    found
 }
 
-/// A crowd in the order of what it says, so windows that say the same are neighbors.
-fn by_text(files: &[Code<'_>], same: &[Window], limits: Limits) -> Vec<Window> {
+/// A crowd in the order of what it says, each window with the hash of that.
+fn by_text(files: &[Code<'_>], same: &[Window], limits: Limits) -> Vec<(u64, Window)> {
     let text = |window: &Window| {
         let window_tokens = window.at..window.at.saturating_add(limits.gram);
         let tokens = of(tokens_of(files, window.file), window_tokens);
@@ -267,7 +280,7 @@ fn by_text(files: &[Code<'_>], same: &[Window], limits: Limits) -> Vec<Window> {
     };
     let mut said: Vec<(u64, Window)> = same.iter().map(|window| (text(window), *window)).collect();
     said.sort_unstable();
-    said.into_iter().map(|(_, window)| window).collect()
+    said
 }
 
 /// The tokens of a file, or none where there is no such file.
@@ -309,13 +322,13 @@ pub(super) fn lines(tokens: &[Token]) -> usize {
     tokens.chunk_by(|x, y| x.line == y.line).count()
 }
 
-/// The names that change the same way each time, with what each becomes. One use shows no way, so
-/// a name counts from its second use.
+/// The names, numbers and texts that change the same way each time, with what each becomes. One
+/// use shows no way, so each counts from its second use.
 pub(super) fn renames<'a>(
     aligned: impl Iterator<Item = (&'a Token, &'a Token)>,
 ) -> HashMap<u64, u64> {
     let (mut there, mut back) = (Votes::new(), Votes::new());
-    for (left, right) in aligned.filter(|(left, _)| left.kind == Kind::Name) {
+    for (left, right) in aligned.filter(|(left, _)| left.kind.says()) {
         vote(&mut there, left.text, right.text);
         vote(&mut back, right.text, left.text);
     }
@@ -346,16 +359,20 @@ fn most(votes: &HashMap<u64, usize>) -> Option<(u64, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::samples::{COPY, Dice, SEEDS, code, paired, tree};
+    use super::super::samples::{COPY, Dice, SEEDS, assorted, code, paired, tree};
     use super::super::{Tree, lex};
     use super::sides::{GAP, Sides, cut, heaviest, weight, widest_gap};
     use super::*;
     use std::collections::BTreeSet;
 
+    fn tokens_in(tree: &Tree, file: usize, span: Span) -> &[Token] {
+        tree.files.get(file).unwrap().tokens.get(span).unwrap()
+    }
+
     /// Each pair as its likeness and the first and last line of both places.
     fn rows(tree: &Tree, pairs: &[Pair]) -> Vec<String> {
         let place = |file: usize, span: &Span| {
-            let file = &tree.files[file];
+            let file = tree.files.get(file).unwrap();
             let (first, last) = file.lines(span);
             format!("{}:{first}-{last}", file.shown)
         };
@@ -512,21 +529,16 @@ mod tests {
             found(&[("a.rs", &first), ("b.rs", &first)]),
             ["identical a.rs:1-4 b.rs:1-4"]
         );
-        let rows = |name: &str, values: [u8; 4]| {
-            values
-                .map(|value| format!("{name}.put(b, {value});\n"))
-                .concat()
+        let pair = |values: [u8; 4]| {
+            let rows = |name: &str| values.map(|value| format!("{name}.put(b, {value});\n"));
+            found(&[("a.rs", &rows("a").concat()), ("b.rs", &rows("c").concat())])
         };
-        let six = found(&[
-            ("a.rs", &rows("a", [1, 2, 3, 4])),
-            ("b.rs", &rows("c", [1, 2, 3, 4])),
-        ]);
-        assert_eq!(six, ["renamed a.rs:1-4 b.rs:1-4"]);
-        let five = found(&[
-            ("a.rs", &rows("a", [1, 2, 3, 3])),
-            ("b.rs", &rows("c", [1, 2, 3, 3])),
-        ]);
-        assert_eq!(five, [""; 0]);
+        assert_eq!(
+            pair([1, 2, 3, 4]),
+            ["renamed a.rs:1-4 b.rs:1-4"],
+            "six words"
+        );
+        assert_eq!(pair([1, 2, 3, 3]), [""; 0], "five words");
     }
 
     #[test]
@@ -559,12 +571,12 @@ mod tests {
             found.map(|window| window.shape).collect::<Vec<u64>>()
         };
         let apart = shapes(LIMITS);
-        assert_ne!(apart[0], apart[1]);
+        assert_ne!(apart.first().unwrap(), apart.get(1).unwrap());
         let across = shapes(Limits {
             across: true,
             ..LIMITS
         });
-        assert_eq!(across[0], across[1]);
+        assert_eq!(across.first().unwrap(), across.get(1).unwrap());
     }
 
     #[test]
@@ -591,14 +603,14 @@ mod tests {
         let files = [("a.rs", COPY), ("b.rs", COPY), ("c.rs", COPY)];
         let tree = tree(&files);
         let asked = |file| rows(&tree, &tree.pairs(LIMITS, file));
-        let (ab, ac, bc) = (
+        let (a_b, a_c, b_c) = (
             "identical a.rs:1-5 b.rs:1-5",
             "identical a.rs:1-5 c.rs:1-5",
             "identical b.rs:1-5 c.rs:1-5",
         );
-        assert_eq!(asked(None), [ab, ac, bc]);
-        assert_eq!(asked(Some(1)), [ab, bc]);
-        assert_eq!(asked(Some(0)), [ab, ac]);
+        assert_eq!(asked(None), [a_b, a_c, b_c]);
+        assert_eq!(asked(Some(1)), [a_b, b_c]);
+        assert_eq!(asked(Some(0)), [a_b, a_c]);
     }
 
     /// A row of a table repeats: each place still reaches each other one through its neighbors.
@@ -608,13 +620,13 @@ mod tests {
         ignore = "Miri takes too long over the 60 files that a crowd needs"
     )]
     fn a_crowd_is_compared_with_its_neighbors() {
-        let names: Vec<String> = (0..60).map(|at| format!("f{at:02}.rs")).collect();
+        let names = sixty();
         let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), COPY)).collect();
         let files_of = |pairs: Vec<Pair>| -> BTreeSet<(usize, usize)> {
             pairs.iter().map(|pair| pair.files).collect()
         };
         let pairs = |count: usize| -> BTreeSet<(usize, usize)> {
-            files_of(tree(&files[..count]).pairs(LIMITS, None))
+            files_of(tree(files.get(..count).unwrap()).pairs(LIMITS, None))
         };
         let near = |count: usize, reach: usize| -> BTreeSet<(usize, usize)> {
             let all = (0..count).flat_map(|one| (one + 1..count).map(move |other| (one, other)));
@@ -625,15 +637,71 @@ mod tests {
         let mut mixed = files.clone();
         let other = with("total", "sum").replace("paid", "due");
         for at in (0..60).step_by(10) {
-            mixed[at].1 = other.as_str();
+            mixed.get_mut(at).unwrap().1 = other.as_str();
         }
         let tree = tree(&mixed);
         let found = tree.pairs(LIMITS, None);
         let holds = |x, y| found.iter().any(|pair| pair.files == (x, y));
-        assert!(holds(0, 10) && holds(0, 40), "what says the same is near");
-        assert!(!holds(0, 50));
+        assert!(
+            holds(0, 10) && holds(0, 50),
+            "what says the same meets each time"
+        );
         let asked: BTreeSet<(usize, usize)> = files_of(tree.pairs(LIMITS, Some(0)));
         assert_eq!(asked, (1..60).map(|other| (0, other)).collect());
+    }
+
+    /// The names of sixty files in a row.
+    fn sixty() -> Vec<String> {
+        (0..60).map(|at| format!("f{at:02}.rs")).collect()
+    }
+
+    /// Files put between two others in a crowd change none of the pairs that the two have.
+    #[test]
+    fn which_windows_of_two_files_meet_never_depends_on_a_third() {
+        let other = with("total", "sum")
+            .replace("store", "shop")
+            .replace("row", "line");
+        let third = with("total", "due")
+            .replace("store", "bank")
+            .replace("row", "item");
+        let names = sixty();
+        let mut files: Vec<(&str, &str)> = vec![("f00.rs", COPY)];
+        files.extend(
+            names
+                .iter()
+                .skip(1)
+                .map(|name| (name.as_str(), other.as_str())),
+        );
+        let meeting = |files: &[(&str, &str)]| {
+            let tree = tree(files);
+            let name = |file: usize| {
+                tree.files
+                    .get(file)
+                    .map_or_default(|file| file.shown.clone())
+            };
+            let pairs = tree.pairs(LIMITS, None).into_iter();
+            let pairs = pairs.map(|pair| {
+                (
+                    name(pair.files.0),
+                    name(pair.files.1),
+                    pair.left().start,
+                    pair.shared(),
+                )
+            });
+            pairs
+                .filter(|(one, other, ..)| one.len() == 6 && other.len() == 6)
+                .collect::<BTreeSet<_>>()
+        };
+        let before = meeting(&files);
+        for name in ["f00a.rs", "f00b.rs", "f00c.rs", "f00d.rs"] {
+            files.insert(1, (name, third.as_str()));
+        }
+        assert_eq!(meeting(&files), before);
+        assert!(
+            before
+                .iter()
+                .any(|(one, other, ..)| (one.as_str(), other.as_str()) == ("f01.rs", "f02.rs"))
+        );
     }
 
     #[test]
@@ -689,7 +757,7 @@ mod tests {
             let right = format!("{}{other}{}", around(3, after), around(4, before));
             let (tree, pairs) = paired(&[("a.rs", &left), ("b.rs", &right)]);
             let span = |file: usize, text: &str| {
-                let file = &tree.files[file];
+                let file = tree.files.get(file).unwrap();
                 let at = file.source.find(text).unwrap();
                 let first = file.tokens.partition_point(|token| token.at < at);
                 first
@@ -714,12 +782,7 @@ mod tests {
     fn every_pair_is_over_the_floors_with_two_places_that_are_apart() {
         for seed in 1..=SEEDS {
             let mut dice = Dice::new(seed);
-            let mut source = || {
-                let parts = (0..6)
-                    .map(|_| code(u64::try_from(dice.roll(4)).unwrap() + 1, 3 + dice.roll(4)));
-                parts.collect::<String>()
-            };
-            let (a, b) = (source(), source());
+            let (a, b) = (assorted(&mut dice, 6, 4), assorted(&mut dice, 6, 4));
             let limits = Limits {
                 shapes: seed % 2 == 0,
                 ..LIMITS
@@ -728,7 +791,7 @@ mod tests {
             let pairs = tree.pairs(limits, None);
             assert_eq!(pairs, tree.pairs(limits, None), "two runs have one answer");
             for pair in &pairs {
-                let tokens = |file: usize, span: Span| &tree.files[file].tokens[span];
+                let tokens = |file: usize, span: Span| tokens_in(&tree, file, span);
                 let sides = [
                     tokens(pair.files.0, pair.left()),
                     tokens(pair.files.1, pair.right()),
@@ -740,11 +803,10 @@ mod tests {
                 assert!(pair.shared() >= LIMITS.tokens, "{pair:?}");
                 let apart = pair.files.0 != pair.files.1 || pair.left().end <= pair.right().start;
                 assert!(apart, "{pair:?}");
-                let in_order = |two: &[Run]| {
-                    two[0].left + two[0].len <= two[1].left
-                        && two[0].right + two[0].len <= two[1].right
+                let in_order = |[one, two]: &[Run; 2]| {
+                    one.left + one.len <= two.left && one.right + one.len <= two.right
                 };
-                assert!(pair.runs.windows(2).all(in_order), "{pair:?}");
+                assert!(pair.runs.array_windows().all(in_order), "{pair:?}");
                 let shapes = |file: usize, span: Span| tokens(file, span).iter().map(shape);
                 let alike = |run: &Run| {
                     shapes(pair.files.0, run.on_left()).eq(shapes(pair.files.1, run.on_right()))
@@ -767,10 +829,8 @@ mod tests {
             .iter()
             .map(shape)
             .collect();
-        assert_eq!(shapes[..3], shapes[3..6]);
-        assert_eq!(shapes[..3], [1, 2, 3]);
-        assert_eq!(shapes[6], lex::hash(b"+") | 16);
-        assert_eq!(shapes[7], lex::hash(b"if") | 16);
+        let (plus, word) = (lex::hash(b"+") | 16, lex::hash(b"if") | 16);
+        assert_eq!(shapes, [1, 2, 3, 1, 2, 3, plus, word]);
     }
 
     fn token(text: u64, kind: Kind, size: usize) -> Token {
@@ -851,9 +911,9 @@ mod tests {
         );
     }
 
-    /// One use shows no way that a name changes, and a name that has two ways has none.
+    /// One use shows no way that a name or a value changes, and one that has two ways has none.
     #[test]
-    fn a_name_is_renamed_where_both_places_agree_on_it_twice() {
+    fn a_name_or_a_value_is_renamed_where_both_places_agree_on_it_twice() {
         let names = |source: &str| lex::tokens(source, Lang::Rust);
         let renamed = |x: &str, y: &str| {
             let (x, y) = (names(x), names(y));
@@ -867,7 +927,8 @@ mod tests {
         assert_eq!(renamed("a a a", "x x y"), [pair("a", "x")]);
         assert_eq!(renamed("a a b b b", "x x x x x"), [pair("b", "x")]);
         assert_eq!(renamed("a a", "a a"), []);
-        assert_eq!(renamed("1 1", "2 2"), []);
+        assert_eq!(renamed("1 1", "2 2"), [pair("1", "2")]);
+        assert_eq!(renamed("1 a", "2 a"), []);
     }
 
     #[test]
@@ -876,7 +937,7 @@ mod tests {
         for to in [5, 5, 6, 6, 4] {
             vote(&mut votes, 1, to);
         }
-        assert_eq!(most(&votes[&1]), Some((6, 2)));
+        assert_eq!(most(votes.get(&1).unwrap()), Some((6, 2)));
         assert_eq!(most(&HashMap::new()), None);
     }
 
@@ -893,26 +954,53 @@ mod tests {
         Run { left, right, len }
     }
 
+    /// Copy after copy in one file: each piece starts after the token where they agree least.
+    #[test]
+    fn a_run_into_its_own_copy_is_cut_where_the_copies_agree_least() {
+        let name = |text| token(text, Kind::Name, 1);
+        let texts = [1, 2, 9, 3, 4, 1, 2, 8, 3, 4, 1, 2, 7, 3, 4, 1, 2, 6, 3, 4];
+        let tokens: Vec<Token> = texts.map(name).to_vec();
+        let one = Sides {
+            limits: LIMITS.at_least(4),
+            ..sides((0, 0), &tokens)
+        };
+        assert_eq!(one.valley(0, 5), 3, "after the name that differs");
+        assert_eq!(one.valley(3, 5), 3, "nothing differs before the next one");
+        let seed = |at| Seed {
+            left: 0,
+            right: 0,
+            shift: 5,
+            at,
+        };
+        let cut = [run(0, 5, 3), run(3, 8, 5), run(8, 13, 5), run(13, 18, 2)];
+        assert_eq!(one.pieces(&seed(0), &seed(11)), cut);
+        assert_eq!(
+            one.pieces(&seed(3), &seed(4)),
+            [run(3, 8, 5)],
+            "one piece is never cut"
+        );
+    }
+
     #[test]
     fn a_run_follows_a_chain_up_to_a_gap_and_gives_up_what_the_chain_has() {
-        let two = sides((0, 1), &[]);
+        let (one, two) = (sides((0, 0), &[]), sides((0, 1), &[]));
         let chain = [run(0, 100, 10)];
-        assert_eq!(two.after(&chain, run(10, 110, 5)), Some(run(10, 110, 5)));
-        assert_eq!(
-            two.after(&chain, run(20, 110 + GAP, 5)),
-            Some(run(20, 110 + GAP, 5))
-        );
-        assert_eq!(two.after(&chain, run(20, 111 + GAP, 5)), None);
-        assert_eq!(two.after(&chain, run(20, 99, 15)), None);
-        assert_eq!(two.after(&chain, run(20, 100, 15)), Some(run(30, 110, 5)));
-        assert_eq!(two.after(&chain, run(7, 110, 5)), Some(run(10, 113, 2)));
-        assert_eq!(two.after(&chain, run(7, 106, 5)), Some(run(11, 110, 1)));
-        assert_eq!(two.after(&chain, run(5, 115, 5)), None);
-        let one = sides((0, 0), &[]);
-        assert_eq!(one.after(&chain, run(90, 110, 30)), Some(run(90, 110, 10)));
-        assert_eq!(one.after(&chain, run(100, 120, 30)), None);
-        assert_eq!(one.after(&chain, run(101, 120, 30)), None);
-        assert_eq!(two.after(&chain, run(90, 110, 30)), Some(run(90, 110, 30)));
+        for (files, next, after) in [
+            (&two, run(10, 110, 5), Some(run(10, 110, 5))),
+            (&two, run(20, 110 + GAP, 5), Some(run(20, 110 + GAP, 5))),
+            (&two, run(20, 111 + GAP, 5), None),
+            (&two, run(20, 99, 15), None),
+            (&two, run(20, 100, 15), Some(run(30, 110, 5))),
+            (&two, run(7, 110, 5), Some(run(10, 113, 2))),
+            (&two, run(7, 106, 5), Some(run(11, 110, 1))),
+            (&two, run(5, 115, 5), None),
+            (&one, run(90, 110, 30), Some(run(90, 110, 10))),
+            (&one, run(100, 120, 30), None),
+            (&one, run(101, 120, 30), None),
+            (&two, run(90, 110, 30), Some(run(90, 110, 30))),
+        ] {
+            assert_eq!(files.after(&chain, next), after, "{next:?}");
+        }
     }
 
     #[test]
@@ -980,27 +1068,21 @@ mod tests {
                 .into_iter()
                 .map(|pair| pair.runs)
                 .collect();
-            found.sort_by_key(|runs| runs[0].left);
+            found.sort_by_key(|runs| runs.first().map(|it| it.left));
             found
         };
-        let near = vec![run(0, 0, 30), run(60, 60, 30)];
-        assert_eq!(shown(near.clone()), [near]);
-        let far = vec![run(0, 0, 25), run(101, 101, 25)];
-        assert_eq!(shown(far.clone()), [far[..1].to_vec(), far[1..].to_vec()]);
-        let edge = vec![run(0, 0, 25), run(100, 100, 25)];
-        assert_eq!(shown(edge.clone()), [edge]);
-        let wide = vec![run(0, 0, 25), run(30, 102, 25)];
-        assert_eq!(
-            shown(wide.clone()),
-            [wide[..1].to_vec(), wide[1..].to_vec()]
-        );
-        assert_eq!(shown(vec![run(0, 0, 24)]), Vec::<Vec<Run>>::new());
-        let sparse = vec![run(0, 0, 12), run(50, 50, 13)];
-        assert_eq!(
-            shown(sparse),
-            Vec::<Vec<Run>>::new(),
-            "25 of 63 is too little"
-        );
+        for (runs, each) in [
+            (vec![run(0, 0, 30), run(60, 60, 30)], 2),
+            (vec![run(0, 0, 25), run(101, 101, 25)], 1),
+            (vec![run(0, 0, 25), run(100, 100, 25)], 2),
+            (vec![run(0, 0, 25), run(30, 102, 25)], 1),
+            (vec![run(0, 0, 24)], 0),
+            (vec![run(0, 0, 12), run(50, 50, 13)], 0),
+        ] {
+            let parts = runs.chunks(each.max(1)).filter(|_| each > 0);
+            let parts: Vec<Vec<Run>> = parts.map(<[Run]>::to_vec).collect();
+            assert_eq!(shown(runs.clone()), parts, "{runs:?}");
+        }
     }
 
     #[test]
@@ -1042,7 +1124,7 @@ mod tests {
         let files = [("a.rs", left.as_str()), ("b.rs", right.as_str())];
         let (tree, pairs) = paired(&files);
         for pair in pairs.iter().filter(|pair| pair.files == (0, 1)) {
-            let tokens = |file: usize, span: Span| tree.files[file].tokens[span].iter();
+            let tokens = |file: usize, span: Span| tokens_in(&tree, file, span).iter();
             let words = tokens(0, pair.left()).zip(tokens(1, pair.right()));
             let says = words.filter(|(x, _)| x.kind.says());
             let (same, all) = says.fold((0, 0), |(same, all), (x, y)| {

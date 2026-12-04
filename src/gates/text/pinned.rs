@@ -12,24 +12,24 @@ use crate::gates::metrics::testlint::scan;
 use crate::run::Measurement;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 use crate::tokens::{Item, Lexed, Tok};
 
 /// The `pinned` gate: tests that a document names, which must still exist.
-pub const GATE: Gate = Gate {
-    name: "pinned",
-    about: "a `test:<file>#<name>` pin in a document whose test or table row is gone, per pin; a \
-            pin that leaves the documents trips until the record lets it go",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("pinned-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "pinned",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
-        // One row per pin, zero while its test is there, so a pin taken out is a row that stops.
+
         keys: Keys::Census,
         unit: "lost test(s)",
     },
-};
+    "a `test:<file>#<name>` pin in a document whose test or table row is gone, per pin; a \
+     pin that leaves the documents trips until the record lets it go",
+)
+.reading(Reads::tree("pinned-v1"));
 
 /// The word that opens a pin in a code span.
 const OPENS: &str = "test:";
@@ -88,18 +88,13 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
 /// `<!-- doc-check: foreign -->` names another tree's test.
 fn pins(text: &str) -> Vec<((String, String), usize)> {
     let mut out = Vec::new();
-    let (mut foreign, mut fenced) = (false, false);
-    for (at, line) in text.lines().enumerate() {
-        let fence = line.trim_start().starts_with("```");
-        fenced ^= fence;
-        if fence || fenced {
-            continue;
-        }
+    let mut foreign = false;
+    for (number, line) in claims::unfenced(text) {
         if let Some(("doc-check", side)) = claims::directive(line) {
             foreign = side == "foreign";
         }
         if !foreign {
-            out.extend(claims::spans(line).filter_map(pin).map(|key| (key, at + 1)));
+            out.extend(claims::spans(line).filter_map(pin).map(|key| (key, number)));
         }
     }
     out
@@ -130,11 +125,15 @@ fn names_in(root: &Path, file: &str) -> Names {
 fn named(file: &str, lexed: &Lexed) -> BTreeSet<String> {
     let (items, functions) = (lexed.items(), lexed.functions());
     let test = |item: &Item| {
-        let mut attrs = lexed.attrs(item.first..item.head);
-        if !attrs.any(|open| marks_a_test(scan::attr_name(lexed.inside(open)))) {
+        // `#[test]`, `#[tokio::test]`, a parameterised one, or a wrapper such as `#[repo_test]`.
+        let marks = |open| {
+            let name = scan::attr_name(lexed.inside(open));
+            matches!(name, "test" | "rstest" | "test_case") || name.ends_with("_test")
+        };
+        if !lexed.attrs(item.first..item.head).any(marks) {
             return None;
         }
-        let own = |f: &&(usize, Range<usize>)| f.1.start == lexed.pair[item.end];
+        let own = |f: &&(usize, Range<usize>)| lexed.pair.get(item.end) == Some(&f.1.start);
         let (name, _) = functions.iter().find(own)?;
         Some(lexed.ident(*name).to_string())
     };
@@ -151,11 +150,11 @@ fn named(file: &str, lexed: &Lexed) -> BTreeSet<String> {
         let after_paren = at
             .checked_sub(1)
             .is_some_and(|before| lexed.opens(before, '('));
-        after_paren && lexed.is_punct(at + 1, ',')
+        after_paren && lexed.is_punct(at.saturating_add(1), ',')
     };
     let label = |(_, tok): (usize, &Tok)| match tok {
         Tok::Literal(literal) => text_of(literal).map(str::to_string),
-        _ => None,
+        Tok::Ident(_) | Tok::Punct(..) | Tok::Open(_) | Tok::Close(_) => None,
     };
     let rows = lexed
         .toks
@@ -166,12 +165,6 @@ fn named(file: &str, lexed: &Lexed) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = items.iter().filter_map(test).collect();
     names.extend(rows.filter_map(label));
     names
-}
-
-/// Whether an attribute's last word marks a test: `#[test]`, a runtime's `#[tokio::test]`, a
-/// parameterised one, or a project's own wrapper such as `#[repo_test]`.
-fn marks_a_test(name: &str) -> bool {
-    matches!(name, "test" | "rstest" | "test_case") || name.ends_with("_test")
 }
 
 /// The text of a string literal as written, `r"…"` and `r#"…"#` too; `None` for any other literal.
@@ -227,23 +220,23 @@ mod tests {
         let table = "const SCANS: &[(&str, &[&str])] = &[\n    (\n        \"one_label\",\n\
                      &[\"a\"],\n    ),\n    (r#\"raw_label\"#, &[]),\n    (LABEL, &[]),\n];\n\
                      fn f() { assert!(x.contains(\"called\")); g(\"last\") }\n";
-        let in_tests = named("src/taint/tests/cross_file.rs", &Lexed::new(table).unwrap());
-        assert_eq!(
-            in_tests.into_iter().collect::<Vec<_>>(),
-            ["one_label", "raw_label"]
-        );
         assert!(named("src/lib.rs", &Lexed::new(table).unwrap()).is_empty());
         let gated = format!("#[cfg(test)]\nmod tests {{\n{table}}}\n");
-        let in_a_mod = named("src/lib.rs", &Lexed::new(&gated).unwrap());
-        assert_eq!(
-            in_a_mod.into_iter().collect::<Vec<_>>(),
-            ["one_label", "raw_label"]
-        );
+        for (file, source) in [
+            ("src/taint/tests/cross_file.rs", table),
+            ("src/lib.rs", &gated),
+        ] {
+            let labels: Vec<String> = named(file, &Lexed::new(source).unwrap())
+                .into_iter()
+                .collect();
+            assert_eq!(labels, ["one_label", "raw_label"], "{file}");
+        }
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn each_pin_measures_zero_while_its_test_is_there_and_one_once_it_is_lost() {
+    fn each_pin_measures_zero_while_its_test_is_there_and_one_once_it_is_lost_and_none_is_nothing()
+    {
         let plan = "# Open findings\n\n## Pinned\n\n\
                     - Q150: `test:tests/scan.rs#a_row`\n\
                     - C5: `test:src/docs.rs#reads_a_note`\n\
@@ -276,27 +269,30 @@ mod tests {
                 ("tests/scan.rs#a_row", 0),
             ]
         );
-        let lost = &measured.details["src/docs.rs#was_deleted"];
+        let lost = measured.details.get("src/docs.rs#was_deleted").unwrap();
         assert_eq!(lost.places, [Place::at("pin", "plans/open.md", 7)]);
         let fix = lost.fix.as_deref().unwrap_or_default();
         assert!(
             fix.starts_with("`src/docs.rs` has no test and no table row named `was_deleted`: "),
             "{fix}"
         );
-        let gone = &measured.details["src/gone.rs#anything"];
+        let gone = measured.details.get("src/gone.rs#anything").unwrap();
         assert!(
             gone.fix
                 .as_deref()
                 .unwrap_or_default()
                 .starts_with("`src/gone.rs` is gone: ")
         );
-        let torn = measured.details["src/torn.rs#t"].fix.as_deref();
+        let torn = measured.details.get("src/torn.rs#t").unwrap();
+        let torn = torn.fix.as_deref();
         assert!(
             torn.unwrap_or_default()
                 .starts_with("`src/torn.rs` does not lex: "),
             "{torn:?}"
         );
         assert!(!measured.details.contains_key("src/docs.rs#reads_a_note"));
+        let bare = Held::tree("gate-pinned-none", &[("README.md", "`test:` alone\n")]);
+        assert_eq!(measure(&bare).unwrap().series, Series::new());
     }
 
     #[test]
@@ -319,12 +315,5 @@ mod tests {
             err.contains("src/a.rs: ") && err.contains("src/c.rs: "),
             "{err}"
         );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_without_pins_measures_nothing() {
-        let ctx = Held::tree("gate-pinned-none", &[("README.md", "`test:` alone\n")]);
-        assert_eq!(measure(&ctx).unwrap().series, Series::new());
     }
 }

@@ -58,13 +58,9 @@ mod tests {
         (install(&rustup, root), log.into_inner())
     }
 
+    /// A rustup that gave no answer at `stage`.
     fn unstarted(stage: exec::Stage) -> Answer {
-        Err(exec::ExecError {
-            program: "rustup".to_string(),
-            stage,
-            reason: "no answer".to_string(),
-            printed: None,
-        })
+        Err(crate::setup::testing::unstarted(stage))
     }
 
     #[test]

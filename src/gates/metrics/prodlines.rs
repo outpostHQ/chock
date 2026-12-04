@@ -58,12 +58,9 @@ pub fn is_test_file(name: &str) -> bool {
 pub fn is_test_path(path: &str) -> bool {
     let mut parts: Vec<&str> = path.split('/').collect();
     let name = parts.pop().unwrap_or_default();
-    in_skipped_dir(&parts) || is_test_file(name)
-}
-
-/// Whether directories, from the root down, include one no gate counts, or pass through a build one.
-fn in_skipped_dir(parts: &[&str]) -> bool {
-    parts.iter().copied().any(skip_dir) || project::through_build_dir(parts.iter().copied())
+    parts.iter().copied().any(skip_dir)
+        || project::through_build_dir(parts.iter().copied())
+        || is_test_file(name)
 }
 
 /// The parsed file, or `line N: reason` for the caller to prefix with the path.
@@ -113,12 +110,7 @@ pub fn parsed(ctx: &crate::run::Ctx) -> Result<(Counted, Vec<String>), String> {
         let src = fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
         let (lines, mods) = match scan(&src) {
             Ok(found) => found,
-            Err(_)
-                if !project::is_crate_code(&shown, &crates)
-                    || project::only_included(root, &shown) =>
-            {
-                continue;
-            }
+            Err(_) if !compiled_whole(root, &shown, &crates) => continue,
             Err(why) => {
                 unread.push(format!("{shown}: {why}"));
                 continue;
@@ -141,16 +133,12 @@ pub fn parsed(ctx: &crate::run::Ctx) -> Result<(Counted, Vec<String>), String> {
 /// # Errors
 /// When `src` does not parse as Rust.
 pub fn split(src: &str) -> Result<(String, String), String> {
-    let file = parse_rust(src)?;
-    if file.attrs.iter().any(is_test_gate) {
+    let Some(found) = test_mods(src)? else {
         return Ok((String::new(), src.to_string()));
-    }
-    let mut mods = Mods::default();
-    mods.visit_file(&file);
+    };
     let (mut production, mut tests) = (String::new(), String::new());
-    for (index, line) in src.split('\n').enumerate() {
-        let at = index + 1;
-        let held = mods.found.iter().any(|m| (m.from..=m.to).contains(&at));
+    for (at, line) in (1..).zip(src.split('\n')) {
+        let held = found.iter().any(|m| (m.from..=m.to).contains(&at));
         let into = if held { &mut tests } else { &mut production };
         into.push_str(line);
         into.push('\n');
@@ -161,13 +149,19 @@ pub fn split(src: &str) -> Result<(String, String), String> {
 /// The line spans only tests compile: each `#[cfg(test)]` module, or the whole file when the file
 /// itself is gated.
 pub(crate) fn test_spans(src: &str) -> Result<Vec<(usize, usize)>, String> {
+    let spans = test_mods(src)?.map(|found| found.iter().map(|m| (m.from, m.to)).collect());
+    Ok(spans.unwrap_or_else(|| vec![(1, src.split('\n').count())]))
+}
+
+/// The `#[cfg(test)]` modules of `src`, or `None` where the file itself is gated test-only.
+fn test_mods(src: &str) -> Result<Option<Vec<TestMod>>, String> {
     let file = parse_rust(src)?;
     if file.attrs.iter().any(is_test_gate) {
-        return Ok(vec![(1, src.split('\n').count())]);
+        return Ok(None);
     }
     let mut mods = Mods::default();
     mods.visit_file(&file);
-    Ok(mods.found.iter().map(|m| (m.from, m.to)).collect())
+    Ok(Some(mods.found))
 }
 
 /// The production line count and the test modules, from one parse. Lines are `split('\n')`, so a
@@ -279,16 +273,8 @@ fn path_attribute(attrs: &[Attribute]) -> Option<String> {
         if !pair.path.is_ident("path") {
             return None;
         }
-        match &pair.value {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(text),
-                ..
-            }) => {
-                let value = text.value();
-                (!value.is_empty()).then_some(value)
-            }
-            _ => None,
-        }
+        let value = crate::gates::cargo::modcheck::literal(&pair.value)?;
+        (!value.is_empty()).then_some(value)
     })
 }
 
@@ -297,10 +283,8 @@ fn merged(mut spans: Vec<(usize, usize)>) -> usize {
     spans.sort_unstable();
     let (mut covered, mut reach) = (0usize, 0usize);
     for (from, to) in spans {
-        let start = from.max(reach + 1);
-        if to >= start {
-            covered += to - start + 1;
-        }
+        let start = from.max(reach.saturating_add(1));
+        covered = covered.saturating_add((start..to.saturating_add(1)).len());
         reach = reach.max(to);
     }
     covered
@@ -383,16 +367,19 @@ pub fn for_each_source<T>(
         let src = std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
         match of(&src) {
             Ok(found) => out.push((shown, found)),
-            Err(why)
-                if project::is_crate_code(&shown, &crates)
-                    && !project::only_included(root, &shown) =>
-            {
+            Err(why) if compiled_whole(root, &shown, &crates) => {
                 return Err(format!("{shown}: {why}"));
             }
             Err(_) => {}
         }
     }
     Ok(out)
+}
+
+/// Whether a crate compiles `shown` as a file of its own, so that a parse error in it stops a gate;
+/// a file no crate holds, or one only an `include!` pulls in, is passed over.
+pub(crate) fn compiled_whole(root: &Path, shown: &str, crates: &[String]) -> bool {
+    project::is_crate_code(shown, crates) && !project::only_included(root, shown)
 }
 
 /// Like [`for_each_source`], but leaves out each file that [`TestCode`] calls test code as a whole.
@@ -575,8 +562,7 @@ mod tests {
         filed(&mut map, "a.rs", [("f", 1), ("g", 2)]);
         filed(&mut map, "b.rs", [("f", 7)]);
         let said = |key| -> Vec<(&str, u32)> {
-            map[key]
-                .iter()
+            (map.get(key).unwrap().iter())
                 .map(|(file, at): &(Rc<str>, u32)| (&**file, *at))
                 .collect()
         };
@@ -714,6 +700,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        all(miri, windows),
+        ignore = "Miri cannot read a link itself on Windows"
+    )]
     fn a_gated_module_naming_no_file_of_its_own_does_not_hide_the_one_behind_it() {
         let cases = [
             (
@@ -744,83 +734,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_module_gated_in_its_parent_is_test_code_wherever_its_file_lives() {
-        let root = tree(
-            "prodlines-gated-parent",
-            &[
-                (
-                    "src/lib.rs",
-                    "#[cfg(any(test, feature = \"x\"))]\npub mod fixtures;\npub mod real;\n",
-                ),
-                ("src/real.rs", "pub fn a() {}\n"),
-                ("src/fixtures.rs", "pub fn f() {}\n"),
-                ("src/fixtures/deep.rs", "pub fn g() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/lib.rs", "src/real.rs"]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn an_ungated_module_is_production_wherever_its_file_lives() {
-        let root = tree(
-            "prodlines-ungated-parent",
-            &[
-                ("src/lib.rs", "pub mod fixtures;\n"),
-                ("src/fixtures.rs", "pub fn f() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/fixtures.rs", "src/lib.rs"]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_redirected_gated_module_is_found_by_its_path_not_its_name() {
-        let root = tree(
-            "prodlines-redirected",
-            &[
-                (
-                    "src/lib.rs",
-                    "#[cfg(test)]\n#[path = \"elsewhere/drills.rs\"]\nmod named_otherwise;\n",
-                ),
-                ("src/elsewhere/drills.rs", "pub fn d() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/lib.rs"]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_last_path_attribute_is_the_one_that_redirects() {
-        let root = tree(
-            "prodlines-two-paths",
-            &[
-                (
-                    "src/lib.rs",
-                    "#[cfg(test)]\n#[path = \"first/drills.rs\"]\n#[path = \"second/drills.rs\"]\nmod named_otherwise;\n",
-                ),
-                ("src/first/drills.rs", "pub fn d() {}\n"),
-                ("src/second/drills.rs", "pub fn d() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/first/drills.rs", "src/lib.rs"]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn an_integration_test_directory_is_not_production() {
-        let root = tree(
-            "prodlines-integration",
-            &[
-                ("src/lib.rs", "pub fn a() {}\n"),
-                ("tests/end_to_end.rs", "pub fn t() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/lib.rs"]);
-    }
-
-    #[test]
     fn a_whole_file_test_module_is_skipped_by_name() {
         assert!(is_test_file("tests.rs"));
         assert!(is_test_file("local_tests.rs"));
@@ -840,73 +753,113 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_test_file_and_the_build_directory_are_left_out_of_the_walk() {
-        let root = tree(
-            "prodlines-walk",
-            &[
-                ("src/lib.rs", "pub fn a() {}\n"),
-                ("src/tests.rs", "pub fn t() {}\n"),
-                ("src/local_tests.rs", "pub fn t() {}\n"),
-                ("target/debug/generated.rs", "pub fn g() {}\n"),
-                (".hidden/tool.rs", "pub fn h() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/lib.rs"]);
+    fn a_walk_keeps_each_file_a_crate_ships_and_no_file_only_its_tests_build() {
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        let lib = "pub fn a() {}\n";
+        let fixture = "pub fn f() {}\n";
+        let cases: [Case<'_>; 9] = [
+            (
+                "prodlines-gated-parent",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(any(test, feature = \"x\"))]\npub mod fixtures;\npub mod real;\n",
+                    ),
+                    ("src/real.rs", lib),
+                    ("src/fixtures.rs", fixture),
+                    ("src/fixtures/deep.rs", "pub fn g() {}\n"),
+                ],
+                &["src/lib.rs", "src/real.rs"],
+            ),
+            (
+                "prodlines-ungated-parent",
+                &[
+                    ("src/lib.rs", "pub mod fixtures;\n"),
+                    ("src/fixtures.rs", fixture),
+                ],
+                &["src/fixtures.rs", "src/lib.rs"],
+            ),
+            (
+                "prodlines-redirected",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(test)]\n#[path = \"elsewhere/drills.rs\"]\nmod named_otherwise;\n",
+                    ),
+                    ("src/elsewhere/drills.rs", "pub fn d() {}\n"),
+                ],
+                &["src/lib.rs"],
+            ),
+            (
+                "prodlines-two-paths",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(test)]\n#[path = \"first/drills.rs\"]\n#[path = \"second/drills.rs\"]\nmod named_otherwise;\n",
+                    ),
+                    ("src/first/drills.rs", "pub fn d() {}\n"),
+                    ("src/second/drills.rs", "pub fn d() {}\n"),
+                ],
+                &["src/first/drills.rs", "src/lib.rs"],
+            ),
+            (
+                "prodlines-integration",
+                &[
+                    ("src/lib.rs", lib),
+                    ("tests/end_to_end.rs", "pub fn t() {}\n"),
+                ],
+                &["src/lib.rs"],
+            ),
+            (
+                "prodlines-walk",
+                &[
+                    ("src/lib.rs", lib),
+                    ("src/tests.rs", "pub fn t() {}\n"),
+                    ("src/local_tests.rs", "pub fn t() {}\n"),
+                    ("target/debug/generated.rs", "pub fn g() {}\n"),
+                    (".hidden/tool.rs", "pub fn h() {}\n"),
+                ],
+                &["src/lib.rs"],
+            ),
+            (
+                "prodlines-modrs",
+                &[
+                    ("src/lib.rs", "pub mod thing;\n"),
+                    ("src/thing/mod.rs", "#[cfg(test)]\nmod helpers;\n"),
+                    ("src/thing/helpers.rs", "pub fn h() {}\n"),
+                ],
+                &["src/lib.rs", "src/thing/mod.rs"],
+            ),
+            (
+                "prodlines-main-alone",
+                &[
+                    ("src/main.rs", "#[cfg(test)]\nmod fixtures;\n"),
+                    ("src/fixtures.rs", fixture),
+                ],
+                &["src/main.rs"],
+            ),
+            (
+                "prodlines-main-beside-lib",
+                &[
+                    ("src/lib.rs", "pub mod fixtures;\n"),
+                    ("src/main.rs", "#[cfg(test)]\nmod fixtures;\n"),
+                    ("src/fixtures.rs", fixture),
+                ],
+                &["src/fixtures.rs", "src/lib.rs", "src/main.rs"],
+            ),
+        ];
+        for (name, files, expected) in cases {
+            assert_eq!(kept(&tree(name, files)), expected, "{name}");
+        }
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_mod_rs_gates_the_modules_of_its_own_directory() {
-        let root = tree(
-            "prodlines-modrs",
-            &[
-                ("src/lib.rs", "pub mod thing;\n"),
-                ("src/thing/mod.rs", "#[cfg(test)]\nmod helpers;\n"),
-                ("src/thing/helpers.rs", "pub fn h() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&root), vec!["src/lib.rs", "src/thing/mod.rs"]);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn main_owns_the_source_directory_only_when_it_is_the_one_crate_root() {
-        let alone = tree(
-            "prodlines-main-alone",
-            &[
-                ("src/main.rs", "#[cfg(test)]\nmod fixtures;\n"),
-                ("src/fixtures.rs", "pub fn f() {}\n"),
-            ],
-        );
-        assert_eq!(kept(&alone), vec!["src/main.rs"]);
-
-        let beside_lib = tree(
-            "prodlines-main-beside-lib",
-            &[
-                ("src/lib.rs", "pub mod fixtures;\n"),
-                ("src/main.rs", "#[cfg(test)]\nmod fixtures;\n"),
-                ("src/fixtures.rs", "pub fn f() {}\n"),
-            ],
-        );
-        assert_eq!(
-            kept(&beside_lib),
-            vec!["src/fixtures.rs", "src/lib.rs", "src/main.rs"]
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_the_parser_rejects_names_itself_rather_than_measuring_zero() {
-        let root = tree("prodlines-unparsable", &crate::testdir::UNPARSABLE);
-        let err = measure(&crate::run::Ctx::at(&root)).unwrap_err();
+    fn a_file_the_parser_rejects_or_a_root_that_is_not_there_fails_rather_than_measuring_zero() {
+        let failed = |root: &Path| measure(&crate::run::Ctx::at(root)).unwrap_err();
+        let err = failed(&tree("prodlines-unparsable", &crate::testdir::UNPARSABLE));
         assert!(err.starts_with("src/lib.rs: line 1:"), "{err}");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_root_that_is_not_there_is_a_failure_and_not_an_empty_tree() {
-        let root = crate::testdir::make("prodlines-missing").join("gone");
-        let err = measure(&crate::run::Ctx::at(&root)).unwrap_err();
+        let err = failed(&crate::testdir::make("prodlines-missing").join("gone"));
         assert!(err.starts_with("cannot read "), "{err}");
         assert!(err.contains("gone"), "{err}");
     }

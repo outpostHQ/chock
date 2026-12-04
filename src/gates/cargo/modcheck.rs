@@ -10,22 +10,22 @@ use syn::spanned::Spanned;
 use crate::gates::source::targets::{TARGET_DIRS, join};
 use crate::project;
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 mod expand;
 
 /// Counts each `mod` declaration with no file, and each module file that no `mod` declares.
-pub const GATE: Gate = Gate {
-    name: "modcheck",
-    about: "every `mod` declaration names a file, and every module file is declared",
-    group: Group::Gates,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("modcheck-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "modcheck",
+    Group::Gates,
+    Kind::Debt {
         inspect,
         unit: "orphan module file(s)",
     },
-};
+    "every `mod` declaration names a file, and every module file is declared",
+)
+.reading(Reads::tree("modcheck-v1"));
 
 /// Marks a file whose modules come from `include!`, codegen or a macro; the directory it owns is
 /// exempt in both directions.
@@ -285,9 +285,9 @@ fn manifest_targets(tree: &Tree, dir: &str) -> Vec<String> {
 
 /// The first double-quoted run in a line.
 fn quoted(text: &str) -> Option<String> {
-    let start = text.find('"')?.wrapping_add(1);
-    let end = text[start..].find('"')?.wrapping_add(start);
-    Some(text[start..end].to_string())
+    let (_, rest) = text.split_once('"')?;
+    let (inside, _) = rest.split_once('"')?;
+    Some(inside.to_string())
 }
 
 /// Where each of a declaration's files sends the walk next.
@@ -426,14 +426,12 @@ impl Walk<'_> {
     /// are looked for.
     fn items(&mut self, items: &[syn::Item], dir: &str, anchor: &str) {
         for item in items {
-            match item {
-                syn::Item::Mod(item) => self.module(item, dir, anchor),
-                syn::Item::Macro(item) => {
-                    self.splice(&item.mac, dir);
-                    self.guess(&item.mac, dir);
-                    self.expand(item, dir);
-                }
-                _ => {}
+            if let syn::Item::Mod(item) = item {
+                self.module(item, dir, anchor);
+            } else if let syn::Item::Macro(item) = item {
+                self.splice(&item.mac, dir);
+                self.guess(&item.mac, dir);
+                self.expand(item, dir);
             }
         }
     }
@@ -532,18 +530,20 @@ fn redirects_of(attr: &syn::Attribute) -> Vec<String> {
             literal(&pair.value).into_iter().collect()
         }
         syn::Meta::List(list) if list.path.is_ident("cfg_attr") => redirects_in(&list.tokens),
-        _ => Vec::new(),
+        syn::Meta::Path(_) | syn::Meta::List(_) | syn::Meta::NameValue(_) => Vec::new(),
     }
 }
 
-fn literal(value: &syn::Expr) -> Option<String> {
-    match value {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(text),
-            ..
-        }) => Some(text.value()),
-        _ => None,
-    }
+/// The text of a string literal; `None` for any other expression.
+pub(crate) fn literal(value: &syn::Expr) -> Option<String> {
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(text),
+        ..
+    }) = value
+    else {
+        return None;
+    };
+    Some(text.value())
 }
 
 /// Every `path = "…"` in a `cfg_attr`'s arguments, at any depth. Read from tokens because
@@ -632,12 +632,11 @@ mod tests {
         assert_eq!(rendered(files), Vec::<String>::new());
     }
 
+    /// What `modcheck` reports in `files`, under an empty `Cargo.toml` where they hold none.
     fn rendered(files: &[(&str, &str)]) -> Vec<String> {
-        faults(&tree(files))
-            .unwrap()
-            .iter()
-            .map(Finding::render)
-            .collect()
+        let manifest = files.iter().any(|(path, _)| *path == "Cargo.toml");
+        let empty: &[(&str, &str)] = if manifest { &[] } else { &[("Cargo.toml", "")] };
+        Finding::rendered(&faults(&tree(&[empty, files].concat())).unwrap())
     }
 
     #[test]
@@ -658,17 +657,18 @@ mod tests {
     fn a_path_attribute_declares_the_file_it_points_at() {
         let src = "#[path = \"loom/cas_gc_race.rs\"]\nmod cas_gc_race;\nmod ordinary;\n";
         let found = decls(src);
-        assert_eq!(found[0].redirects, ["src/loom/cas_gc_race.rs"]);
-        assert_eq!(found[1].redirects, Vec::<String>::new());
+        let redirects = &found.first().unwrap().redirects;
+        assert_eq!(redirects, &["src/loom/cas_gc_race.rs"]);
+        assert_eq!(found.get(1).unwrap().redirects, Vec::<String>::new());
         assert_eq!(names(src), ["cas_gc_race", "ordinary"]);
     }
 
     #[test]
     fn a_redirected_module_is_credited_to_its_file_not_its_name() {
         let found = decls("#[path = \"elsewhere/on_disk.rs\"]\nmod other_name;\n");
-        assert_eq!(found[0].redirects, ["src/elsewhere/on_disk.rs"]);
+        let redirects = &found.first().unwrap().redirects;
+        assert_eq!(redirects, &["src/elsewhere/on_disk.rs"]);
         reached(&[
-            ("Cargo.toml", ""),
             (
                 "src/lib.rs",
                 "#[path = \"elsewhere/on_disk.rs\"]\nmod other_name;\n",
@@ -688,9 +688,9 @@ mod tests {
     #[test]
     fn a_path_attribute_applies_only_to_the_next_declaration() {
         let found = decls("#[path = \"a/one.rs\"]\nmod first;\nmod second;\n");
-        assert_eq!(found[0].redirects, ["src/a/one.rs"]);
-        assert_eq!(found[1].redirects, Vec::<String>::new());
-        assert_eq!(found[1].dir, "src");
+        assert_eq!(found.first().unwrap().redirects, ["src/a/one.rs"]);
+        assert_eq!(found.get(1).unwrap().redirects, Vec::<String>::new());
+        assert_eq!(found.get(1).unwrap().dir, "src");
     }
 
     /// `cargo fmt` ignores features when resolving modules, so a gated module's file must exist.
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn an_attribute_between_a_path_and_its_declaration_does_not_break_the_redirect() {
         let found = decls("#[path = \"a/one.rs\"]\n#[cfg(test)]\n\nmod first;\n");
-        assert_eq!(found[0].redirects, ["src/a/one.rs"]);
+        assert_eq!(found.first().unwrap().redirects, ["src/a/one.rs"]);
     }
 
     #[test]
@@ -715,11 +715,10 @@ mod tests {
                    mod wrapper;\n";
         let found = decls(src);
         assert_eq!(
-            found[0].redirects,
+            found.first().unwrap().redirects,
             ["src/decode/wasm.rs", "src/decode/native.rs"]
         );
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", src),
             ("src/decode/wasm.rs", ""),
             ("src/decode/native.rs", ""),
@@ -730,34 +729,26 @@ mod tests {
     fn an_inline_module_given_a_path_looks_for_its_children_there() {
         let src = "#[path = \"elsewhere\"]\nmod named { mod child; }\n";
         let found = decls(src);
-        assert_eq!(found[0].name, "child");
-        assert_eq!(found[0].dir, "src/elsewhere");
+        assert_eq!(found.first().unwrap().name, "child");
+        assert_eq!(found.first().unwrap().dir, "src/elsewhere");
     }
 
     #[test]
     fn a_module_declared_inside_a_macro_body_is_reached_like_any_other() {
         let src = "cfg_if! { if #[cfg(feature = \"s3\")] { mod s3; } else { mod fs; } }\n";
-        reached(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", src),
-            ("src/s3.rs", ""),
-            ("src/fs.rs", ""),
-        ]);
+        reached(&[("src/lib.rs", src), ("src/s3.rs", ""), ("src/fs.rs", "")]);
     }
 
     /// A macro may build module names from pieces, so a name found in one may match no file.
     #[test]
     fn a_module_a_macro_names_but_no_file_answers_to_is_not_reported() {
-        reached(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", "build_me! { mod never_written; }\n"),
-        ]);
+        reached(&[("src/lib.rs", "build_me! { mod never_written; }\n")]);
     }
 
     /// The findings for a crate whose root holds `lib`, beside the `nested` files and an empty file
     /// at each of `paths`.
     fn rooted(lib: &str, nested: &[(&str, &str)], paths: &[&str]) -> Vec<String> {
-        let root = [("Cargo.toml", ""), ("src/lib.rs", lib)];
+        let root = [("src/lib.rs", lib)];
         let empty = paths.iter().map(|path| (*path, ""));
         rendered(
             &root
@@ -835,17 +826,12 @@ mod tests {
     #[test]
     fn a_keyword_module_is_looked_for_under_the_name_without_its_escape() {
         assert_eq!(names("mod r#async;\nmod r#match;\n"), ["async", "match"]);
-        reached(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", "mod r#async;\n"),
-            ("src/async.rs", ""),
-        ]);
+        reached(&[("src/lib.rs", "mod r#async;\n"), ("src/async.rs", "")]);
     }
 
     #[test]
     fn a_keyword_module_nested_inline_looks_under_the_escaped_name_too() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod r#if {\n    mod inner;\n}\n"),
             ("src/if/inner.rs", ""),
         ]);
@@ -885,7 +871,6 @@ mod tests {
     #[test]
     fn a_file_reached_only_by_include_is_not_dead_code() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod generated;\n"),
             ("src/generated.rs", "include!(\"generated/prost.rs\");\n"),
             ("src/generated/prost.rs", ""),
@@ -895,7 +880,6 @@ mod tests {
     #[test]
     fn a_module_declared_inside_a_spliced_file_looks_from_the_module_it_was_spliced_into() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod generated;\n"),
             (
                 "src/generated/mod.rs",
@@ -908,7 +892,7 @@ mod tests {
 
     #[test]
     fn a_declaration_reports_the_line_it_sits_on() {
-        assert_eq!(decls("\n\nmod late;\n")[0].line, 3);
+        assert_eq!(decls("\n\nmod late;\n").first().unwrap().line, 3);
     }
 
     #[test]
@@ -928,7 +912,7 @@ mod tests {
     #[test]
     fn a_mod_declared_with_no_file_behind_it_is_reported() {
         assert_eq!(
-            rendered(&[("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")]),
+            rendered(&[("src/lib.rs", "mod parser;\n")]),
             ["src/lib.rs:1: parser: names no file — looked for src/parser.rs or src/parser/mod.rs"]
         );
     }
@@ -936,11 +920,7 @@ mod tests {
     #[test]
     fn a_file_no_declaration_reaches_is_reported() {
         assert_eq!(
-            rendered(&[
-                ("Cargo.toml", ""),
-                ("src/lib.rs", ""),
-                ("src/orphan.rs", "")
-            ]),
+            rendered(&[("src/lib.rs", ""), ("src/orphan.rs", "")]),
             ["src/orphan.rs: no `mod` declaration reaches this file — rustc never compiles it"]
         );
     }
@@ -948,7 +928,6 @@ mod tests {
     #[test]
     fn a_module_file_named_mod_rs_satisfies_its_declaration() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod gates;\n"),
             ("src/gates/mod.rs", "mod slop;\n"),
             ("src/gates/slop.rs", ""),
@@ -958,7 +937,6 @@ mod tests {
     #[test]
     fn a_nested_module_resolves_under_the_directory_its_parent_owns() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod outer;\n"),
             ("src/outer.rs", "mod inner;\n"),
             ("src/outer/inner.rs", ""),
@@ -968,7 +946,6 @@ mod tests {
     #[test]
     fn an_inline_module_sends_its_children_into_a_directory_of_its_own() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod wrap {\n    mod leaf;\n}\n"),
             ("src/wrap/leaf.rs", ""),
         ]);
@@ -977,7 +954,6 @@ mod tests {
     #[test]
     fn a_crate_with_both_roots_resolves_its_modules_through_either() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "mod cli;\n"),
             ("src/main.rs", "fn main() {}\n"),
             ("src/cli.rs", ""),
@@ -987,7 +963,6 @@ mod tests {
     #[test]
     fn an_integration_test_file_is_a_root_of_its_own() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", ""),
             ("tests/end_to_end.rs", "mod common;\n"),
             ("tests/common/mod.rs", ""),
@@ -997,7 +972,6 @@ mod tests {
     #[test]
     fn a_binary_under_src_bin_is_a_root_of_its_own() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", ""),
             ("src/bin/server.rs", "mod wiring;\n"),
             ("src/bin/wiring.rs", ""),
@@ -1007,7 +981,6 @@ mod tests {
     #[test]
     fn a_directory_target_is_rooted_at_its_main_but_not_below_it() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", ""),
             ("examples/demo/main.rs", "mod steps;\n"),
             ("examples/demo/steps.rs", ""),
@@ -1017,7 +990,6 @@ mod tests {
     #[test]
     fn a_stray_file_outside_src_is_left_alone_because_a_harness_may_read_it() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", ""),
             ("examples/demo/main.rs", ""),
             ("examples/demo/stray.rs", ""),
@@ -1028,7 +1000,7 @@ mod tests {
     #[test]
     fn a_stray_file_under_src_is_still_reported() {
         assert_eq!(
-            rendered(&[("Cargo.toml", ""), ("src/lib.rs", ""), ("src/stray.rs", ""),]),
+            rendered(&[("src/lib.rs", ""), ("src/stray.rs", "")]),
             ["src/stray.rs: no `mod` declaration reaches this file — rustc never compiles it"]
         );
     }
@@ -1036,7 +1008,6 @@ mod tests {
     #[test]
     fn a_build_script_is_a_root_whose_children_sit_beside_it() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", ""),
             ("build.rs", "mod codegen;\n"),
             ("codegen.rs", ""),
@@ -1046,7 +1017,6 @@ mod tests {
     #[test]
     fn a_path_attribute_reaching_out_of_its_own_directory_still_resolves() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", ""),
             (
                 "tests/one.rs",
@@ -1070,20 +1040,12 @@ mod tests {
 
     #[test]
     fn a_rust_file_cargo_never_compiles_is_left_alone() {
-        reached(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", ""),
-            ("docs/sample.rs", ""),
-        ]);
+        reached(&[("src/lib.rs", ""), ("docs/sample.rs", "")]);
     }
 
     #[test]
     fn a_directory_holding_no_rust_at_all_is_not_a_module() {
-        reached(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", ""),
-            ("src/snapshots/one.snap", ""),
-        ]);
+        reached(&[("src/lib.rs", ""), ("src/snapshots/one.snap", "")]);
     }
 
     #[test]
@@ -1114,7 +1076,6 @@ mod tests {
     #[test]
     fn a_waived_file_is_taken_at_its_word_in_both_directions() {
         reached(&[
-            ("Cargo.toml", ""),
             ("src/lib.rs", "// chock:modcheck-exempt\nmod nowhere;\n"),
             ("src/generated.rs", ""),
         ]);
@@ -1150,11 +1111,7 @@ mod tests {
     #[test]
     fn both_directions_of_a_module_fault_are_reported_in_one_run() {
         assert_eq!(
-            rendered(&[
-                ("Cargo.toml", ""),
-                ("src/lib.rs", "mod parser;\n"),
-                ("src/orphan.rs", ""),
-            ]),
+            rendered(&[("src/lib.rs", "mod parser;\n"), ("src/orphan.rs", "")]),
             [
                 "src/lib.rs:1: parser: names no file — looked for src/parser.rs or src/parser/mod.rs",
                 "src/orphan.rs: no `mod` declaration reaches this file — rustc never compiles it",
@@ -1165,11 +1122,7 @@ mod tests {
     #[test]
     fn a_declaration_a_file_nothing_reaches_makes_is_not_reported_over_the_orphan_itself() {
         assert_eq!(
-            rendered(&[
-                ("Cargo.toml", ""),
-                ("src/lib.rs", ""),
-                ("src/orphan.rs", "mod also_missing;\n"),
-            ]),
+            rendered(&[("src/lib.rs", ""), ("src/orphan.rs", "mod also_missing;\n")]),
             ["src/orphan.rs: no `mod` declaration reaches this file — rustc never compiles it"]
         );
     }
@@ -1179,7 +1132,6 @@ mod tests {
     fn a_file_the_walk_reaches_twice_does_not_stop_it_reaching_the_rest() {
         assert_eq!(
             rendered(&[
-                ("Cargo.toml", ""),
                 ("src/lib.rs", "mod cli;\n"),
                 ("src/main.rs", "mod cli;\n"),
                 ("src/cli.rs", "mod deep;\n"),
@@ -1217,17 +1169,11 @@ mod tests {
 
     #[test]
     fn a_target_outside_src_that_cannot_be_parsed_does_not_take_the_gate_down() {
-        let corpus = tree(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", "mod parser;\n"),
-            ("examples/weird.rs", "fn f( {\n"),
-        ]);
         assert_eq!(
-            faults(&corpus)
-                .unwrap()
-                .iter()
-                .map(Finding::render)
-                .collect::<Vec<_>>(),
+            rendered(&[
+                ("src/lib.rs", "mod parser;\n"),
+                ("examples/weird.rs", "fn f( {\n")
+            ]),
             ["src/lib.rs:1: parser: names no file — looked for src/parser.rs or src/parser/mod.rs"]
         );
     }
@@ -1244,51 +1190,59 @@ mod tests {
     fn a_finding_names_the_declared_module_so_a_reader_can_search_for_it() {
         let tree = tree(&[("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")]);
         let found = faults(&tree).unwrap();
-        assert_eq!(found[0].item.as_deref(), Some("parser"));
-        assert_eq!(found[0].line, Some(1));
+        assert_eq!(found.first().unwrap().item.as_deref(), Some("parser"));
+        assert_eq!(found.first().unwrap().line, Some(1));
     }
 
-    fn ctx_of(files: &[(&str, &str)]) -> crate::testdir::Held {
-        crate::testdir::Held::tree("gate-modcheck", files)
+    /// What the gate finds in a scratch tree of `files`; it must run.
+    fn inspected(files: &[(&str, &str)]) -> Inspection {
+        inspect(&crate::testdir::Held::tree("gate-modcheck", files)).unwrap()
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn modcheck_reads_a_real_tree_and_reports_paths_relative_to_its_root() {
-        let ctx = ctx_of(&[("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")]);
-        let inspection = inspect(&ctx).unwrap();
+        let inspection = inspected(&[("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")]);
         assert_eq!(inspection.debt, Vec::new());
-        assert_eq!(inspection.blockers[0].file, "src/lib.rs");
-        assert_eq!(inspection.blockers[0].item.as_deref(), Some("parser"));
+        let first = inspection.blockers.first().unwrap();
+        assert_eq!(first.file, "src/lib.rs");
+        assert_eq!(first.item.as_deref(), Some("parser"));
     }
 
+    /// Every module resolves, and the modules of a fixture directory are not the crate's own.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_real_tree_whose_modules_all_resolve_passes() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", "mod parser;\n"),
-            ("src/parser.rs", "fn f() {}\n"),
-        ]);
-        assert_eq!(inspect(&ctx).unwrap(), Inspection::default());
+        let trees: [&[(&str, &str)]; 2] = [
+            &[
+                ("src/lib.rs", "mod parser;\n"),
+                ("src/parser.rs", "fn f() {}\n"),
+            ],
+            &[
+                ("src/lib.rs", "fn f() {}\n"),
+                ("src/evals/fixtures/before.rs", "mod nothing_here;\n"),
+            ],
+        ];
+        for files in trees {
+            let all = [&[("Cargo.toml", "")], files].concat();
+            assert_eq!(inspected(&all), Inspection::default());
+        }
     }
 
     /// cargo's output is also named `target`, and the walk once passed over this module's files.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_module_named_target_under_src_is_read_and_judged_like_any_other() {
-        let ctx = ctx_of(&[
+        let named: Vec<(String, Option<String>)> = inspected(&[
             ("Cargo.toml", ""),
             ("src/lib.rs", "mod route;\n"),
             ("src/route/mod.rs", "mod target;\n"),
             ("src/route/target/mod.rs", "mod gone;\n"),
-        ]);
-        let named: Vec<(String, Option<String>)> = inspect(&ctx)
-            .unwrap()
-            .blockers
-            .into_iter()
-            .map(|found| (found.file, found.item))
-            .collect();
+        ])
+        .blockers
+        .into_iter()
+        .map(|found| (found.file, found.item))
+        .collect();
         let gone = (
             "src/route/target/mod.rs".to_string(),
             Some("gone".to_string()),
@@ -1297,22 +1251,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_fixture_directory_under_src_is_not_judged_as_the_crates_own_modules() {
-        let ctx = ctx_of(&[
-            ("Cargo.toml", ""),
-            ("src/lib.rs", "fn f() {}\n"),
-            ("src/evals/fixtures/before.rs", "mod nothing_here;\n"),
-        ]);
-        assert_eq!(inspect(&ctx).unwrap(), Inspection::default());
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "Miri did not end this test in 19 minutes")]
     fn chocks_own_tree_resolves_in_both_directions() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let found = faults(&Tree(read(root).unwrap())).unwrap();
-        let rendered: Vec<String> = found.iter().map(Finding::render).collect();
+        let rendered = Finding::rendered(&found);
         assert_eq!(rendered, Vec::<String>::new());
     }
 }

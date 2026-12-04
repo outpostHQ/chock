@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{Kind, holders};
+use super::{Kind, holders, succeeds};
 use crate::exec;
 
 /// `core.hooksPath`, or `None` where it is unset or git could not answer.
@@ -99,17 +99,15 @@ pub(super) fn read_git_hook_declarations(out: &exec::Output) -> Result<Vec<GitHo
         };
         let (name, field) = rest.rsplit_once('.').ok_or("unreadable Git hook key")?;
         let name = format!("chock-{name}");
-        let at = hooks
-            .iter()
-            .position(|hook| hook.name == name)
-            .unwrap_or_else(|| {
-                hooks.push(GitHook {
-                    name,
-                    ..GitHook::default()
-                });
-                hooks.len() - 1
+        let known = hooks.iter().position(|hook| hook.name == name);
+        if known.is_none() {
+            hooks.push(GitHook {
+                name,
+                ..GitHook::default()
             });
-        let hook = &mut hooks[at];
+        }
+        let at = known.unwrap_or(hooks.len().saturating_sub(1));
+        let hook = hooks.get_mut(at).ok_or("unreadable Git hook key")?;
         match field {
             "event" => hook.events.push(value.to_string()),
             "command" => hook.command = Some(value.to_string()),
@@ -154,22 +152,18 @@ pub fn declare_hook(root: &Path, name: &str, event: &str, command: &str) -> bool
     if !holders(root).contains(&Kind::Git) {
         return false;
     }
-    let keyed = |key: &str, value: &str| {
-        exec::run("git", &["config", key, value], root).is_ok_and(|out| out.success())
-    };
+    let keyed = |key: &str, value: &str| succeeds("git", &["config", key, value], root);
     keyed(&format!("hook.{name}.event"), event) && keyed(&format!("hook.{name}.command"), command)
 }
 
 /// Sets `core.hooksPath` to `dir` and says whether git took it; refuses off a git tree.
 pub fn point_hooks_at(root: &Path, dir: &str) -> bool {
-    holders(root).contains(&Kind::Git)
-        && exec::run("git", &["config", "core.hooksPath", dir], root).is_ok_and(|out| out.success())
+    holders(root).contains(&Kind::Git) && succeeds("git", &["config", "core.hooksPath", dir], root)
 }
 
 /// Unsets `core.hooksPath` only while it still names `dir`: a path somebody else chose is theirs.
 pub fn clear_hooks_path(root: &Path, dir: &str) -> bool {
     holders(root).contains(&Kind::Git)
         && hooks_path(root).as_deref() == Some(dir)
-        && exec::run("git", &["config", "--unset", "core.hooksPath"], root)
-            .is_ok_and(|out| out.success())
+        && succeeds("git", &["config", "--unset", "core.hooksPath"], root)
 }

@@ -67,8 +67,8 @@ fn split(key: &str) -> Option<(&str, &'static str, &str)> {
         if let Some(stem) = key.strip_suffix(suffix) {
             return Some((stem, suffix, ""));
         }
-        let at = key.find(&format!("{suffix}_"))?;
-        Some((&key[..at], suffix, &key[at + suffix.len() + 1..]))
+        let (stem, platform) = key.split_once(&format!("{suffix}_"))?;
+        Some((stem, suffix, platform))
     })
 }
 
@@ -77,17 +77,16 @@ fn split(key: &str) -> Option<(&str, &'static str, &str)> {
 fn expanded(value: &str, set: &BTreeMap<&str, String>) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = value;
-    while let Some(at) = rest.find("${") {
-        let Some(end) = rest[at..].find('}') else {
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, tail)) = after.split_once('}') else {
             break;
         };
-        let name = &rest[at + 2..at + end];
         let Some(said) = set.get(name) else {
             return Err(name.to_string());
         };
-        out.push_str(&rest[..at]);
+        out.push_str(before);
         out.push_str(said);
-        rest = &rest[at + end + 1..];
+        rest = tail;
     }
     out.push_str(rest);
     Ok(out)
@@ -102,12 +101,12 @@ pub fn parse(text: &str) -> Result<Vec<Download>, ParseError> {
     let mut setups: BTreeMap<String, String> = BTreeMap::new();
     let mut files: BTreeMap<String, BTreeMap<String, File>> = BTreeMap::new();
     let mut set: BTreeMap<&str, String> = BTreeMap::new();
-    for (i, raw) in text.lines().enumerate() {
-        let Some((key, value)) = pins::assignment(raw, i + 1)? else {
+    for (line, raw) in (1..).zip(text.lines()) {
+        let Some((key, value)) = pins::assignment(raw, line)? else {
             continue;
         };
         let value = expanded(value, &set).map_err(|name| ParseError::Refused {
-            line: i + 1,
+            line,
             key: key.to_string(),
             why: format!("uses ${{{name}}}, which no earlier line of the file sets"),
         })?;
@@ -224,7 +223,10 @@ impl Download {
             "" => format!("{}{suffix}", self.stem),
             platform => format!("{}{suffix}_{platform}", self.stem),
         };
-        let url = file.url.clone().ok_or_else(|| unset_url(&key(URL)))?;
+        let url = file
+            .url
+            .clone()
+            .ok_or_else(|| unset_url_in(super::init::PIN_FILE, &key(URL)))?;
         let sha256 = file
             .sha256
             .clone()
@@ -263,7 +265,8 @@ impl Download {
                 }
             })
             .collect();
-        home.join(format!("{}-{want}-{}", self.name, &sha256[..12]))
+        let short = sha256.get(..12).unwrap_or(sha256);
+        home.join(format!("{}-{want}-{short}", self.name))
     }
 }
 
@@ -294,13 +297,8 @@ pub fn fetched(dir: &Path, sha256: &str) -> bool {
     std::fs::read_to_string(dir.join(STAMP)).is_ok_and(|stamp| stamp.trim() == sha256)
 }
 
-/// A missing URL key, with the line chock's own pin file holds for it, where it holds one.
-fn unset_url(key: &str) -> String {
-    unset_url_in(super::init::PIN_FILE, key)
-}
-
-/// `unset_url`, against `pin_file` instead of chock's own shipped one; kept separate so a test
-/// can check the "chock ships a line for this key" branch without a real shipped URL pin.
+/// A missing URL key, with the line `pin_file`, most often chock's own, holds for it where it
+/// holds one; a test passes its own file, since chock ships no URL pin.
 fn unset_url_in(pin_file: &str, key: &str) -> String {
     let shipped = pin_file
         .lines()
@@ -355,9 +353,9 @@ pub fn version(root: &Path, stem: &str) -> Option<String> {
 /// `wanted` is a file name, or one with a `*` for any text, such as `example-tool*.jar`.
 fn matches(name: &str, wanted: &str) -> bool {
     match wanted.split_once('*') {
-        Some((head, tail)) => {
-            name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail)
-        }
+        Some((head, tail)) => name
+            .strip_prefix(head)
+            .is_some_and(|rest| rest.ends_with(tail)),
         None => name == wanted,
     }
 }
@@ -382,9 +380,8 @@ fn find(dir: &Path, wanted: &str, depth: u32) -> Option<PathBuf> {
     let mut deeper = entries
         .iter()
         .filter(|path| crate::project::descends_into(path));
-    (depth > 0)
-        .then(|| deeper.find_map(|path| find(path, wanted, depth - 1)))
-        .flatten()
+    let less = depth.checked_sub(1)?;
+    deeper.find_map(|path| find(path, wanted, less))
 }
 
 /// Fetches one pin's file for this machine with curl, checks its hash, and unpacks it. The line it
@@ -487,6 +484,11 @@ mod tests {
 
     const SHA: &str = "b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4";
 
+    /// The first pin `text` declares.
+    fn first(text: &str) -> Download {
+        parse(text).unwrap().into_iter().next().unwrap()
+    }
+
     #[test]
     fn a_missing_url_names_the_line_chock_ships_when_chock_pins_that_key_itself() {
         assert_eq!(
@@ -508,7 +510,7 @@ mod tests {
         let downloads = parse(&text).unwrap();
         let names: Vec<&str> = downloads.iter().map(|pin| pin.name.as_str()).collect();
         assert_eq!(names, ["example-tool"]);
-        let chosen = downloads[0].chosen("linux", "x86_64").unwrap().unwrap();
+        let chosen = first(&text).chosen("linux", "x86_64").unwrap().unwrap();
         assert_eq!(chosen.url, "https://x/example-tool-0.62.4.tgz");
         let crates = pins::parse(&text).unwrap();
         let crates: Vec<String> = crates.into_iter().map(|pin| pin.crate_name).collect();
@@ -524,7 +526,7 @@ mod tests {
         let text = format!(
             "V_VERSION=1\nV_URL_x86_linux=https://l\nV_SHA256_x86_linux={SHA}\nV_URL_arm64_macos=https://m\nV_SHA256_arm64_macos={SHA}\n"
         );
-        let pin = &parse(&text).unwrap()[0];
+        let pin = &first(&text);
         let url = |os, arch| pin.chosen(os, arch).unwrap().map(|file| file.url);
         assert_eq!(url("linux", "x86_64").as_deref(), Some("https://l"));
         assert_eq!(url("macos", "aarch64").as_deref(), Some("https://m"));
@@ -545,11 +547,7 @@ mod tests {
         let text = format!(
             "E_VERSION=2.1\nE_URL_linux=\"https://x/v${{E_VERSION}}/e-${{E_VERSION}}.zip\"\nE_SHA256_linux={SHA}\n"
         );
-        let url = parse(&text).unwrap()[0]
-            .chosen("linux", "x86_64")
-            .unwrap()
-            .unwrap()
-            .url;
+        let url = first(&text).chosen("linux", "x86_64").unwrap().unwrap().url;
         assert_eq!(url, "https://x/v2.1/e-2.1.zip");
         let unset = parse("E_URL=https://x/${E_VERSION}\nE_VERSION=2.1\n").unwrap_err();
         assert_eq!(
@@ -563,7 +561,7 @@ mod tests {
 
     #[test]
     fn an_unclaimed_pin_with_no_url_is_dropped_a_plain_url_and_a_short_hash_are_each_named() {
-        let pin = |extra: &str| parse(&format!("T_VERSION=1\n{extra}")).unwrap()[0].here();
+        let pin = |extra: &str| first(&format!("T_VERSION=1\n{extra}")).here();
         assert_eq!(
             parse(&format!("T_VERSION=1\nT_SHA256={SHA}\n")).unwrap(),
             Vec::<Download>::new()
@@ -603,7 +601,7 @@ mod tests {
             "EXAMPLE_TOOL_VERSION=1.8.0-20261015.1\nEXAMPLE_TOOL_URL=https://x/t.jar\n\
              EXAMPLE_TOOL_SHA256={SHA}\n"
         );
-        let pin = &parse(&text).unwrap()[0];
+        let pin = &first(&text);
         let home = crate::testdir::make("downloads-dir");
         let dir = pin.dir(&home, SHA);
         assert_eq!(
@@ -630,18 +628,18 @@ mod tests {
              T_VERSION=1\nT_URL_linux=https://x/${{T\nT_SHA256_linux={SHA}\nT_URL_x86_64_linux=https://y\n\
              T_SHA256_x86_64_linux={SHA}\n"
         );
-        let pins = parse(&text).unwrap();
-        assert_eq!(pins[0].setup.as_deref(), Some("sh -c true"));
-        let missing = pins[0].chosen("linux", "x86_64").unwrap_err();
+        let [tool, other]: [_; 2] = parse(&text).unwrap().try_into().unwrap();
+        assert_eq!(tool.setup.as_deref(), Some("sh -c true"));
+        let missing = tool.chosen("linux", "x86_64").unwrap_err();
         assert_eq!(missing, "EXAMPLE_TOOL_URL_linux is missing");
-        let dir = pins[0].dir(Path::new("t"), SHA);
+        let dir = tool.dir(Path::new("t"), SHA);
         assert_eq!(dir.file_name().unwrap(), "example-tool-1-a-b781b53bba32");
-        let both = pins[1].chosen("linux", "x86_64").unwrap_err();
+        let both = other.chosen("linux", "x86_64").unwrap_err();
         assert_eq!(
             both,
             "linux, x86_64_linux all name linux on x86_64; keep one"
         );
-        let open = pins[1].chosen("linux", "aarch64").unwrap().unwrap();
+        let open = other.chosen("linux", "aarch64").unwrap().unwrap();
         assert_eq!(open.url, "https://x/${T");
     }
 
@@ -670,22 +668,22 @@ mod tests {
     fn a_gate_finds_its_file_only_in_a_fetched_download_of_its_own_pin() {
         let root = crate::testdir::make("downloads-located");
         let home = root.join("tools");
-        let at = |stem: &str, wanted: &str| located(&root, Some(&home), stem, wanted);
+        let locate = |stem: &str, wanted: &str| located(&root, Some(&home), stem, wanted);
         assert_eq!(
-            at("EXAMPLE_TOOL", "t.jar").unwrap_err(),
+            locate("EXAMPLE_TOOL", "t.jar").unwrap_err(),
             format!("`example-tool`{NOT_PINNED}")
         );
         assert_eq!(version(&root, "EXAMPLE_TOOL"), None);
         let pin = crate::testdir::fetched(&root, "EXAMPLE_TOOL", "t.jar");
         let other = format!("E_VERSION=2\nE_URL_{OTHER}=https://x\nE_SHA256_{OTHER}={SHA}\n");
         std::fs::write(root.join(crate::project::PIN_FILE), format!("{pin}{other}")).unwrap();
-        let dir = parse(&pin).unwrap()[0].dir(&home, SHA);
-        assert_eq!(at("EXAMPLE_TOOL", "t*.jar").unwrap(), dir.join("t.jar"));
+        let dir = first(&pin).dir(&home, SHA);
+        assert_eq!(locate("EXAMPLE_TOOL", "t*.jar").unwrap(), dir.join("t.jar"));
         let pinned = |stem: &str| version(&root, stem);
         assert_eq!(pinned("EXAMPLE_TOOL").as_deref(), Some("1"));
         assert_eq!((pinned("E").as_deref(), pinned("F")), (Some("2"), None));
         let none = format!("{} holds no x.jar", dir.display());
-        assert_eq!(at("EXAMPLE_TOOL", "x.jar").unwrap_err(), none);
+        assert_eq!(locate("EXAMPLE_TOOL", "x.jar").unwrap_err(), none);
         let homeless = located(&root, None, "EXAMPLE_TOOL", "t.jar").unwrap_err();
         assert_eq!(
             homeless,
@@ -693,12 +691,13 @@ mod tests {
         );
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
         let elsewhere = format!("the E pin has no file for {os} on {arch}{NO_FILE}");
-        assert_eq!(at("E", "e").unwrap_err(), elsewhere);
+        assert_eq!(locate("E", "e").unwrap_err(), elsewhere);
         std::fs::remove_file(dir.join(STAMP)).unwrap();
         let missing = crate::gates::fixes::not_fetched("example-tool");
-        assert_eq!(at("EXAMPLE_TOOL", "t.jar").unwrap_err(), missing);
+        assert_eq!(locate("EXAMPLE_TOOL", "t.jar").unwrap_err(), missing);
         std::fs::write(root.join(crate::project::PIN_FILE), "E_URL=${NOPE}\n").unwrap();
-        assert!(at("E", "e").unwrap_err().starts_with("tool-versions.env: "));
+        let unread = locate("E", "e").unwrap_err();
+        assert!(unread.starts_with("tool-versions.env: "));
     }
 
     /// A curl that writes `abc`, but fails on a URL with `bad` in it; a tar that unpacks a file
@@ -767,9 +766,9 @@ esac
         let root = crate::testdir::make("downloads-refused");
         let tools = crate::testdir::faked(&root, FAKE);
         let home = root.join("tools");
-        let fetched = |text: String| fetch(&parse(&text).unwrap()[0], &home, &tools);
+        let fetched = |text: String| fetch(&first(&text), &home, &tools);
         let pin = |url: &str, sha: &str| format!("P_VERSION=1\nP_URL={url}\nP_SHA256={sha}\n");
-        let part = parse(&pin("https://x", ABC)).unwrap()[0].dir(&home, ABC);
+        let part = first(&pin("https://x", ABC)).dir(&home, ABC);
         let part = part.with_added_extension("part");
         let unpacked = fetched(pin("https://x/broken.tgz", ABC)).unwrap_err();
         let archive = part.join("broken.tgz");

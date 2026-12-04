@@ -9,28 +9,29 @@ use crate::gates::metrics::prodlines::for_each_source;
 use crate::gates::rules::Pattern;
 use crate::project::config::Paired;
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// The `calls` gate: calls that the project lists as a pair, out of order or alone.
-pub const GATE: Gate = Gate {
-    name: "calls",
-    about: "a function makes a call listed under `calls` without the call it must come after or with",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("calls-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "calls",
+    Group::OptIn,
+    Kind::Debt {
         inspect,
         unit: "unpaired call(s)",
     },
-};
+    "a function makes a call listed under `calls` without the call it must come after or with",
+)
+.reading(Reads::tree("calls-v1"));
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let rules = rules(&ctx.calls)?;
     let mut debt = Vec::new();
     for (shown, broken) in for_each_source(ctx, &|src| broken(src, &rules))? {
         for (function, rules_broken) in broken {
-            let found = |(index, line)| finding(&shown, &ctx.calls[index], &function, line);
-            debt.extend(rules_broken.into_iter().map(found));
+            let found =
+                |(index, line)| Some(finding(&shown, ctx.calls.get(index)?, &function, line));
+            debt.extend(rules_broken.into_iter().filter_map(found));
         }
     }
     Ok(Inspection::debt(debt))
@@ -46,12 +47,7 @@ struct Rule {
 
 /// Each entry as a rule. An entry with no call, nothing to pair it with, or no reason is refused.
 fn rules(calls: &[Paired]) -> Result<Vec<Rule>, String> {
-    if calls.is_empty() {
-        return Err(format!(
-            "no call is listed under `calls` in {}",
-            crate::project::config::FILE
-        ));
-    }
+    crate::gates::listed(calls, "call", "calls")?;
     calls
         .iter()
         .map(|entry| {

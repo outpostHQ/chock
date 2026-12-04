@@ -20,7 +20,7 @@ pub const FILE: &str = ".chock/verdicts";
 pub const OLDER: &str = ".chock/verdicts.json";
 
 /// What a gate's verdict depends on beyond chock's own code; a gate without one is never recalled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is one input a gate declares, and gates outside `run` build this struct"
@@ -44,6 +44,9 @@ pub struct Reads {
     /// Whether the answer comes from running the project's tests, which may read any environment
     /// variable. No key can name those, so such a gate keeps its passes and judges a failure again.
     pub tests: bool,
+    /// The only files the gate reads, by their path from the root, where it names them: the tree's
+    /// part of the key is then those files alone. `None` for a gate that may read any file.
+    pub files: Option<fn(&Path) -> bool>,
 }
 
 impl Reads {
@@ -57,6 +60,7 @@ impl Reads {
         change_set: false,
         commits: false,
         tests: false,
+        files: None,
     };
 
     /// A gate's answer depends on the tree and these tools only: no runner, coverage or change set.
@@ -66,6 +70,18 @@ impl Reads {
             tools,
             ..Self::TREE
         }
+    }
+
+    /// The tree alone, read by the reader `version` names.
+    #[must_use]
+    pub const fn tree(version: &'static str) -> Self {
+        Self::tree_and(&[]).versioned(version)
+    }
+
+    /// The tree and cargo, read by the reader `version` names.
+    #[must_use]
+    pub const fn cargo(version: &'static str) -> Self {
+        Self::tree_and(&["cargo"]).versioned(version)
     }
 
     /// The tree, these tools, and whatever the project says its own runner calls.
@@ -101,6 +117,15 @@ impl Reads {
     #[must_use]
     pub const fn versioned(self, reader: &'static str) -> Self {
         Self { reader, ..self }
+    }
+
+    /// The same inputs, with the tree cut to the files `keep` takes.
+    #[must_use]
+    pub const fn only(self, keep: fn(&Path) -> bool) -> Self {
+        Self {
+            files: Some(keep),
+            ..self
+        }
     }
 
     /// The same inputs, and the files the change touched.
@@ -200,7 +225,7 @@ pub fn key(reads: Reads, gate: &str, held: &Held<'_>) -> Option<String> {
         .ok()
         .hash(&mut hasher);
     if reads.tree {
-        tree(held.root, held.listed)?.hash(&mut hasher);
+        tree(held.root, held.listed, reads.files)?.hash(&mut hasher);
     }
     if reads.commits {
         (held.tips)()?.hash(&mut hasher);
@@ -235,12 +260,15 @@ fn judged_by(config: &str) -> Option<String> {
     Some(serde_json::Value::Object(held).to_string())
 }
 
-/// A digest of every file the run's walk sees, by path and content, or `None` if one is unreadable.
+/// A digest of every file the run's walk sees, or of those `files` takes, by path and content, or
+/// `None` if one is unreadable.
 fn tree(
     root: &Path,
     listed: &std::sync::OnceLock<Result<crate::project::Listing, String>>,
+    files: Option<fn(&Path) -> bool>,
 ) -> Option<u64> {
-    crate::project::listed_once(listed, root)?.digest()
+    let listing = crate::project::listed_once(listed, root)?;
+    files.map_or_else(|| listing.digest(), |keep| listing.digest_of(&keep))
 }
 
 /// The verdict kept for this gate under this exact key, if there is one.
@@ -614,12 +642,12 @@ fn key_of(gate: &Gate, ctx: &Ctx, held: &Held<'_>) -> Option<String> {
     super::with_change_set(gate, ctx, key)
 }
 
-/// The verdict this clone kept under the key, else the pass a commit carries under the key another
-/// clone gives it, which this clone then keeps too.
+/// The verdict this clone kept, else the pass a commit carries under the shared key, kept here too.
 pub(super) fn recalled(gate: &Gate, ctx: &Ctx, keys: &VerdictKeys) -> Option<GateReport> {
-    let local = recall(&ctx.root, gate.name, &keys.here);
-    local.or_else(|| {
-        let mut carried = committed::recall(&ctx.root, gate.name, keys.shared.as_deref()?)?;
+    recall(&ctx.root, gate.name, &keys.here).or_else(|| {
+        let shared = keys.shared.as_deref()?;
+        let held = std::fs::read_to_string(ctx.root.join(committed::FILE)).ok()?;
+        let mut carried = committed::recall(&held, gate.name, shared)?;
         carried.shared_key.clone_from(&keys.shared);
         keep(&ctx.root, gate.name, &keys.here, &carried);
         Some(carried)
@@ -719,22 +747,23 @@ mod tests {
             assert_eq!(plain.reader, "");
             let versioned = plain.versioned("features-v1");
             assert_eq!(versioned.reader, "features-v1");
-            assert_eq!(
+            let same = |one: Reads, other: Reads| format!("{one:?}") == format!("{other:?}");
+            assert!(same(
                 Reads {
                     reader: "",
                     ..versioned
                 },
                 plain
-            );
+            ));
             let narrowed = plain.and_change_set();
             assert!(narrowed.change_set && !plain.change_set);
-            assert_eq!(
+            assert!(same(
                 Reads {
                     change_set: false,
                     ..narrowed
                 },
                 plain
-            );
+            ));
         }
     }
 
@@ -935,7 +964,7 @@ mod tests {
         let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
         let reads = Reads::tree_and(&["cargo"]);
         let listed = Listed::new();
-        let at = |version: &'static str, chock: &str| {
+        let built = |version: &'static str, chock: &str| {
             let said = move |_: &str| Some(version.to_string());
             let run = Held {
                 version_of: &said,
@@ -944,10 +973,10 @@ mod tests {
             };
             key(reads, "probe", &run)
         };
-        let one = at("cargo 1.90.0", "chock 1.0.0\n90 1");
+        let one = built("cargo 1.90.0", "chock 1.0.0\n90 1");
         assert!(one.is_some());
-        assert_ne!(one, at("cargo 1.91.0", "chock 1.0.0\n90 1"));
-        assert_ne!(one, at("cargo 1.90.0", "chock 1.0.0\n90 2"));
+        assert_ne!(one, built("cargo 1.91.0", "chock 1.0.0\n90 1"));
+        assert_ne!(one, built("cargo 1.90.0", "chock 1.0.0\n90 2"));
     }
 
     #[test]
@@ -986,41 +1015,49 @@ mod tests {
         );
     }
 
+    /// A gate reading the runner, or the coverage command, has no key until its tools are named; a
+    /// project's own command names none. A gate that runs no coverage keys without them.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_reading_the_runner_has_no_key_until_its_tools_are_named() {
         let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
-        let reads = Reads::tree_runner_and(&["cargo"]);
         let listed = Listed::new();
-        let keyed = |tools: &[String]| {
-            let run = Held {
-                runner_tools: tools,
-                ..held(&dir, &listed)
+        let keyed = |coverage: bool, tools: &[String]| {
+            let base = held(&dir, &listed);
+            let (reads, run) = if coverage {
+                let reads = Reads::tree_and(&["cargo"]).and_coverage();
+                (
+                    reads,
+                    Held {
+                        coverage_tools: tools,
+                        ..base
+                    },
+                )
+            } else {
+                (
+                    Reads::tree_runner_and(&["cargo"]),
+                    Held {
+                        runner_tools: tools,
+                        ..base
+                    },
+                )
             };
             key(reads, "probe", &run)
         };
-        assert_eq!(keyed(&[]), None, "nothing named, so nothing to key on");
-        let named = keyed(&["kani".to_string()]).unwrap();
-        assert_ne!(keyed(&["clippy-driver".to_string()]).unwrap(), named);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_reading_the_coverage_command_has_no_key_until_its_tools_are_known() {
-        let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
-        let reads = Reads::tree_and(&["cargo"]).and_coverage();
-        let listed = Listed::new();
-        let keyed = |tools: &[String]| {
-            let run = Held {
-                coverage_tools: tools,
-                ..held(&dir, &listed)
-            };
-            key(reads, "probe", &run)
-        };
-        assert_eq!(keyed(&[]), None, "a project's own command names no tool");
-        let named = keyed(&["cargo-llvm-cov".to_string()]).unwrap();
-        assert_ne!(keyed(&["cargo-tarpaulin".to_string()]).unwrap(), named);
-        // A gate that runs no coverage command keys without them, and not as one that does.
+        let named = [
+            ("kani", "clippy-driver"),
+            ("cargo-llvm-cov", "cargo-tarpaulin"),
+        ];
+        for (coverage, (first, other)) in [false, true].into_iter().zip(named) {
+            assert_eq!(
+                keyed(coverage, &[]),
+                None,
+                "nothing named, so nothing to key on"
+            );
+            let first = keyed(coverage, &[first.to_string()]).unwrap();
+            assert_ne!(keyed(coverage, &[other.to_string()]).unwrap(), first);
+        }
+        let named = keyed(true, &["cargo-llvm-cov".to_string()]).unwrap();
         let plain = key(Reads::tree_and(&["cargo"]), "probe", &held(&dir, &listed));
         assert!(plain.is_some_and(|plain| plain != named));
     }
@@ -1095,9 +1132,7 @@ mod tests {
             ..Reads::tree_and(&[])
         };
         let with = |config: &str| {
-            let at = dir.join(crate::project::config::FILE);
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(at, config).unwrap();
+            crate::testdir::scratch::put(&dir, crate::project::config::FILE, config);
             key(apart, "probe", &held(&dir, &Listed::new())).unwrap()
         };
         let first = with(r#"{"enabled":["slop"],"strict":["slop"]}"#);
@@ -1115,10 +1150,13 @@ mod tests {
         assert_eq!(judged_by("not json"), None);
     }
 
+    /// A record that cannot be read recalls nothing and does not stop the run.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_verdict_is_recalled_only_under_the_key_it_was_kept_with() {
-        let dir = crate::testdir::tree("verdicts", &[]);
+        let unread = format!("{FILE}/probe.json");
+        let dir = crate::testdir::tree("verdicts", &[(&unread, "{ not json")]);
+        assert_eq!(recall(&dir, "probe", "abc"), None);
         keep(&dir, "probe", "abc", &passed());
         assert_eq!(
             recall(&dir, "probe", "abc").map(|r| r.verdict),
@@ -1208,21 +1246,6 @@ mod tests {
                 .map(crate::run::report::Finding::render)
                 .collect::<Vec<_>>(),
             vec!["src/a.rs: too long"]
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_record_that_cannot_be_read_recalls_nothing_and_does_not_stop_the_run() {
-        let dir = crate::testdir::tree("verdicts", &[]);
-        let at = dir.join(FILE).join("probe.json");
-        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        std::fs::write(&at, "{ not json").unwrap();
-        assert_eq!(recall(&dir, "probe", "abc"), None);
-        keep(&dir, "probe", "abc", &passed());
-        assert_eq!(
-            recall(&dir, "probe", "abc").map(|r| r.verdict),
-            Some(Verdict::Pass)
         );
     }
 }

@@ -14,27 +14,25 @@ use crate::gates::metrics::prodlines;
 use crate::project;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Detail, Place};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 
 /// Counts clippy's code-shape lints, long string literals and long-lived short names, per lint.
-pub const GATE: Gate = Gate {
-    name: "codeslop",
-    about: "clippy's code-shape lints counted per lint — needless clones, pass-by-value, argument \
-            counts, complexity — with long string literals and long-lived short names; not comment \
-            length, which is `slop`",
-    group: Group::Quality,
-    builds: true,
-    reads: Some(
-        crate::run::verdicts::Reads::tree_and(&["cargo", "clippy-driver"]).versioned("codeslop-v1"),
-    ),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "codeslop",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
-        // Keys are lint names, and a lint with no hit has no key: one the baseline lacks is a
-        // first hit, which fails as any count the record lacks does.
+
         keys: Keys::Measures,
         unit: "findings",
     },
-};
+    "clippy's code-shape lints counted per lint — needless clones, pass-by-value, argument \
+     counts, complexity — with long string literals and long-lived short names; not comment \
+     length, which is `slop`",
+)
+.reading(Reads::tree_and(&["cargo", "clippy-driver"]).versioned("codeslop-v1"))
+.building();
 
 /// The lints this gate warns on. Not denied in `[lints.clippy]`, since the `lint` gate denies
 /// warnings and every existing hit would then block a push.
@@ -261,7 +259,7 @@ fn did_not_finish(stderr: &str) -> String {
     } else {
         named
     };
-    let tail = &lines[lines.len().saturating_sub(TAIL)..];
+    let tail = lines.rchunks(TAIL).next().unwrap_or_default();
     match tail.join("; ") {
         said if said.is_empty() => "cargo clippy did not finish and said nothing about why".into(),
         said => format!("cargo clippy did not finish, so nothing was measured: {said}"),
@@ -294,13 +292,37 @@ mod tests {
     }
 
     /// Captured from `cargo clippy --message-format=json` on a crate that clones a live binding.
-    const REAL_CLONE: &str = r#"{"reason":"compiler-message","package_id":"path+file:///tmp/f#0.1.0","manifest_path":"/tmp/f/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"f","src_path":"/tmp/f/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"message":{"rendered":"warning: redundant clone\n --> src/lib.rs:3:21\n  |\n3 |     let copy = owned.clone();\n  |                     ^^^^^^^^ help: remove this\n  |\nnote: this value is dropped without further use\n --> src/lib.rs:3:16\n  |\n3 |     let copy = owned.clone();\n  |                ^^^^^\n  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#redundant_clone\n  = note: requested on the command line with `-W clippy::redundant-clone`\n\n","$message_type":"diagnostic","children":[{"children":[],"code":null,"level":"note","message":"this value is dropped without further use","rendered":null,"spans":[{"byte_end":86,"byte_start":81,"column_end":21,"column_start":16,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":21,"highlight_start":16,"text":"    let copy = owned.clone();"}]}]},{"children":[],"code":null,"level":"help","message":"for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#redundant_clone","rendered":null,"spans":[]},{"children":[],"code":null,"level":"note","message":"requested on the command line with `-W clippy::redundant-clone`","rendered":null,"spans":[]},{"children":[],"code":null,"level":"help","message":"remove this","rendered":null,"spans":[{"byte_end":94,"byte_start":86,"column_end":29,"column_start":21,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":"","suggestion_applicability":"MachineApplicable","text":[{"highlight_end":29,"highlight_start":21,"text":"    let copy = owned.clone();"}]}]}],"level":"warning","message":"redundant clone","spans":[{"byte_end":94,"byte_start":86,"column_end":29,"column_start":21,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":29,"highlight_start":21,"text":"    let copy = owned.clone();"}]}],"code":{"code":"clippy::redundant_clone","explanation":null}}}"#;
+    const REAL_CLONE: &str = concat!(
+        r#"{"reason":"compiler-message","package_id":"path+file:///tmp/f#0.1.0","manifest_path":"/tmp/f/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"f","src_path":"/tmp/f/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"message":{"rendered":"warning: redundan"#,
+        r#"t clone\n --> src/lib.rs:3:21\n  |\n3 |     let copy = owned.clone();\n  |                     ^^^^^^^^ help: remove this\n  |\nnote: this value is dropped without further use\n --> src/lib.rs:3:16\n  |\n3 |     let copy = owned.clone();\n  |                ^^^^^\n  = help: for further inf"#,
+        r#"ormation visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#redundant_clone\n  = note: requested on the command line with `-W clippy::redundant-clone`\n\n","$message_type":"diagnostic","children":[{"children":[],"code":null,"level":"note","message":"this value is dropped "#,
+        r#"without further use","rendered":null,"spans":[{"byte_end":86,"byte_start":81,"column_end":21,"column_start":16,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlig"#,
+        r#"ht_end":21,"highlight_start":16,"text":"    let copy = owned.clone();"}]}]},{"children":[],"code":null,"level":"help","message":"for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#redundant_clone","rendered":null,"spans":[]},{"children":[],"code":n"#,
+        r#"ull,"level":"note","message":"requested on the command line with `-W clippy::redundant-clone`","rendered":null,"spans":[]},{"children":[],"code":null,"level":"help","message":"remove this","rendered":null,"spans":[{"byte_end":94,"byte_start":86,"column_end":29,"column_start":21,"expansion""#,
+        r#":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":"","suggestion_applicability":"MachineApplicable","text":[{"highlight_end":29,"highlight_start":21,"text":"    let copy = owned.clone();"}]}]}],"level":"warning","message":"red"#,
+        r#"undant clone","spans":[{"byte_end":94,"byte_start":86,"column_end":29,"column_start":21,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":29,"highlight_s"#,
+        r#"tart":21,"text":"    let copy = owned.clone();"}]}],"code":{"code":"clippy::redundant_clone","explanation":null}}}"#,
+    );
 
     /// The same run's second diagnostic, whose first span is not the primary one.
-    const REAL_LET_AND_RETURN: &str = r#"{"reason":"compiler-message","package_id":"path+file:///tmp/f#0.1.0","manifest_path":"/tmp/f/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"f","src_path":"/tmp/f/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"message":{"rendered":"warning: returning the result of a `let` binding from a block\n --> src/lib.rs:4:5\n  |\n3 |     let copy = owned.clone();\n  |     ------------------------- unnecessary `let` binding\n4 |     copy\n  |     ^^^^\n  |\n  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#let_and_return\n  = note: `#[warn(clippy::let_and_return)]` on by default\nhelp: return the expression directly\n  |\n3 ~     \n4 ~     owned.clone()\n  |\n\n","$message_type":"diagnostic","children":[{"children":[],"code":null,"level":"help","message":"for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#let_and_return","rendered":null,"spans":[]},{"children":[],"code":null,"level":"note","message":"`#[warn(clippy::let_and_return)]` on by default","rendered":null,"spans":[]},{"children":[],"code":null,"level":"help","message":"return the expression directly","rendered":null,"spans":[{"byte_end":95,"byte_start":70,"column_end":30,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":"","suggestion_applicability":"MachineApplicable","text":[{"highlight_end":30,"highlight_start":5,"text":"    let copy = owned.clone();"}]},{"byte_end":104,"byte_start":100,"column_end":9,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":4,"line_start":4,"suggested_replacement":"owned.clone()","suggestion_applicability":"MachineApplicable","text":[{"highlight_end":9,"highlight_start":5,"text":"    copy"}]}]}],"level":"warning","message":"returning the result of a `let` binding from a block","spans":[{"byte_end":95,"byte_start":70,"column_end":30,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":false,"label":"unnecessary `let` binding","line_end":3,"line_start":3,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":30,"highlight_start":5,"text":"    let copy = owned.clone();"}]},{"byte_end":104,"byte_start":100,"column_end":9,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":4,"line_start":4,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":9,"highlight_start":5,"text":"    copy"}]}],"code":{"code":"clippy::let_and_return","explanation":null}}}"#;
+    const REAL_LET_AND_RETURN: &str = concat!(
+        r#"{"reason":"compiler-message","package_id":"path+file:///tmp/f#0.1.0","manifest_path":"/tmp/f/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"f","src_path":"/tmp/f/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"message":{"rendered":"warning: returnin"#,
+        r#"g the result of a `let` binding from a block\n --> src/lib.rs:4:5\n  |\n3 |     let copy = owned.clone();\n  |     ------------------------- unnecessary `let` binding\n4 |     copy\n  |     ^^^^\n  |\n  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98"#,
+        r#".0/index.html#let_and_return\n  = note: `#[warn(clippy::let_and_return)]` on by default\nhelp: return the expression directly\n  |\n3 ~     \n4 ~     owned.clone()\n  |\n\n","$message_type":"diagnostic","children":[{"children":[],"code":null,"level":"help","message":"for further "#,
+        r#"information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#let_and_return","rendered":null,"spans":[]},{"children":[],"code":null,"level":"note","message":"`#[warn(clippy::let_and_return)]` on by default","rendered":null,"spans":[]},{"children":[],"code":null,"level":"help","me"#,
+        r#"ssage":"return the expression directly","rendered":null,"spans":[{"byte_end":95,"byte_start":70,"column_end":30,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":3,"line_start":3,"suggested_replacement":"","suggestion_applicability":"Machi"#,
+        r#"neApplicable","text":[{"highlight_end":30,"highlight_start":5,"text":"    let copy = owned.clone();"}]},{"byte_end":104,"byte_start":100,"column_end":9,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":4,"line_start":4,"suggested_replaceme"#,
+        r#"nt":"owned.clone()","suggestion_applicability":"MachineApplicable","text":[{"highlight_end":9,"highlight_start":5,"text":"    copy"}]}]}],"level":"warning","message":"returning the result of a `let` binding from a block","spans":[{"byte_end":95,"byte_start":70,"column_end":30,"column_start"#,
+        r#"":5,"expansion":null,"file_name":"src/lib.rs","is_primary":false,"label":"unnecessary `let` binding","line_end":3,"line_start":3,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":30,"highlight_start":5,"text":"    let copy = owned.clone();"}]},{"byte_end"#,
+        r#"":104,"byte_start":100,"column_end":9,"column_start":5,"expansion":null,"file_name":"src/lib.rs","is_primary":true,"label":null,"line_end":4,"line_start":4,"suggested_replacement":null,"suggestion_applicability":null,"text":[{"highlight_end":9,"highlight_start":5,"text":"    copy"}]}],"cod"#,
+        r#"e":{"code":"clippy::let_and_return","explanation":null}}}"#,
+    );
 
     /// The bookkeeping every run ends with, captured alongside the two diagnostics above.
-    const REAL_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/f#0.1.0","manifest_path":"/tmp/f/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"f","src_path":"/tmp/f/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["/tmp/f/target/debug/deps/libf-b540e639842940d5.rmeta"],"executable":null,"fresh":false}"#;
+    const REAL_ARTIFACT: &str = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/f#0.1.0","manifest_path":"/tmp/f/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"f","src_path":"/tmp/f/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":"#,
+        r#"2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["/tmp/f/target/debug/deps/libf-b540e639842940d5.rmeta"],"executable":null,"fresh":false}"#,
+    );
 
     const REAL_FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
 
@@ -319,15 +341,16 @@ mod tests {
         });
         found.push(at("clippy::d", "src/d.rs", 7));
         let details = placed(&found, &[]);
-        let lines: Vec<u32> = details["clippy::a"].places.iter().map(|p| p.line).collect();
+        let first = details.get("clippy::a").unwrap();
+        let lines: Vec<u32> = first.places.iter().map(|p| p.line).collect();
         assert_eq!(lines, (1..=22).collect::<Vec<_>>());
         assert_eq!(
-            details["clippy::b"].places,
+            details.get("clippy::b").unwrap().places,
             [Place::at("hit", "src/b.rs", 4)]
         );
         assert!(!details.contains_key("clippy::c"));
         assert_eq!(
-            details["clippy::d"].places,
+            details.get("clippy::d").unwrap().places,
             [Place::at("hit", "src/d.rs", 7)]
         );
         let measured = from_run(&ran(0, &real_run(), "")).unwrap();
@@ -346,7 +369,7 @@ mod tests {
             at("clippy::a", "src/z.rs", 2),
         ];
         let touched = ["src/new.rs".to_string(), "src/z.rs".to_string()];
-        let places = &placed(&found, &touched)["clippy::a"].places;
+        let places = &placed(&found, &touched).remove("clippy::a").unwrap().places;
         let said: Vec<(&str, u32)> = places.iter().map(|p| (p.file.as_str(), p.line)).collect();
         assert_eq!(
             said,
@@ -454,7 +477,7 @@ mod tests {
         let double_dash = asked.iter().position(|arg| *arg == "--").unwrap();
         let features = asked.iter().position(|arg| *arg == "--features").unwrap();
         assert!(features < double_dash, "{asked:?}");
-        assert_eq!(asked[features + 1], "testkit");
+        assert_eq!(asked.iter().skip(features).nth(1), Some(&"testkit"));
     }
 
     #[test]
@@ -534,54 +557,27 @@ mod tests {
         );
     }
 
+    /// The same lint at the same place counts once however many targets report it; on two lines of
+    /// one file, or at one line number of two files, it counts twice.
     #[test]
     fn the_same_lint_at_the_same_place_counts_once_however_many_targets_report_it() {
-        let one = diagnostic(
-            &lint("clippy::redundant_clone"),
-            &[span("src/a.rs", 7, Role::Primary)],
-        );
-        assert_eq!(
-            hits(&format!("{one}\n{one}\n{one}\n")),
-            vec![at("clippy::redundant_clone", "src/a.rs", 7)]
-        );
-    }
-
-    #[test]
-    fn the_same_lint_on_two_lines_of_one_file_counts_twice() {
-        let first = diagnostic(
-            &lint("clippy::redundant_clone"),
-            &[span("src/a.rs", 7, Role::Primary)],
-        );
-        let second = diagnostic(
-            &lint("clippy::redundant_clone"),
-            &[span("src/a.rs", 9, Role::Primary)],
-        );
-        assert_eq!(
-            hits(&format!("{first}\n{second}\n")),
-            vec![
-                at("clippy::redundant_clone", "src/a.rs", 7),
-                at("clippy::redundant_clone", "src/a.rs", 9),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_same_lint_and_line_number_in_two_files_counts_twice() {
-        let first = diagnostic(
-            &lint("clippy::type_complexity"),
-            &[span("src/a.rs", 7, Role::Primary)],
-        );
-        let second = diagnostic(
-            &lint("clippy::type_complexity"),
-            &[span("src/b.rs", 7, Role::Primary)],
-        );
-        assert_eq!(
-            hits(&format!("{first}\n{second}\n")),
-            vec![
-                at("clippy::type_complexity", "src/a.rs", 7),
-                at("clippy::type_complexity", "src/b.rs", 7),
-            ]
-        );
+        let (clone, complex) = ("clippy::redundant_clone", "clippy::type_complexity");
+        let cases = [
+            (vec![(clone, "src/a.rs", 7)], 3),
+            (vec![(clone, "src/a.rs", 7), (clone, "src/a.rs", 9)], 1),
+            (vec![(complex, "src/a.rs", 7), (complex, "src/b.rs", 7)], 1),
+        ];
+        for (places, times) in cases {
+            let reported = places.iter().map(|&(name, file, line)| {
+                diagnostic(&lint(name), &[span(file, line, Role::Primary)]) + "\n"
+            });
+            let stream = reported.collect::<String>().repeat(times);
+            let want: Vec<Hit> = places
+                .iter()
+                .map(|&(name, file, line)| at(name, file, line))
+                .collect();
+            assert_eq!(hits(&stream), want, "{stream}");
+        }
     }
 
     #[test]

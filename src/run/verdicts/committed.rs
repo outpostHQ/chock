@@ -42,11 +42,11 @@ impl Carried {
     }
 }
 
-/// The pass the file holds for this gate under this key. A line that cannot be read is no pass.
+/// The pass `held`, the text of `FILE`, holds for this gate under this key. A line that cannot be
+/// read is no pass.
 #[must_use]
-pub fn recall(root: &Path, gate: &str, key: &str) -> Option<GateReport> {
-    let text = std::fs::read_to_string(root.join(FILE)).ok()?;
-    let mut lines = text
+pub fn recall(held: &str, gate: &str, key: &str) -> Option<GateReport> {
+    let mut lines = held
         .lines()
         .filter_map(|line| serde_json::from_str::<Carried>(line).ok());
     let found = lines.find(|line| line.gate == gate && line.key == key)?;
@@ -163,7 +163,6 @@ mod tests {
 
     /// A pass answers for its gate under its key alone; a tripped line, or one cut short, never.
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_line_answers_only_for_its_gate_under_its_key_and_only_with_a_pass() {
         let tripped = GateReport::new("t", Verdict::Tripped, "chock run t");
         let line =
@@ -173,13 +172,12 @@ mod tests {
             line("t", "k", tripped),
             "{ cut".to_string(),
         ];
-        let dir = crate::testdir::tree("committed", &[(FILE, &file.join("\n"))]);
-        assert_eq!(recall(&dir, "a", "k"), Some(GateReport::passing("a")));
-        assert_eq!(recall(&dir, "a", "other"), None);
-        assert_eq!(recall(&dir, "b", "k"), None);
-        assert_eq!(recall(&dir, "t", "k"), None, "a trip is judged again");
-        let none = crate::testdir::tree("committed", &[]);
-        assert_eq!(recall(&none, "a", "k"), None);
+        let file = file.join("\n");
+        assert_eq!(recall(&file, "a", "k"), Some(GateReport::passing("a")));
+        assert_eq!(recall(&file, "a", "other"), None);
+        assert_eq!(recall(&file, "b", "k"), None);
+        assert_eq!(recall(&file, "t", "k"), None, "a trip is judged again");
+        assert_eq!(recall("", "a", "k"), None);
     }
 
     /// A commit carries its passes and the merge line in its index; outside git both are written
@@ -200,7 +198,8 @@ mod tests {
         assert_eq!(said, Some(into.clone()));
         let staged = crate::exec::run("git", &["diff", "--cached", "--name-only"], &dir).unwrap();
         assert_eq!(staged.stdout, format!("{ATTRIBUTES}\n{FILE}\n"));
-        assert_eq!(recall(&dir, "a", "k"), Some(GateReport::passing("a")));
+        let held = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(recall(&held, "a", "k"), Some(GateReport::passing("a")));
         assert_eq!(
             carry(&dir, &passes, None),
             Some(into),

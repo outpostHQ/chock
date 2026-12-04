@@ -131,13 +131,16 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start git")]
     fn git_says_what_changed_and_which_files_are_new() {
-        let root = repo(
-            "copies-since",
-            &[("a.rs", "a\nb\nc\n"), ("in/é b.rs", "a\n"), ("c.rs", "a\n")],
-        );
-        std::fs::write(root.join("a.rs"), "a\nx\ny\nc\n").unwrap();
-        std::fs::write(root.join("in/é b.rs"), "b\n").unwrap();
-        std::fs::write(root.join("new ü.rs"), "a\n").unwrap();
+        let before = [("a.rs", "a\nb\nc\n"), ("in/é b.rs", "a\n"), ("c.rs", "a\n")];
+        let root = repo("copies-since", &before);
+        let after = [
+            ("a.rs", "a\nx\ny\nc\n"),
+            ("in/é b.rs", "b\n"),
+            ("new ü.rs", "a\n"),
+        ];
+        for (path, text) in after {
+            std::fs::write(root.join(path), text).unwrap();
+        }
         assert_eq!(
             changed(&root, "HEAD"),
             Ok(changes(&[

@@ -4,20 +4,20 @@
 use crate::project::workspace::{Dependency, Metadata};
 
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 /// Counts the dependencies whose version or revision can still move.
-pub const GATE: Gate = Gate {
-    name: "manifest",
-    about: "every dependency names an immutable version or revision",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("manifest-v1")),
-    kind: Kind::Debt {
+pub const GATE: Gate = Gate::new(
+    "manifest",
+    Group::Quality,
+    Kind::Debt {
         inspect,
         unit: "unpinned dependency declaration(s)",
     },
-};
+    "every dependency names an immutable version or revision",
+)
+.reading(Reads::cargo("manifest-v1"));
 
 const MANIFEST: &str = "Cargo.toml";
 
@@ -124,7 +124,7 @@ mod tests {
         let source = "git+https://example.com/x?branch=main#abc";
         let found = faults(&metadata(&dep("x", "^1", source))).unwrap();
         assert_eq!(
-            found[0].render(),
+            found.first().unwrap().render(),
             "Cargo.toml: demo: x: git dependency \"x\" names no full commit revision, \
              and a branch or tag can be force-pushed"
         );
@@ -161,10 +161,8 @@ mod tests {
     #[test]
     fn a_registry_dependency_accepting_any_version_is_reported() {
         let found = faults(&metadata(&dep("x", "*", "registry+https://crates.io"))).unwrap();
-        assert!(
-            found[0].render().contains("accepts any version"),
-            "{found:?}"
-        );
+        let shown = found.first().unwrap().render();
+        assert!(shown.contains("accepts any version"), "{found:?}");
     }
 
     #[test]
@@ -185,7 +183,7 @@ mod tests {
             r#"{"name":"real","req":"*","source":"registry+https://crates.io","rename":"alias"}"#,
         );
         let found = faults(&text).unwrap();
-        assert_eq!(found[0].item.as_deref(), Some("demo: alias"));
+        assert_eq!(found.first().unwrap().item.as_deref(), Some("demo: alias"));
     }
 
     #[test]
@@ -220,7 +218,8 @@ mod tests {
         let text = metadata(&dep("unpinned", "*", "registry+https://crates.io"));
         let inspected = Inspection::debt(faults(&text).unwrap());
         assert_eq!(inspected.blockers, Vec::new());
-        assert_eq!(inspected.debt[0].item.as_deref(), Some("demo: unpinned"));
+        let item = inspected.debt.first().and_then(|it| it.item.as_deref());
+        assert_eq!(item, Some("demo: unpinned"));
         assert_eq!(GATE.counts_in(), Some("unpinned dependency declaration(s)"));
     }
 

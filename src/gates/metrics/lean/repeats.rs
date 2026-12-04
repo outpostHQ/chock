@@ -88,9 +88,10 @@ impl Repeat {
     /// Each copy's part of the lines the merge removes: an even split, and the rest to the first.
     pub(crate) fn shares(&self) -> Vec<u64> {
         let copies = u32::try_from(self.sites.len()).unwrap_or(u32::MAX).max(1);
-        let rest = self.saves % copies;
+        let each = self.saves.checked_div(copies).unwrap_or(0);
+        let rest = self.saves.checked_rem(copies).unwrap_or(0);
         (0..copies)
-            .map(|at| u64::from(self.saves / copies + if at == 0 { rest } else { 0 }))
+            .map(|at| u64::from(each.saturating_add(if at == 0 { rest } else { 0 })))
             .collect()
     }
 
@@ -98,7 +99,8 @@ impl Repeat {
     pub(crate) fn by_file(&self) -> BTreeMap<&str, u64> {
         let mut lines = BTreeMap::new();
         for (site, share) in self.sites.iter().zip(self.shares()) {
-            *lines.entry(site.file.as_str()).or_default() += share;
+            let lines = lines.entry(site.file.as_str()).or_default();
+            *lines = u64::saturating_add(*lines, share);
         }
         lines
     }
@@ -111,9 +113,9 @@ impl Repeat {
             Merge::Function | Merge::Call(_) | Merge::Closure => "copy",
         };
         let copies = self.sites.len();
-        (self.sites.iter().enumerate())
-            .map(|(at, site)| {
-                let named = format!("{role} {} of {copies}", at + 1);
+        ((1..).zip(&self.sites))
+            .map(|(number, site)| {
+                let named = format!("{role} {number} of {copies}");
                 Place::at(&named, &site.file, site.line).through(site.last)
             })
             .collect()
@@ -218,12 +220,9 @@ impl Corpus {
     /// or all production code, so a group's first copy says which the group is.
     pub(crate) fn test_starts(&self) -> BTreeSet<(&str, u32)> {
         (self.units.iter())
-            .filter(|unit| self.holders[unit.holder].test)
-            .map(|unit| {
-                (
-                    self.files[self.holders[unit.holder].file].as_str(),
-                    unit.line,
-                )
+            .filter_map(|unit| {
+                let holder = self.holders.get(unit.holder).filter(|holder| holder.test)?;
+                Some((self.files.get(holder.file)?.as_str(), unit.line))
             })
             .collect()
     }
@@ -237,19 +236,20 @@ impl Corpus {
         for (length, starts) in intervals(&order, &shared) {
             let before: BTreeSet<Option<u64>> = starts
                 .iter()
-                .map(|at| at.checked_sub(1).map(|it| symbols[it]))
+                .map(|at| symbols.get(at.checked_sub(1)?).copied())
                 .collect();
             // One symbol before every copy: the run is part of a longer one.
             if before.len() == 1 {
                 continue;
             }
             let apart = apart(starts, length);
-            let tandem = if apart.windows(2).all(|pair| pair[1] == pair[0] + length) {
+            let tandem = if (apart.array_windows()).all(|[a, b]| a.checked_add(length) == Some(*b))
+            {
                 Copies::Tandem
             } else {
                 Copies::Spaced
             };
-            let firsts: Vec<usize> = apart.iter().filter_map(|&at| units[at]).collect();
+            let firsts: Vec<usize> = apart.iter().filter_map(|&at| *units.get(at)?).collect();
             found.extend(self.judge(&firsts, length, None, tandem));
             found.extend(self.gapped(&symbols, &units, &apart, length));
         }
@@ -268,24 +268,25 @@ impl Corpus {
         let mut resumed: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         // Each holder ends in a symbol of its own, so a copy that ends at its gap resumes alone.
         for &at in starts {
-            if units[at + length].is_some() {
-                resumed
-                    .entry(symbols[at + length + 1])
-                    .or_default()
-                    .push(at);
+            let end = at.saturating_add(length);
+            let next = symbols.get(end.saturating_add(1));
+            if let Some(&next) = next.filter(|_| units.get(end).is_some_and(Option::is_some)) {
+                resumed.entry(next).or_default().push(at);
             }
         }
         let mut found = Vec::new();
         for starts in resumed.into_values().filter(|starts| starts.len() > 1) {
+            let first = starts.first().copied().unwrap_or(0);
             let alike = |more: usize| {
-                (starts.iter()).all(|&at| symbols.get(at + more) == symbols.get(starts[0] + more))
+                let at = |start: usize| symbols.get(start.saturating_add(more));
+                (starts.iter()).all(|&start| at(start) == at(first))
             };
-            let mut span = length + 1;
+            let mut span = length.saturating_add(1);
             while alike(span) {
-                span += 1;
+                span = span.saturating_add(1);
             }
             let apart = apart(starts, span);
-            let firsts: Vec<usize> = apart.iter().filter_map(|&at| units[at]).collect();
+            let firsts: Vec<usize> = apart.iter().filter_map(|&at| *units.get(at)?).collect();
             found.extend(self.judge(&firsts, span, Some(length), Copies::Spaced));
         }
         found
@@ -298,20 +299,15 @@ impl Corpus {
         let mut units = Vec::new();
         let mut own = 1_u64 << 63;
         for holder in &self.holders {
-            for (at, unit) in self
-                .units
-                .iter()
-                .enumerate()
-                .skip(holder.first)
-                .take(holder.len)
-            {
+            let held = (self.units.iter().enumerate()).skip(holder.first);
+            for (index, unit) in held.take(holder.len) {
                 symbols.push(unit.symbol.unwrap_or_else(|| {
-                    own += 1;
+                    own = own.saturating_add(1);
                     own
                 }));
-                units.push(Some(at));
+                units.push(Some(index));
             }
-            own += 1;
+            own = own.saturating_add(1);
             symbols.push(own);
             units.push(None);
         }
@@ -329,13 +325,13 @@ impl Corpus {
     ) -> Option<Repeat> {
         let runs: Vec<&[Unit]> = firsts
             .iter()
-            .map(|&first| &self.units[first..first + length])
+            .filter_map(|&first| self.units.get(first..first.checked_add(length)?))
             .collect();
         let lines: Vec<u32> = runs
             .iter()
             .map(|run| {
-                let kept = gap.map_or(0, |at| run[at].last + 1 - run[at].line);
-                (run[length - 1].last + 1).saturating_sub(run[0].line + kept)
+                let kept = gap.and_then(|at| run.get(at..=at)).map_or(0, height);
+                height(run).saturating_sub(kept)
             })
             .collect();
         let tokens: usize = shared(runs.first()?, gap).map(|unit| unit.tokens).sum();
@@ -353,30 +349,33 @@ impl Corpus {
             .iter()
             .map(|&first| self.outliving(first, length))
             .max()?;
-        let escapes = gap.is_some_and(|at| runs.iter().any(|run| run[at].symbol.is_none()));
+        let moves =
+            |run: &&[Unit], at| run.get(at).is_some_and(|unit: &Unit| unit.symbol.is_none());
+        let escapes = gap.is_some_and(|at| runs.iter().any(|run| moves(run, at)));
         if runs.len() < 2 || tokens < TOKENS || least < LINES || outlive > OUTLIVE || escapes {
             return None;
         }
         let differs = self.differs(&runs, gap)?;
-        let removed: i64 = lines.iter().map(|&it| i64::from(it) - 1).sum();
+        let spanned: i64 = lines.iter().copied().map(i64::from).sum();
         let bodies: i64 = (lines.iter().zip(&whole))
-            .filter_map(|(&it, whole)| whole.map(|_| i64::from(it) - 1))
+            .filter_map(|(&it, whole)| whole.map(|_| i64::from(it).saturating_sub(1)))
             .sum();
-        let rows = i64::try_from(runs.len()).ok()?;
         let values = i64::try_from(differs.len()).ok()?;
         let least = i64::from(least);
         let kept: i64 = (0..runs.len())
             .map(|at| row(&self.widths(&differs, at)))
             .sum();
         // Each copy leaves its values behind, in a call or a row, on the lines rustfmt gives them.
-        let removed = removed + rows - kept;
+        let removed = spanned.saturating_sub(kept);
+        let less = |more: i64| removed.saturating_sub(least.saturating_add(more));
+        let called = removed.saturating_sub(bodies);
         let (merge, saves, width) = match whole.iter().flatten().next() {
             _ if whole.iter().all(Option::is_some) => return None,
-            _ if tandem == Copies::Tandem => (Merge::Table, removed - (least + 2), COLUMNS),
-            _ if gap.is_some() => (Merge::Closure, removed - (least + 4 + values), VALUES),
-            _ if cases => (Merge::Cases, removed - (least + 2), COLUMNS),
-            Some(name) => (Merge::Call((*name).to_string()), removed - bodies, VALUES),
-            None => (Merge::Function, removed - (least + 2 + values), VALUES),
+            _ if tandem == Copies::Tandem => (Merge::Table, less(2), COLUMNS),
+            _ if gap.is_some() => (Merge::Closure, less(values.saturating_add(4)), VALUES),
+            _ if cases => (Merge::Cases, less(2), COLUMNS),
+            Some(name) => (Merge::Call((*name).to_string()), called, VALUES),
+            None => (Merge::Function, less(values.saturating_add(2)), VALUES),
         };
         if saves < SAVES || differs.len() > width {
             return None;
@@ -384,9 +383,13 @@ impl Corpus {
         let mut sites: Vec<Site> = runs
             .iter()
             .map(|run| Site {
-                file: self.files[self.holders[run[0].holder].file].clone(),
-                line: run[0].line,
-                last: run[length - 1].last,
+                file: (run.first())
+                    .and_then(|unit| self.holders.get(unit.holder))
+                    .and_then(|holder| self.files.get(holder.file))
+                    .cloned()
+                    .unwrap_or_default(),
+                line: run.first().map_or(0, |unit| unit.line),
+                last: run.last().map_or(0, |unit| unit.last),
             })
             .collect();
         sites.sort();
@@ -400,18 +403,24 @@ impl Corpus {
         })
     }
 
+    /// The holder of the unit at `at`.
+    fn holder_of(&self, at: usize) -> Option<&Holder> {
+        self.holders.get(self.units.get(at)?.holder)
+    }
+
     /// The holder whose whole body is the run of `length` units from `first`, where one is.
     fn holding(&self, first: usize, length: usize) -> Option<&Holder> {
-        let holder = &self.holders[self.units[first].holder];
+        let holder = self.holder_of(first)?;
         (holder.first == first && holder.len == length).then_some(holder)
     }
 
     /// How many names the `let`s of a run bind that the rest of its block still reads. The first
     /// statement after the run that names one decides: it reads the name, or only binds it again.
     fn outliving(&self, first: usize, length: usize) -> usize {
-        let holder = &self.holders[self.units[first].holder];
-        let after = &self.units[first + length..holder.first + holder.len];
-        let lets: BTreeSet<u32> = self.units[first..first + length]
+        let end = first.saturating_add(length);
+        let close = (self.holder_of(first)).map_or(end, |it| it.first.saturating_add(it.len));
+        let after = self.units.get(end..close).unwrap_or_default();
+        let lets: BTreeSet<u32> = (self.units.get(first..end).unwrap_or_default())
             .iter()
             .flat_map(|unit| unit.lets.iter().copied())
             .collect();
@@ -445,8 +454,8 @@ impl Corpus {
         let mut out: Vec<Vec<u32>> = Vec::new();
         let mut pairs = vec![HashMap::new(); runs.len()];
         for at in 0..width {
-            let tuple: Vec<u32> = leaves.iter().map(|copy| copy[at]).collect();
-            let same = tuple.iter().all(|it| *it == tuple[0]);
+            let tuple: Vec<u32> = leaves.iter().filter_map(|it| it.get(at)).copied().collect();
+            let same = tuple.iter().all(|it| Some(it) == tuple.first());
             let own = tuple
                 .iter()
                 .zip(&bound)
@@ -466,7 +475,8 @@ impl Corpus {
 
     /// The name or value that `id` stands for, as the corpus keeps it.
     fn text(&self, id: u32) -> &str {
-        &self.texts[usize::try_from(id).unwrap_or(usize::MAX)]
+        let text = self.texts.get(usize::try_from(id).unwrap_or(usize::MAX));
+        text.map_or("", |text| text)
     }
 
     /// Whether a function can take each of a tuple's values: never a string a macro reads unless
@@ -485,9 +495,8 @@ impl Corpus {
     fn widths(&self, differs: &[Vec<u32>], at: usize) -> Vec<usize> {
         (differs.iter())
             .map(|tuple| {
-                self.text(tuple[at])
-                    .trim_start_matches([TEXT, FORMAT])
-                    .len()
+                let text = tuple.get(at).map_or("", |&id| self.text(id));
+                text.trim_start_matches([TEXT, FORMAT]).len()
             })
             .collect()
     }
@@ -504,7 +513,7 @@ impl Corpus {
             .map(|&id| {
                 let text = self.text(id).trim_start_matches(TEXT);
                 match text.char_indices().nth(24) {
-                    Some((cut, _)) => format!("`{}…`", &text[..cut]),
+                    Some((cut, _)) => format!("`{}…`", text.get(..cut).unwrap_or(text)),
                     None => format!("`{text}`"),
                 }
             })
@@ -536,8 +545,8 @@ impl Corpus {
     /// names a `let` binds. Production code and the tests of each directory are shapes apart.
     fn hold(&mut self, body: Option<(String, bool)>, code: Code, parts: Vec<Part>) {
         let test = code == Code::Test;
-        let file = self.files.len() - 1;
-        let side = test.then(|| reach(&self.files[file]));
+        let file = self.files.len().saturating_sub(1);
+        let side = test.then(|| reach(self.files.last().map_or("", String::as_str)));
         let holder = self.holders.len();
         self.holders.push(Holder {
             file,
@@ -578,7 +587,8 @@ fn apart(mut starts: Vec<usize>, length: usize) -> Vec<usize> {
     starts.sort_unstable();
     let mut apart: Vec<usize> = Vec::new();
     for at in starts {
-        if apart.last().is_none_or(|last| at >= last + length) {
+        let far = |last: &usize| at.saturating_sub(*last) >= length;
+        if apart.last().is_none_or(far) {
             apart.push(at);
         }
     }
@@ -588,9 +598,9 @@ fn apart(mut starts: Vec<usize>, length: usize) -> Vec<usize> {
 /// The lines rustfmt gives values of these widths in a call or a table row: one while they fit
 /// in `WIDTH` columns, else one each and one on either side. A lone value never breaks.
 fn row(widths: &[usize]) -> i64 {
-    let width = widths.iter().map(|it| it + 2).sum::<usize>() + 1;
+    let width = widths.iter().map(|it| it.saturating_add(2)).sum::<usize>();
     match i64::try_from(widths.len()) {
-        Ok(values @ 2..) if width > WIDTH => values + 2,
+        Ok(values @ 2..) if width.saturating_add(1) > WIDTH => values.saturating_add(2),
         _ => 1,
     }
 }
@@ -606,9 +616,18 @@ fn shared(run: &[Unit], gap: Option<usize>) -> impl Iterator<Item = &Unit> {
 /// directory, which builds apart from `src`.
 fn reach(shown: &str) -> String {
     let dirs = shown.rsplit_once('/').map_or("", |(dirs, _)| dirs);
-    let parts: Vec<&str> = dirs.split('/').collect();
+    let mut parts: Vec<&str> = dirs.split('/').collect();
     let end = parts.iter().position(|it| *it == "src" || *it == "tests");
-    parts[..end.map_or(0, |at| at + 1)].join("/")
+    parts.truncate(end.map_or(0, |at| at.saturating_add(1)));
+    parts.join("/")
+}
+
+/// The lines from the first unit of `run` through its last.
+fn height(run: &[Unit]) -> u32 {
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        return 0;
+    };
+    last.last.saturating_add(1).saturating_sub(first.line)
 }
 
 /// Keeps the group that removes most lines first, then each that shares no line with one kept.
@@ -632,9 +651,10 @@ fn settle(mut found: Vec<Repeat>) -> Vec<Repeat> {
 /// Whether each copy's own name at one place pairs with the first copy's as at every place before,
 /// both ways, as a rename would leave them. `pairs` holds each copy's pairs.
 fn renamed(tuple: &[u32], pairs: &mut [HashMap<(bool, u32), u32>]) -> bool {
+    let first = tuple.first().copied().unwrap_or(0);
     tuple.iter().zip(pairs).all(|(&name, pairs)| {
-        *pairs.entry((true, tuple[0])).or_insert(name) == name
-            && *pairs.entry((false, name)).or_insert(tuple[0]) == tuple[0]
+        *pairs.entry((true, first)).or_insert(name) == name
+            && *pairs.entry((false, name)).or_insert(first) == first
     })
 }
 
@@ -643,13 +663,14 @@ fn placeholders(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('{') {
-        rest = &rest[open..];
+        rest = rest.get(open..).unwrap_or_default();
         if let Some(after) = rest.strip_prefix("{{") {
             rest = after;
         } else {
-            let close = rest.find('}').map_or(rest.len(), |it| it + 1);
-            found.push(&rest[..close]);
-            rest = &rest[close..];
+            let close = rest.find('}').map_or(rest.len(), |it| it.saturating_add(1));
+            let (placeholder, after) = rest.split_at_checked(close).unwrap_or((rest, ""));
+            found.push(placeholder);
+            rest = after;
         }
     }
     found
@@ -660,7 +681,7 @@ fn jumps(tokens: TokenStream) -> bool {
     tokens.into_iter().any(|token| match token {
         TokenTree::Group(group) => jumps(group.stream()),
         TokenTree::Ident(ident) => ident == "return" || ident == "break" || ident == "continue",
-        _ => false,
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
     })
 }
 
@@ -668,20 +689,24 @@ fn jumps(tokens: TokenStream) -> bool {
 fn suffixes(symbols: &[u64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..symbols.len()).collect();
     let mut rank = symbols.to_vec();
-    let mut width = 1;
+    let mut width = 1_usize;
     loop {
-        let key = |at: usize| (rank[at], rank.get(at + width).map_or(0, |next| next + 1));
+        let later = |at: usize| rank.get(at.saturating_add(width)).copied();
+        let key = |at: usize| (rank.get(at).copied(), later(at));
         order.sort_unstable_by_key(|&at| key(at));
         let mut next = vec![0_u64; symbols.len()];
-        for pair in order.windows(2) {
-            next[pair[1]] = next[pair[0]] + u64::from(key(pair[0]) != key(pair[1]));
+        let mut distinct = 0_u64;
+        let groups = order.chunk_by(|&a, &b| key(a) == key(b)).zip(0..);
+        let numbered = groups.flat_map(|(group, number)| group.iter().map(move |&at| (at, number)));
+        for (at, number) in numbered {
+            next.get_mut(at).into_iter().for_each(|slot| *slot = number);
+            distinct = u64::saturating_add(number, 1);
         }
-        let distinct = order.last().map_or(0, |&last| next[last] + 1);
         rank = next;
         if usize::try_from(distinct).is_ok_and(|it| it == symbols.len()) {
             return order;
         }
-        width *= 2;
+        width = width.saturating_mul(2);
     }
 }
 
@@ -690,22 +715,24 @@ fn suffixes(symbols: &[u64]) -> Vec<usize> {
 fn common(symbols: &[u64], order: &[usize]) -> Vec<usize> {
     let mut rank = vec![0; symbols.len()];
     for (at, &start) in order.iter().enumerate() {
-        rank[start] = at;
+        rank.get_mut(start).into_iter().for_each(|slot| *slot = at);
     }
     let mut shared = vec![0; symbols.len()];
-    let mut run = 0;
-    for start in 0..symbols.len() {
-        let Some(before) = rank[start].checked_sub(1).map(|it| order[it]) else {
+    let mut run = 0_usize;
+    for (start, &place) in rank.iter().enumerate() {
+        let Some(&before) = place.checked_sub(1).and_then(|it| order.get(it)) else {
             run = 0;
             continue;
         };
         while symbols
-            .get(start + run)
-            .is_some_and(|it| symbols.get(before + run) == Some(it))
+            .get(start.saturating_add(run))
+            .is_some_and(|it| symbols.get(before.saturating_add(run)) == Some(it))
         {
-            run += 1;
+            run = run.saturating_add(1);
         }
-        shared[rank[start]] = run;
+        (shared.get_mut(place))
+            .into_iter()
+            .for_each(|slot| *slot = run);
         run = run.saturating_sub(1);
     }
     shared
@@ -716,14 +743,14 @@ fn common(symbols: &[u64], order: &[usize]) -> Vec<usize> {
 fn intervals(order: &[usize], shared: &[usize]) -> Vec<(usize, Vec<usize>)> {
     let mut out = Vec::new();
     let mut open: Vec<(usize, usize)> = vec![(0, 0)];
-    for at in 1..=order.len() {
-        let length = shared.get(at).copied().unwrap_or(0);
-        let mut first = at - 1;
+    for end in 1..=order.len() {
+        let length = shared.get(end).copied().unwrap_or(0);
+        let mut first = end.saturating_sub(1);
         while let Some(&(top, from)) = open.last()
             && length < top
         {
             open.pop();
-            out.push((top, order[from..at].to_vec()));
+            out.push((top, order.get(from..end).unwrap_or_default().to_vec()));
             first = from;
         }
         if open.last().is_none_or(|&(top, _)| length > top) {
@@ -846,23 +873,21 @@ impl<'ast> Visit<'ast> for Facts {
     }
 
     fn visit_expr(&mut self, node: &'ast Expr) {
-        self.escapes |= match node {
-            Expr::Return(_) => self.closures == 0,
-            Expr::Break(ExprBreak { label, .. }) | Expr::Continue(ExprContinue { label, .. }) => {
-                self.loops == 0 || label.is_some()
-            }
-            _ => false,
-        };
+        let returns = matches!(node, Expr::Return(_)) && self.closures == 0;
+        let breaks = matches!(node,
+            Expr::Break(ExprBreak { label, .. }) | Expr::Continue(ExprContinue { label, .. })
+                if self.loops == 0 || label.is_some());
+        self.escapes |= returns || breaks;
         let looped = u32::from(matches!(
             node,
             Expr::Loop(_) | Expr::While(_) | Expr::ForLoop(_)
         ));
         let closed = u32::from(matches!(node, Expr::Closure(_) | Expr::Async(_)));
-        self.loops += looped;
-        self.closures += closed;
+        self.loops = self.loops.saturating_add(looped);
+        self.closures = self.closures.saturating_add(closed);
         visit::visit_expr(self, node);
-        self.loops -= looped;
-        self.closures -= closed;
+        self.loops = self.loops.saturating_sub(looped);
+        self.closures = self.closures.saturating_sub(closed);
     }
 
     fn visit_macro(&mut self, node: &'ast Macro) {
@@ -907,7 +932,7 @@ mod tests {
     fn function(saves: u32, lines: [u32; 3], last: u32) -> Repeat {
         Repeat {
             sites: lines
-                .map(|line| site("src/lib.rs", line, line + last))
+                .map(|line| site("src/lib.rs", line, line.saturating_add(last)))
                 .to_vec(),
             merge: Merge::Function,
             saves,
@@ -1067,7 +1092,7 @@ mod tests {
                 .collect();
             lib(&format!("fn rows() {{\n{rows}}}\n")).repeats()
         };
-        assert_eq!(rows(&|at| format!("v0_{at}"))[0].saves, 12);
+        assert_eq!(rows(&|at| format!("v0_{at}")).first().unwrap().saves, 12);
         let wide = rows(&|at| format!("{}, {}", long(at), long(at + 4)));
         assert_eq!(
             wide,
@@ -1112,17 +1137,14 @@ mod tests {
             lib(&(shared + &spread(&copies(&["b", "c"]), ""))).repeats(),
             [named]
         );
-        let bodies =
+        let bodies = |lead: &str| {
             (["a", "b", "c"].iter().enumerate()).fold(String::new(), |mut out, (at, value)| {
-                let _ = writeln!(out, "fn s{at}() {{\n{}}}", run(value));
+                let _ = writeln!(out, "fn s{at}() {{\n{lead}{}}}", run(value));
                 out
-            });
-        assert_eq!(lib(&bodies).repeats(), []);
-        let led =
-            (["a", "b", "c"].iter().enumerate()).fold(String::new(), |mut out, (at, value)| {
-                let _ = writeln!(out, "fn s{at}() {{\n    let x = setup();\n{}}}", run(value));
-                out
-            });
+            })
+        };
+        assert_eq!(lib(&bodies("")).repeats(), []);
+        let led = bodies("    let x = setup();\n");
         assert_eq!(
             lib(&led).repeats(),
             [],
@@ -1187,6 +1209,7 @@ mod tests {
         );
         assert_eq!(corpus.files, ["src/lib.rs", "src/t.rs"]);
         let (symbols, units) = corpus.symbols();
+        let symbols: [u64; 11] = symbols.try_into().unwrap();
         assert_eq!(
             units,
             [
@@ -1223,12 +1246,11 @@ mod tests {
             "a run that ends its block has nothing after it"
         );
         assert_eq!(corpus.outliving(7, 1), 0, "the last block ends the corpus");
-        let differs = corpus
-            .differs(&[&corpus.units[0..2], &corpus.units[2..4]], None)
-            .unwrap();
+        let runs: Vec<&[Unit]> = corpus.units.chunks(2).take(2).collect();
+        let differs = corpus.differs(&runs, None).unwrap();
         let shown: Vec<String> = differs.iter().map(|tuple| corpus.shown(tuple)).collect();
         assert_eq!(shown, ["`a` / `2`"]);
-        let around = corpus.differs(&[&corpus.units[0..2], &corpus.units[2..4]], Some(1));
+        let around = corpus.differs(&runs, Some(1));
         assert_eq!(
             around,
             Some(Vec::new()),
@@ -1486,7 +1508,7 @@ mod tests {
         };
         assert_eq!(repeat.shares(), [4, 2, 2]);
         assert_eq!(
-            repeat.places()[2],
+            repeat.places().into_iter().nth(2).unwrap(),
             Place::at("copy 3 of 3", "b.rs", 3).through(6)
         );
         assert_eq!(
@@ -1505,43 +1527,49 @@ mod tests {
             repeat.fix(),
             "move the 3 copies into one function, and call it from each copy; that removes 8 lines"
         );
-        repeat.merge = Merge::Table;
-        assert_eq!(
-            repeat.places()[0],
-            Place::at("row 1 of 3", "a.rs", 1).through(4)
-        );
-        assert_eq!(
-            repeat.fix(),
-            "write the 3 rows once, as a loop or one arm over a table; that removes 8 lines"
-        );
-        repeat.merge = Merge::Call("shared".to_string());
-        assert_eq!(
-            repeat.fix(),
-            "call `shared` in place of each other copy; that removes 8 lines"
-        );
-        repeat.merge = Merge::Closure;
-        assert_eq!(
-            repeat.fix(),
-            "move the 3 copies into one function that takes the statement that differs as a \
-             closure, and call it from each copy; that removes 8 lines"
-        );
-        repeat.differs.push("`x` / `y` / `z`".to_string());
-        assert_eq!(
-            repeat.fix(),
-            "move the 3 copies into one function with a parameter for `x` / `y` / `z` that takes \
-             the statement that differs as a closure, and call it from each copy; that removes 8 \
-             lines"
-        );
-        repeat.merge = Merge::Cases;
-        assert_eq!(
-            repeat.places()[0],
-            Place::at("case 1 of 3", "a.rs", 1).through(4)
-        );
-        assert_eq!(
-            repeat.fix(),
-            "make the 3 tests one test that loops over a table for `x` / `y` / `z`; that removes \
-             8 lines"
-        );
+        let xyz = || vec!["`x` / `y` / `z`".to_string()];
+        let merges = [
+            (
+                Merge::Table,
+                Vec::new(),
+                "row 1 of 3",
+                "write the 3 rows once, as a loop or one arm over a table; that removes 8 lines",
+            ),
+            (
+                Merge::Call("shared".to_string()),
+                Vec::new(),
+                "copy 1 of 3",
+                "call `shared` in place of each other copy; that removes 8 lines",
+            ),
+            (
+                Merge::Closure,
+                Vec::new(),
+                "copy 1 of 3",
+                "move the 3 copies into one function that takes the statement that differs as a \
+                 closure, and call it from each copy; that removes 8 lines",
+            ),
+            (
+                Merge::Closure,
+                xyz(),
+                "copy 1 of 3",
+                "move the 3 copies into one function with a parameter for `x` / `y` / `z` that \
+                 takes the statement that differs as a closure, and call it from each copy; that \
+                 removes 8 lines",
+            ),
+            (
+                Merge::Cases,
+                xyz(),
+                "case 1 of 3",
+                "make the 3 tests one test that loops over a table for `x` / `y` / `z`; that \
+                 removes 8 lines",
+            ),
+        ];
+        for (merge, differs, first, fix) in merges {
+            (repeat.merge, repeat.differs) = (merge, differs);
+            let place = repeat.places().into_iter().next().unwrap();
+            assert_eq!(place, Place::at(first, "a.rs", 1).through(4), "{fix}");
+            assert_eq!(repeat.fix(), fix);
+        }
     }
 
     #[test]

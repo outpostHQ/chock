@@ -96,11 +96,11 @@ pub fn differing<V: PartialEq>(
 fn lexically(shown: &Path) -> String {
     let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
     for component in shown.components() {
-        match component {
-            std::path::Component::ParentDir if parts.last().is_some_and(|last| last != "..") => {
-                parts.pop();
-            }
-            other => parts.push(other.as_os_str().to_string_lossy()),
+        let back = parts.last().is_some_and(|last| last != "..");
+        if back && component == std::path::Component::ParentDir {
+            parts.pop();
+        } else {
+            parts.push(component.as_os_str().to_string_lossy());
         }
     }
     parts.join("/")
@@ -299,18 +299,22 @@ impl Listing {
     /// read, rather than a digest of part of the tree.
     #[must_use]
     pub fn digest(&self) -> Option<u64> {
-        *self.digest.get_or_init(|| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            for path in &self.files {
-                let shown = relative(&self.root, path);
-                if PRODUCED.contains(&shown.as_str()) {
-                    continue;
-                }
-                shown.hash(&mut hasher);
-                std::fs::read(path).ok()?.hash(&mut hasher);
+        *self.digest.get_or_init(|| self.digest_of(&|_| true))
+    }
+
+    /// The same digest of only the files `keep` takes by their path from the root.
+    #[must_use]
+    pub fn digest_of(&self, keep: &dyn Fn(&Path) -> bool) -> Option<u64> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for path in &self.files {
+            let shown = relative(&self.root, path);
+            if PRODUCED.contains(&shown.as_str()) || !keep(Path::new(&shown)) {
+                continue;
             }
-            Some(hasher.finish())
-        })
+            shown.hash(&mut hasher);
+            std::fs::read(path).ok()?.hash(&mut hasher);
+        }
+        Some(hasher.finish())
     }
 
     /// Each file the digest reads that was modified at or after `at`, by its path from the root.
@@ -364,8 +368,8 @@ pub fn listed_once<'a>(
 pub fn walked(
     held: &std::sync::OnceLock<Result<Listing, String>>,
     root: &Path,
-    enter: &dyn Fn(&str) -> bool,
-    keep: &dyn Fn(&str, &Path) -> bool,
+    enter: EnterDir<'_>,
+    keep: KeepFile<'_>,
 ) -> Result<Vec<PathBuf>, String> {
     let listing = taken(held, root).as_ref().map_err(String::clone)?;
     // `chock slop <path>` can ask about a root other than the listing's.
@@ -387,15 +391,17 @@ pub fn walked(
         .collect())
 }
 
+/// Whether a walk descends into the directory of this name.
+pub type EnterDir<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Whether a walk keeps the file of this name, at this path.
+pub type KeepFile<'a> = &'a dyn Fn(&str, &Path) -> bool;
+
 /// Every file under `root` that `keep` accepts, sorted; `enter` picks the directories descended,
 /// and a build directory is never one. A directory that cannot be listed is an error, not a skip.
 /// # Errors
 /// When a directory under `root` cannot be listed.
-pub fn walk(
-    root: &Path,
-    enter: &dyn Fn(&str) -> bool,
-    keep: &dyn Fn(&str, &Path) -> bool,
-) -> Result<Vec<PathBuf>, String> {
+pub fn walk(root: &Path, enter: EnterDir<'_>, keep: KeepFile<'_>) -> Result<Vec<PathBuf>, String> {
     let ignored =
         std::fs::read_to_string(root.join(".gitignore")).map_or_default(|text| ignored_dirs(&text));
     let mut found = Vec::new();
@@ -411,8 +417,10 @@ pub fn walk(
                 .into_owned();
             if descends_into(&path) {
                 let shown = relative(root, &path);
-                let entered =
-                    enter(&name) && !held_apart(&path, &shown) && !ignored.holds(&shown, &name);
+                // A build directory, a cache, or another repository holds no source of this one.
+                let apart = is_build_cache(&path) || is_other_repository(&path);
+                let apart = apart || through_build_dir(shown.split('/'));
+                let entered = enter(&name) && !apart && !ignored.holds(&shown, &name);
                 stack.extend(entered.then_some(path));
             } else if keep(&name, &path) {
                 found.push(path);
@@ -423,19 +431,13 @@ pub fn walk(
     Ok(found)
 }
 
-/// Whether the directory at `path`, `shown` from the root, holds no source of this project: a
-/// build directory, a cache, or another repository.
-fn held_apart(path: &Path, shown: &str) -> bool {
-    is_build_cache(path) || is_other_repository(path) || through_build_dir(shown.split('/'))
-}
-
 /// `walk`, with every file read and keyed relative to the root.
 /// # Errors
 /// When a directory cannot be listed, or a file does not read for a reason other than its bytes.
 pub fn read_tree(
     root: &Path,
-    enter: &dyn Fn(&str) -> bool,
-    keep: &dyn Fn(&str, &Path) -> bool,
+    enter: EnterDir<'_>,
+    keep: KeepFile<'_>,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>, String> {
     let mut tree = std::collections::BTreeMap::new();
     for path in walk(root, enter, keep)? {
@@ -509,17 +511,21 @@ pub fn is_crate_code(path: &str, crates: &[String]) -> bool {
         .any(|rest| rest.starts_with("src/") || rest == "build.rs")
 }
 
+/// Keeps a Rust source file, by its name; a walk passes the path as well.
+#[must_use]
+pub fn rust_source(name: &str, _: &Path) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext == "rs")
+}
+
 /// Whether another source in the tree pulls this file in with `include!`. Asked only after a parse
 /// fails, since it reads every Rust file.
 #[must_use]
 pub fn only_included(root: &Path, shown: &str) -> bool {
-    let read: Vec<String> = walk(root, &|name| !SKIPPED.contains(&name), &|name, _| {
-        Path::new(name).extension().is_some_and(|ext| ext == "rs")
-    })
-    .unwrap_or_default()
-    .iter()
-    .filter_map(|path| std::fs::read_to_string(path).ok())
-    .collect();
+    let read: Vec<String> = walk(root, &|name| !SKIPPED.contains(&name), &rust_source)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect();
     included_among(read.iter().map(String::as_str), shown)
 }
 
@@ -574,7 +580,8 @@ mod tests {
         let keys: Vec<&str> = before.keys().map(String::as_str).collect();
         assert_eq!(keys, ["c.txt", "gen/a.json", "gen/deep/b.json"]);
         assert_eq!(
-            before["c.txt"], before["gen/a.json"],
+            before.get("c.txt"),
+            before.get("gen/a.json"),
             "the same bytes hash the same"
         );
         std::fs::write(root.join("gen/deep/b.json"), "3").unwrap();
@@ -602,6 +609,29 @@ mod tests {
 
     fn only(manifest: &'static str) -> impl Fn(&Path) -> bool {
         move |p: &Path| p == Path::new(manifest)
+    }
+
+    /// A digest of the files `keep` takes moves with them alone, by path and content.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_digest_of_some_files_moves_with_those_files_alone() {
+        let dir = crate::testdir::tree("project-digest-of", &[("a.rs", "1"), ("notes.md", "1")]);
+        let rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
+        let digest = || {
+            listed_once(&std::sync::OnceLock::new(), &dir)
+                .unwrap()
+                .digest_of(&rust)
+        };
+        let first = digest();
+        std::fs::write(dir.join("notes.md"), "2").unwrap();
+        std::fs::write(dir.join("more.md"), "1").unwrap();
+        assert_eq!(digest(), first, "a file it does not take moved it");
+        std::fs::rename(dir.join("a.rs"), dir.join("b.rs")).unwrap();
+        assert_ne!(
+            digest(),
+            first,
+            "a rename of a file it takes did not move it"
+        );
     }
 
     #[test]
@@ -632,7 +662,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot set a file's time")]
     fn only_a_file_modified_at_or_after_the_time_is_named_and_never_a_gate_s_output() {
         let dir = crate::testdir::make("project-modified-since");
-        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let moment = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         for (name, secs) in [
             ("old.rs", 999_999),
             ("same.rs", 1_000_000),
@@ -644,7 +674,7 @@ mod tests {
         }
         std::fs::write(dir.join(PRODUCED[0]), "a gate wrote this just now").unwrap();
         let held = std::sync::OnceLock::new();
-        let mut named = listed_once(&held, &dir).unwrap().modified_since(at);
+        let mut named = listed_once(&held, &dir).unwrap().modified_since(moment);
         named.sort();
         assert_eq!(named, ["new.rs", "same.rs"]);
     }
@@ -693,11 +723,18 @@ mod tests {
 
     /// The `.rs` files the walk reaches under `dir`, shown from it.
     fn reached(dir: &Path) -> Vec<String> {
-        let found = walk(dir, &|_| true, &|name, _| {
-            Path::new(name).extension().is_some_and(|ext| ext == "rs")
-        })
-        .unwrap();
+        reached_past(dir, &|_| true)
+    }
+
+    /// `reached`, entering only the directories `enter` takes.
+    fn reached_past(dir: &Path, enter: EnterDir<'_>) -> Vec<String> {
+        let found = walk(dir, enter, &rust_source).unwrap();
         found.iter().map(|p| relative(dir, p)).collect()
+    }
+
+    /// The `.rs` files the walk reaches in a scratch tree of `files`.
+    fn reached_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+        reached(&crate::testdir::tree(name, files))
     }
 
     /// A name list cannot catch a renamed target directory; cargo's marker can.
@@ -707,8 +744,7 @@ mod tests {
         let marker = "Signature: 8a477f597d28d172";
         let tag = ("target-coverage/CACHEDIR.TAG", marker);
         let files = [("target-coverage/f.rs", ""), ("kept/f.rs", ""), tag];
-        let dir = crate::testdir::tree("project-build-cache", &files);
-        assert_eq!(reached(&dir), ["kept/f.rs"]);
+        assert_eq!(reached_in("project-build-cache", &files), ["kept/f.rs"]);
     }
 
     /// `mod target;` keeps a module's files in `src/.../target`; cargo's own output has no marker
@@ -731,8 +767,8 @@ mod tests {
             ("crates/a/src/route/mod.rs", "mod target;\n"),
             (module, ""),
         ];
-        let dir = crate::testdir::tree("project-module-target", &files);
-        assert_eq!(reached(&dir), ["crates/a/src/route/mod.rs", module]);
+        let reached = reached_in("project-module-target", &files);
+        assert_eq!(reached, ["crates/a/src/route/mod.rs", module]);
     }
 
     /// A clone, a submodule or a worktree inside the project is a repository of its own.
@@ -748,8 +784,10 @@ mod tests {
             ("kept/f.rs", ""),
             ("f.rs", ""),
         ];
-        let dir = crate::testdir::tree("project-other-repository", &files);
-        assert_eq!(reached(&dir), ["f.rs", "kept/f.rs"]);
+        assert_eq!(
+            reached_in("project-other-repository", &files),
+            ["f.rs", "kept/f.rs"]
+        );
     }
 
     /// A target directory made before cargo runs has no marker, but the `.gitignore` names it.
@@ -764,8 +802,8 @@ mod tests {
             ("kept/f.rs", ""),
             ("kept/target-coverage/f.rs", ""),
         ];
-        let dir = crate::testdir::tree("project-gitignored", &files);
-        assert_eq!(reached(&dir), ["kept/f.rs", "kept/target-coverage/f.rs"]);
+        let reached = reached_in("project-gitignored", &files);
+        assert_eq!(reached, ["kept/f.rs", "kept/target-coverage/f.rs"]);
     }
 
     #[test]
@@ -797,8 +835,10 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_that_ignores_nothing_is_walked_whole() {
         assert_eq!(ignored_dirs(""), Ignored::default());
-        let dir = crate::testdir::tree("project-no-gitignore", &[("build/f.rs", "")]);
-        assert_eq!(reached(&dir), ["build/f.rs"]);
+        assert_eq!(
+            reached_in("project-no-gitignore", &[("build/f.rs", "")]),
+            ["build/f.rs"]
+        );
     }
 
     #[test]
@@ -810,46 +850,32 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_the_walk_passes_over_does_not_end_the_listing_it_sits_in() {
-        let dir = crate::testdir::make("project-walk-skip");
-        std::fs::create_dir_all(dir.join("a_skipped")).unwrap();
-        std::fs::write(dir.join("a_skipped/hidden.rs"), "").unwrap();
-        std::fs::write(dir.join("b_passed_over.md"), "").unwrap();
-        std::fs::write(dir.join("c_kept.rs"), "").unwrap();
-        let found = walk(&dir, &|name| name != "a_skipped", &|name, _| {
-            Path::new(name).extension().is_some_and(|ext| ext == "rs")
-        })
-        .unwrap();
-        let names: Vec<String> = found.iter().map(|p| relative(&dir, p)).collect();
-        assert_eq!(names, vec!["c_kept.rs".to_string()]);
+        let files = [
+            ("a_skipped/hidden.rs", ""),
+            ("b_passed_over.md", ""),
+            ("c_kept.rs", ""),
+        ];
+        let dir = crate::testdir::tree("project-walk-skip", &files);
+        assert_eq!(
+            reached_past(&dir, &|name| name != "a_skipped"),
+            ["c_kept.rs"]
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn a_directory_link_pointing_at_its_own_parent_is_walked_once_and_not_forever() {
-        let dir = crate::testdir::make("project-walk-symlink-loop");
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/one.rs"), "").unwrap();
+        let dir = crate::testdir::tree("project-walk-symlink-loop", &[("src/one.rs", "")]);
         std::os::unix::fs::symlink(&dir, dir.join("src/back")).unwrap();
-        let found = walk(&dir, &|_| true, &|name, _| {
-            Path::new(name).extension().is_some_and(|ext| ext == "rs")
-        })
-        .unwrap();
-        let names: Vec<String> = found.iter().map(|p| relative(&dir, p)).collect();
-        assert_eq!(names, vec!["src/one.rs".to_string()]);
+        assert_eq!(reached(&dir), ["src/one.rs"]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_is_still_a_file_the_walk_keeps() {
-        let dir = crate::testdir::make("project-walk-symlink-file");
-        std::fs::write(dir.join("real.rs"), "").unwrap();
+        let dir = crate::testdir::tree("project-walk-symlink-file", &[("real.rs", "")]);
         std::os::unix::fs::symlink(dir.join("real.rs"), dir.join("linked.rs")).unwrap();
-        let found = walk(&dir, &|_| true, &|name, _| {
-            Path::new(name).extension().is_some_and(|ext| ext == "rs")
-        })
-        .unwrap();
-        let names: Vec<String> = found.iter().map(|p| relative(&dir, p)).collect();
-        assert_eq!(names, vec!["linked.rs".to_string(), "real.rs".to_string()]);
+        assert_eq!(reached(&dir), ["linked.rs", "real.rs"]);
     }
 
     #[test]
@@ -864,10 +890,12 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_rust_file_with_a_stderr_beside_it_is_a_compile_fail_fixture() {
-        let dir = crate::testdir::make("project-fixture");
-        std::fs::write(dir.join("bad.rs"), "fn broken( {").unwrap();
-        std::fs::write(dir.join("bad.stderr"), "error: expected").unwrap();
-        std::fs::write(dir.join("ordinary.rs"), "fn f() {}").unwrap();
+        let files = [
+            ("bad.rs", "fn broken( {"),
+            ("bad.stderr", "error: expected"),
+            ("ordinary.rs", "fn f() {}"),
+        ];
+        let dir = crate::testdir::tree("project-fixture", &files);
         assert!(is_compile_fail_fixture(&dir.join("bad.rs")));
         assert!(!is_compile_fail_fixture(&dir.join("ordinary.rs")));
         assert!(!is_compile_fail_fixture(&dir.join("bad.stderr")));
@@ -929,50 +957,39 @@ mod tests {
         of.iter().map(|d| (*d).to_string()).collect()
     }
 
+    /// A crate under another crate's `tests`, `examples` or `benches` is that crate's material; a
+    /// member beside the others, or a crate named `tests` with nothing above it, is not.
     #[test]
     fn a_crate_under_another_crates_tests_directory_is_that_crates_material() {
-        let found = fixture_crates(&dirs(&["", "tests/fixtures/broken", "crates/core"]));
-        assert_eq!(
-            found.into_iter().collect::<Vec<_>>(),
-            ["tests/fixtures/broken"]
-        );
-    }
-
-    #[test]
-    fn a_workspace_member_beside_the_others_is_not_material() {
-        assert_eq!(
-            fixture_crates(&dirs(&["", "crates/core", "crates/cli"])),
-            std::collections::BTreeSet::new()
-        );
-    }
-
-    #[test]
-    fn a_sample_project_under_examples_or_benches_counts_the_same_as_one_under_tests() {
-        let found = fixture_crates(&dirs(&["", "examples/demo", "benches/harness"]));
-        assert_eq!(
-            found.into_iter().collect::<Vec<_>>(),
-            ["benches/harness", "examples/demo"]
-        );
-    }
-
-    #[test]
-    fn a_crate_named_tests_with_nothing_above_it_is_not_material() {
-        assert_eq!(
-            fixture_crates(&dirs(&["tests"])),
-            std::collections::BTreeSet::new()
-        );
+        for (crates, want, why) in [
+            (
+                &["", "tests/fixtures/broken", "crates/core"][..],
+                &["tests/fixtures/broken"][..],
+                "tests",
+            ),
+            (
+                &["", "crates/core", "crates/cli"],
+                &[],
+                "a member beside the others",
+            ),
+            (
+                &["", "examples/demo", "benches/harness"],
+                &["benches/harness", "examples/demo"],
+                "samples",
+            ),
+            (&["tests"], &[], "nothing above it"),
+        ] {
+            let found: Vec<String> = fixture_crates(&dirs(crates)).into_iter().collect();
+            assert_eq!(found, want, "{why}");
+        }
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_that_does_not_decode_is_held_as_a_path_with_nothing_to_say() {
-        let dir = crate::testdir::make("project-undecodable");
-        std::fs::write(dir.join("good.rs"), "fn f() {}\n").unwrap();
+        let dir = crate::testdir::tree("project-undecodable", &[("good.rs", "fn f() {}\n")]);
         std::fs::write(dir.join("bad.rs"), [0xff, 0xfe, 0x00]).unwrap();
-        let tree = read_tree(&dir, &|_| true, &|name, _| {
-            Path::new(name).extension().is_some_and(|ext| ext == "rs")
-        })
-        .unwrap();
+        let tree = read_tree(&dir, &|_| true, &rust_source).unwrap();
         assert_eq!(tree.get("good.rs"), Some(&Some("fn f() {}\n".to_string())));
         assert_eq!(tree.get("bad.rs"), Some(&None));
     }

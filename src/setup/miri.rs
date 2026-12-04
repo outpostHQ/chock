@@ -115,14 +115,7 @@ mod tests {
         exec::Output::of(Some(code), stdout, stderr)
     }
 
-    fn unstarted(stage: exec::Stage) -> exec::ExecError {
-        exec::ExecError {
-            program: "rustup".to_string(),
-            stage,
-            reason: "no answer".to_string(),
-            printed: None,
-        }
-    }
+    use crate::setup::testing::unstarted;
 
     /// What one rustup call gives back.
     type Answer = Result<exec::Output, exec::ExecError>;
@@ -166,61 +159,71 @@ mod tests {
         assert!(!complete(""));
     }
 
+    /// A nightly that lacks a part gets the parts and keeps its date; a machine with no nightly
+    /// gets the toolchain first. A step rustup refuses ends the install.
     #[test]
-    fn a_nightly_with_both_parts_is_left_as_it_is() {
-        let (done, ran) = installed(&Ok(output(0, BOTH, "")), "nothing fails");
-        assert_eq!(
-            done,
-            Ok("  current   miri — on the `nightly` toolchain".to_string())
-        );
-        assert_eq!(ran, [LIST]);
-    }
-
-    #[test]
-    fn a_nightly_that_lacks_a_part_gets_the_parts_and_keeps_its_date() {
+    fn each_install_runs_the_steps_its_nightly_lacks_and_stops_at_one_rustup_refuses() {
         let partial = BOTH.replace("rust-src\n", "");
-        let (done, ran) = installed(&Ok(output(0, &partial, "")), "nothing fails");
-        assert_eq!(
-            done,
-            Ok("  installed miri — on the `nightly` toolchain".to_string())
-        );
-        assert_eq!(ran, [LIST, ADDING]);
-    }
-
-    #[test]
-    fn a_machine_with_no_nightly_gets_the_toolchain_and_then_the_parts() {
-        for listed in [
-            Ok(output(1, "", NO_NIGHTLY)),
-            Err(unstarted(exec::Stage::Hung)),
+        let current = Ok("  current   miri — on the `nightly` toolchain".to_string());
+        let built = Ok("  installed miri — on the `nightly` toolchain".to_string());
+        let refused = |command: &str| {
+            let stderr = "stderr (bounded output):\nerror: no download\n";
+            Err(format!(
+                "  FAILED    miri — `{command}` failed: error: no download\n{stderr}"
+            ))
+        };
+        let none = || Ok(output(1, "", NO_NIGHTLY));
+        let hung = Err(unstarted(exec::Stage::Hung));
+        for (listed, failing, done, ran, why) in [
+            (
+                Ok(output(0, BOTH, "")),
+                "nothing fails",
+                current,
+                &[LIST][..],
+                "both parts",
+            ),
+            (
+                Ok(output(0, &partial, "")),
+                "nothing fails",
+                built.clone(),
+                &[LIST, ADDING][..],
+                "one part",
+            ),
+            (
+                none(),
+                "nothing fails",
+                built.clone(),
+                &[LIST, INSTALL, ADDING][..],
+                "no nightly",
+            ),
+            (
+                hung,
+                "nothing fails",
+                built,
+                &[LIST, INSTALL, ADDING][..],
+                "a list that hung",
+            ),
+            (
+                none(),
+                "toolchain install",
+                refused(INSTALL),
+                &[LIST, INSTALL][..],
+                "no toolchain",
+            ),
+            (
+                Ok(output(0, "", "")),
+                "component add",
+                refused(ADDING),
+                &[LIST, ADDING][..],
+                "no parts",
+            ),
         ] {
-            let (done, ran) = installed(&listed, "nothing fails");
             assert_eq!(
-                done,
-                Ok("  installed miri — on the `nightly` toolchain".to_string())
+                installed(&listed, failing),
+                (done, ran.iter().map(ToString::to_string).collect()),
+                "{why}"
             );
-            assert_eq!(ran, [LIST, INSTALL, ADDING]);
         }
-    }
-
-    #[test]
-    fn a_step_rustup_refuses_fails_the_install_and_ends_it() {
-        let stderr = "stderr (bounded output):\nerror: no download\n";
-        let (done, ran) = installed(&Ok(output(1, "", NO_NIGHTLY)), "toolchain install");
-        assert_eq!(
-            done,
-            Err(format!(
-                "  FAILED    miri — `{INSTALL}` failed: error: no download\n{stderr}"
-            ))
-        );
-        assert_eq!(ran, [LIST, INSTALL]);
-        let (done, ran) = installed(&Ok(output(0, "", "")), "component add");
-        assert_eq!(
-            done,
-            Err(format!(
-                "  FAILED    miri — `{ADDING}` failed: error: no download\n{stderr}"
-            ))
-        );
-        assert_eq!(ran, [LIST, ADDING]);
     }
 
     #[test]

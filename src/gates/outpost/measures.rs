@@ -2,22 +2,22 @@
 //! arriving is noticed.
 
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// Counts each measure that outpost reports.
-pub const GATE: Gate = Gate {
-    name: "measures",
-    about: "every measure outpost reports, counted per measure; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    // `outpost check` also judges the messages of the commits above the upstream.
-    reads: Some(crate::run::verdicts::OUTPOST.and_commits()),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "measures",
+    Group::OptIn,
+    Kind::Ratchet {
         measure,
         keys: Keys::Census,
         unit: "counted",
     },
-};
+    "every measure outpost reports, counted per measure; needs `outpost`",
+)
+// `outpost check` also judges the messages of the commits above the upstream.
+.reading(OUTPOST.and_commits());
 
 fn measure(ctx: &Ctx) -> Result<Series, String> {
     let (ran, withheld) = counted(super::once(ctx)?)?;
@@ -86,11 +86,8 @@ fn judged(
 #[cfg(test)]
 mod tests {
     use super::{counted, judged};
+    use crate::gates::outpost::checked_from;
     use crate::run::baseline::{Keys, Series};
-
-    fn checked_from(json: &str) -> crate::gates::outpost::Check {
-        crate::gates::outpost::checked(&crate::exec::Output::of(Some(0), json, "")).unwrap()
-    }
 
     #[test]
     fn a_measure_at_zero_holds_a_row_like_any_other() {

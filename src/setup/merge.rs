@@ -70,16 +70,16 @@ fn nesting(code: &str) -> i32 {
     let mut depth = 0;
     let mut quote = None;
     let mut before = ' ';
-    for c in code.chars() {
+    for character in code.chars() {
         match quote {
-            Some(open) if c == open && before != '\\' => quote = None,
-            None if c == '#' => break,
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '[' || c == '{' => depth += 1,
-            None if c == ']' || c == '}' => depth -= 1,
+            Some(open) if character == open && before != '\\' => quote = None,
+            None if character == '#' => break,
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character == '[' || character == '{' => depth = i32::saturating_add(depth, 1),
+            None if character == ']' || character == '}' => depth = i32::saturating_sub(depth, 1),
             Some(_) | None => {}
         }
-        before = c;
+        before = character;
     }
     depth
 }
@@ -103,34 +103,34 @@ fn layout(text: &str) -> Layout {
     let (mut tables, mut table) = (Vec::new(), Table::default());
     let mut lead = None;
     let mut depth = 0;
-    for (at, line) in text.lines().enumerate() {
+    for ((start, end), line) in (0..).zip(1..).zip(text.lines()) {
         let code = line.trim();
         if depth > 0 {
-            depth += nesting(code);
-            table.end = at + 1;
+            depth = i32::saturating_add(depth, nesting(code));
+            table.end = end;
             if let Some(open) = table.keys.last_mut() {
-                open.to = at + 1;
+                open.to = end;
             }
         } else if code.is_empty() {
             lead = None;
         } else if code.starts_with('#') {
-            lead.get_or_insert(at);
+            lead.get_or_insert(start);
         } else if let Some(name) = header(code) {
             let next = Table {
                 name: name.to_string(),
-                from: lead.take().unwrap_or(at),
-                head: at + 1,
-                end: at + 1,
+                from: lead.take().unwrap_or(start),
+                head: end,
+                end,
                 keys: Vec::new(),
             };
             tables.push(std::mem::replace(&mut table, next));
         } else if let Some(name) = key(code) {
             depth = nesting(code);
-            table.end = at + 1;
+            table.end = end;
             table.keys.push(Entry {
                 name,
-                from: lead.take().unwrap_or(at),
-                to: at + 1,
+                from: lead.take().unwrap_or(start),
+                to: end,
             });
         }
     }
@@ -326,11 +326,17 @@ mod tests {
     fn a_blank_line_parts_a_comment_from_the_key_below_it() {
         let read = layout("# About the file.\n\n# About a.\na = 1\n[[t.u]]\n\"b\".c = 2\n");
         let root = read.tables.first().unwrap();
-        assert_eq!((root.keys[0].from, root.keys[0].to), (2, 4));
+        assert_eq!(
+            (
+                root.keys.first().unwrap().from,
+                root.keys.first().unwrap().to
+            ),
+            (2, 4)
+        );
         let table = read.tables.last().unwrap();
         assert_eq!(table.name, "t.u");
         assert_eq!((table.from, table.head), (4, 5));
-        assert_eq!(table.keys[0].name, "b");
+        assert_eq!(table.keys.first().unwrap().name, "b");
     }
 
     #[test]

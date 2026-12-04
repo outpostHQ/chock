@@ -83,13 +83,15 @@ fn numbered(sides: &[Place]) -> (Vec<Place>, Vec<usize>) {
     let mut numbers: Vec<(usize, usize)> = order.into_iter().map(number).collect();
     numbers.sort_unstable();
     let numbers = numbers.into_iter().map(|(_, number)| number).collect();
-    (seen.places, numbers)
+    (seen.cores, numbers)
 }
 
-/// The places seen so far, and those that a later place can still be the same as.
+/// The places seen so far, the part of each that every place numbered the same holds, and those
+/// that a later place can still be the same as.
 #[derive(Default)]
 struct Seen {
     places: Vec<Place>,
+    cores: Vec<Place>,
     open: Vec<usize>,
 }
 
@@ -102,13 +104,23 @@ impl Seen {
         self.open.retain(holds);
         let same = |at: &usize| places.get(*at).is_some_and(|other| other.is_same(place));
         let found = self.open.iter().copied().find(same);
+        let found = self.narrowed(found, place);
         found.unwrap_or_else(|| self.added(place))
+    }
+
+    /// The number `found`, if there is one, whose core is cut to the part that `place` holds too.
+    fn narrowed(&mut self, found: Option<usize>, place: &Place) -> Option<usize> {
+        if let Some(core) = found.and_then(|at| self.cores.get_mut(at)) {
+            (core.start, core.end) = (core.start.max(place.start), core.end.min(place.end));
+        }
+        found
     }
 
     /// A new place, and its number.
     fn added(&mut self, place: &Place) -> usize {
         self.open.push(self.places.len());
         self.places.push(place.clone());
+        self.cores.push(place.clone());
         self.places.len().saturating_sub(1)
     }
 }

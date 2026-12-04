@@ -55,7 +55,9 @@ pub(super) fn grouped(json: &str) -> Option<Vec<Group>> {
         let tests: Vec<String> = cases
             .into_iter()
             .filter(|(_, case)| {
-                case["ignored"] == false && case["filter-match"]["status"] == "matches"
+                let status = case.pointer("/filter-match/status");
+                case.get("ignored") == Some(&false.into())
+                    && status.is_some_and(|it| it == "matches")
             })
             .map(|(name, _)| name)
             .collect();
@@ -67,14 +69,11 @@ pub(super) fn grouped(json: &str) -> Option<Vec<Group>> {
             tests.len().div_ceil(PER_GROUP),
         );
         let binary = Arc::<str>::from(binary);
-        let mut dealt: Vec<Vec<String>> = vec![Vec::new(); count];
-        for (at, test) in tests.into_iter().enumerate() {
-            dealt[at % count].push(test);
-        }
-        groups.extend(dealt.into_iter().map(|tests| Group {
+        let dealt = (0..count).map(|first| tests.iter().skip(first).step_by(count).cloned());
+        groups.extend(dealt.map(|tests| Group {
             binary: Arc::clone(&binary),
             target: Arc::clone(&target),
-            tests,
+            tests: tests.collect(),
         }));
     }
     (!groups.is_empty()).then_some(groups)
@@ -148,16 +147,15 @@ pub(super) type Ended = Result<Vec<(String, u64)>, Fault>;
 pub(super) fn ended(group: &Group, ran: &Result<exec::Output, exec::ExecError>) -> Ended {
     match ran {
         Ok(out) if out.success() => Ok(times(group, &out.stdout)),
-        Ok(out) => Err(super::never_ran(&out.stderr).map_or(Fault::Failed, |why| {
-            Fault::Refused(refused_in(why, &out.stdout))
-        })),
+        Ok(out) => Err(super::never_ran(&out.stderr)
+            .map_or(Fault::Failed, |why| Fault::Refused(refused_in(why, out)))),
         Err(stopped) => Err(stopped_on(group, stopped).map_or(Fault::Failed, Fault::Stopped)),
     }
 }
 
 /// Why miri refused, with the test it refused in, so the reader knows which test to change.
-fn refused_in(why: String, stdout: &str) -> String {
-    match running(stdout) {
+fn refused_in(why: String, out: &exec::Output) -> String {
+    match running(&out.stdout).or_else(|| inside(&out.stderr)) {
         Some(test) => format!("{why} It stopped in `{test}`."),
         None => why,
     }
@@ -172,6 +170,16 @@ fn running(text: &str) -> Option<&str> {
         .next_back()?;
     let found = named.split_once(" - ").map_or(named, |(head, _)| head);
     verdict.is_empty().then_some(found)
+}
+
+/// The outermost function of the project in miri's backtrace: the test, as libtest's own line
+/// for it may still wait in a buffer when the interpreter stops.
+fn inside<'a>(stderr: &'a str) -> Option<&'a str> {
+    let ours = |line: &'a str| {
+        let (name, at) = line.split_once("inside `")?.1.split_once("` at ")?;
+        std::path::Path::new(at).is_relative().then_some(name)
+    };
+    stderr.lines().filter_map(ours).next_back()
 }
 
 /// The test a group was in when chock stopped it.
@@ -255,6 +263,7 @@ pub(super) fn rerun(args: &[String], failed: &[Group]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::stopped;
     use super::*;
 
     fn words(text: &str) -> Vec<String> {
@@ -318,7 +327,7 @@ mod tests {
             ("example", "--example cli"),
         ] {
             let json = format!(r#"{{"rust-suites": {{"b": {}}}}}"#, suite(kind, &case("a")));
-            let target = &grouped(&json).unwrap()[0].target;
+            let target = &grouped(&json).unwrap().into_iter().next().unwrap().target;
             assert_eq!(**target, words(&format!("-p chock {flags}")), "{kind}");
         }
         let odd = format!(
@@ -355,6 +364,11 @@ mod tests {
             None,
             "a binary that lists no tests holds none"
         );
+        let then = format!(
+            r#"{{"rust-suites": {{"a": {{}}, "b": {}}}}}"#,
+            suite("lib", &case("a"))
+        );
+        assert_eq!(grouped(&then).unwrap(), [group("b", "a")]);
     }
 
     #[test]
@@ -401,16 +415,6 @@ mod tests {
                    test g ... ok <100000000000000000s>\ntest result: ok. 2 passed";
         let timed = [("chock a::b".to_string(), 1250), ("chock c".to_string(), 0)];
         assert_eq!(times(&group("chock", "a::b c"), out), timed);
-    }
-
-    /// cargo as chock failed to run it at `stage`, with what the failure quotes.
-    fn stopped(stage: exec::Stage, reason: &str) -> exec::ExecError {
-        exec::ExecError {
-            program: "cargo".to_string(),
-            stage,
-            reason: reason.to_string(),
-            printed: None,
-        }
     }
 
     /// What chock quotes of a group it stopped in test `b`: the end of each stream.
@@ -469,6 +473,19 @@ mod tests {
             matches!(&within, Fault::Refused(why) if why.ends_with("above it. It stopped in `b`.")),
             "{within:?}"
         );
+        let traced = format!(
+            "{refused}  = note: inside `std::process::Command::spawn` at /rust/std/src/process.rs:9:5\n  \
+             = note: inside `run::tests::records` at src/run.rs:95:9\n  \
+             = note: inside closure at src/run.rs:81:68\n"
+        );
+        let shown = ended(&both, &said(1, "test b ... ", &traced)).unwrap_err();
+        assert!(matches!(&shown, Fault::Refused(why) if why.ends_with("It stopped in `b`.")));
+        let shown = ended(&both, &said(1, "", &traced)).unwrap_err();
+        let named = "It stopped in `run::tests::records`.";
+        assert!(
+            matches!(&shown, Fault::Refused(why) if why.ends_with(named)),
+            "{shown:?}"
+        );
         let hung = |reason| Err(stopped(exec::Stage::Hung, reason));
         assert_eq!(
             ended(&both, &hung(IN_B)),
@@ -500,7 +517,8 @@ mod tests {
         let again = vec![group("bin", "e"), group("doc", "f"), group("xtask", "g")];
         let named = vec!["cli c".to_string(), "bin d".to_string()];
         assert_eq!(left(grouped.to_vec(), &ended), Ok((again, named)));
-        ended[4] = Some(Err(Fault::Refused("miri cannot emulate it".to_string())));
+        *ended.get_mut(4).unwrap() =
+            Some(Err(Fault::Refused("miri cannot emulate it".to_string())));
         let why = left(grouped.to_vec(), &ended).unwrap_err();
         assert_eq!(why, "miri cannot emulate it");
     }

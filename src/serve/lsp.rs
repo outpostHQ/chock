@@ -1,6 +1,7 @@
 //! `chock lsp`: the copies of the file that an editor shows, as diagnostics while you type, with
 //! an action and a lens that open the other places.
 
+mod bridge;
 mod server;
 
 use std::fmt::Write as _;
@@ -12,6 +13,8 @@ use serde_json::{Value, json};
 use super::{LARGEST, NOT_JSON, answered, line, send};
 use crate::copies::At;
 use server::Server;
+
+pub(crate) use bridge::bridged;
 
 /// Answers messages until the client says `exit` or the input ends.
 ///

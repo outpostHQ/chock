@@ -24,13 +24,13 @@ pub(super) fn matched(
     input: &[TokenTree],
     bound: &mut Bindings,
 ) -> Result<usize, Miss> {
-    let (mut at, mut next) = (0, 0);
+    let (mut taken, mut next) = (0, 0);
     while let Some(rest) = matcher.get(next..).filter(|rest| !rest.is_empty()) {
-        let (used, written) = step(rest, input.get(at..).unwrap_or_default(), bound)?;
-        at = at.saturating_add(used);
+        let (used, written) = step(rest, input.get(taken..).unwrap_or_default(), bound)?;
+        taken = taken.saturating_add(used);
         next = next.saturating_add(written);
     }
-    Ok(at)
+    Ok(taken)
 }
 
 /// Matches the first element of `matcher`, and gives how many tokens of `input` and of `matcher`
@@ -108,12 +108,10 @@ fn operator(after: &[TokenTree]) -> Result<(Option<&TokenTree>, char, usize), Mi
 }
 
 fn kleene(tree: &TokenTree) -> Option<char> {
-    match tree {
-        TokenTree::Punct(punct) if matches!(punct.as_char(), '*' | '+' | '?') => {
-            Some(punct.as_char())
-        }
-        _ => None,
-    }
+    let TokenTree::Punct(punct) = tree else {
+        return None;
+    };
+    Some(punct.as_char()).filter(|op| matches!(op, '*' | '+' | '?'))
 }
 
 /// How many tokens at the start of `input` match `inner` as often as it can, at most once for `?`.
@@ -124,20 +122,20 @@ fn repeated(
     input: &[TokenTree],
     bound: &mut Bindings,
 ) -> Result<usize, Miss> {
-    let (mut at, mut times) = (0, 0);
+    let (mut taken, mut times) = (0, 0_u32);
     while op != '?' || times == 0 {
         let start = match separator {
-            Some(separator) if times > 0 => match input.get(at) {
-                Some(given) if same(separator, given) => at.saturating_add(1),
+            Some(separator) if times > 0 => match input.get(taken) {
+                Some(given) if same(separator, given) => taken.saturating_add(1),
                 _ => break,
             },
-            _ => at,
+            _ => taken,
         };
         let kept = bound.len();
         match matched(inner, input.get(start..).unwrap_or_default(), bound) {
             Ok(used) if used > 0 => {
-                at = start + used;
-                times += 1;
+                taken = start.saturating_add(used);
+                times = times.saturating_add(1);
             }
             Ok(_) | Err(Miss::Unmatched) => {
                 bound.truncate(kept);
@@ -149,7 +147,7 @@ fn repeated(
     if op == '+' && times == 0 {
         return Err(Miss::Unmatched);
     }
-    Ok(at)
+    Ok(taken)
 }
 
 fn same(written: &TokenTree, given: &TokenTree) -> bool {

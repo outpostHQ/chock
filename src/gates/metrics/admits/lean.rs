@@ -17,11 +17,11 @@ pub(super) fn counted(text: &str) -> Vec<(&'static str, usize)> {
     while let Some(next) = rest.chars().next() {
         let len = match next {
             '/' if rest.starts_with("/-") => {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 2
             }
             '-' if depth > 0 && rest.starts_with("-/") => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 2
             }
             _ if depth > 0 => next.len_utf8(),
@@ -30,7 +30,7 @@ pub(super) fn counted(text: &str) -> Vec<(&'static str, usize)> {
             '\'' => closed(rest)
                 .filter(|len| *len <= LONGEST_CHARACTER)
                 .unwrap_or(1),
-            '«' => before(rest, |c| c == '»') + '»'.len_utf8(),
+            '«' => before(rest, |c| c == '»').saturating_add('»'.len_utf8()),
             '`' => before(rest, |c| c != '`' && !is_word(c)),
             _ if is_word(next) => before(rest, |c| !is_word(c)),
             _ => next.len_utf8(),
@@ -40,7 +40,7 @@ pub(super) fn counted(text: &str) -> Vec<(&'static str, usize)> {
         if let Some(word) = WORDS.iter().find(|it| **it == token) {
             found.push((*word, line));
         }
-        line += token.matches('\n').count();
+        line = usize::saturating_add(line, token.matches('\n').count());
         rest = after;
     }
     found
@@ -65,7 +65,7 @@ fn closed(text: &str) -> Option<usize> {
         if c == '\\' {
             chars.next();
         } else if c == quote {
-            return Some(at + c.len_utf8());
+            return Some(at.saturating_add(c.len_utf8()));
         }
     }
     None
@@ -78,7 +78,8 @@ mod tests {
     fn words(text: &str) -> Vec<(&'static str, u64)> {
         let mut found = std::collections::BTreeMap::new();
         for (word, _) in counted(text) {
-            *found.entry(word).or_default() += 1;
+            let count: &mut u64 = found.entry(word).or_default();
+            *count = count.saturating_add(1);
         }
         found.into_iter().collect()
     }

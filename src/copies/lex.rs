@@ -264,8 +264,8 @@ mod tests {
                 Kind::Name | Kind::Mark => text.to_string(),
             }
         };
-        let tokens = tokens(source, lang);
-        tokens.iter().map(said).collect::<Vec<_>>().join(" ")
+        let said: Vec<String> = tokens(source, lang).iter().map(said).collect();
+        said.join(" ")
     }
 
     #[test]
@@ -499,7 +499,7 @@ mod tests {
                     end = token.at + token.size;
                     let text = source.get(token.at..end).unwrap();
                     assert_eq!(token.text, hash(text.as_bytes()));
-                    let line = source[..token.at].matches('\n').count() + 1;
+                    let line = source.get(..token.at).unwrap().matches('\n').count() + 1;
                     assert_eq!(token.line, u32::try_from(line).unwrap(), "{source:?}");
                 }
             }

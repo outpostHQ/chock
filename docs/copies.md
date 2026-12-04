@@ -116,6 +116,16 @@ place (`window/showDocument`), so an editor that cannot show a document gets an 
 from version 2025.2 on. Each starts `chock lsp` for the open folder, and each release carries both
 as files to install.
 
+An editor that starts one server for each language, such as Claude Code, gets both servers with
+`chock lsp --with rust-analyzer`. chock starts the other server, passes each message through, and
+adds its own diagnostics, actions and lenses to those of the other server. For Claude Code, a
+plugin's `.lsp.json`:
+
+```json
+{"chock": {"command": "chock", "args": ["lsp", "--with", "rust-analyzer"],
+           "extensionToLanguage": {".rs": "rust"}}}
+```
+
 ## How sure it is
 
 chock was measured on 1,619 pairs of places in open-source code that people judged: 1,502 copies

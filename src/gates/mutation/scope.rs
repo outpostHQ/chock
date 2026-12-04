@@ -101,12 +101,12 @@ fn split(mut weighed: Vec<(usize, String)>, part: Part) -> Vec<String> {
     let wanted = usize::try_from(part.index).unwrap_or(1).saturating_sub(1);
     let mut files = Vec::new();
     for (weight, file) in weighed {
-        let lightest = (0..totals.len())
-            .min_by_key(|&at| (totals[at], at))
-            .unwrap_or(0);
-        totals[lightest] = totals[lightest].saturating_add(weight.max(1));
-        if lightest == wanted {
-            files.push(file);
+        let lightest = (totals.iter_mut().enumerate()).min_by_key(|(at, total)| (**total, *at));
+        if let Some((at, total)) = lightest {
+            *total = total.saturating_add(weight.max(1));
+            if at == wanted {
+                files.push(file);
+            }
         }
     }
     files.sort();
@@ -243,14 +243,6 @@ mod tests {
         all.iter().map(ToString::to_string).collect()
     }
 
-    fn series(all: &[(&str, u64)]) -> Series {
-        Series(
-            all.iter()
-                .map(|(key, n)| ((*key).to_string(), *n))
-                .collect(),
-        )
-    }
-
     fn weighed(all: &[(usize, &str)]) -> Vec<(usize, String)> {
         all.iter()
             .map(|(n, file)| (*n, (*file).to_string()))
@@ -277,14 +269,20 @@ mod tests {
         let mut expected: Vec<String> = files.iter().map(|(_, file)| file.clone()).collect();
         expected.sort();
         assert_eq!(all, expected, "every file once, in no two parts");
-        assert_eq!(parts[0], paths(&["src/a.rs"]));
+        assert_eq!(parts.first(), Some(&paths(&["src/a.rs"])));
         // 900, 800 and 701 lines: a file of none still weighs one.
-        assert_eq!(parts[1], paths(&["src/b.rs", "src/c.rs", "src/g.rs"]));
-        assert_eq!(parts[2], paths(&["src/d.rs", "src/e.rs", "src/f.rs"]));
+        assert_eq!(
+            parts.get(1),
+            Some(&paths(&["src/b.rs", "src/c.rs", "src/g.rs"]))
+        );
+        assert_eq!(
+            parts.get(2),
+            Some(&paths(&["src/d.rs", "src/e.rs", "src/f.rs"]))
+        );
         // The order the files arrive in does not move them between parts.
         let mut turned = files;
         turned.reverse();
-        assert_eq!(split(turned, Part { index: 2, of: 3 }), parts[1]);
+        assert_eq!(Some(&split(turned, Part { index: 2, of: 3 })), parts.get(1));
         // More parts than files leaves the last parts empty, never a file out.
         let one = weighed(&[(10, "src/a.rs")]);
         assert_eq!(
@@ -299,14 +297,13 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_partition_mutates_its_part_of_every_source_the_project_mutates() {
         let lines = |n: usize| "fn f() {}\n".repeat(n);
-        let (a, b, c, t) = (lines(30), lines(20), lines(10), lines(50));
         let root = crate::testdir::tree(
             "mutest-partition",
             &[
-                ("src/a.rs", &a),
-                ("src/b.rs", &b),
-                ("src/c.rs", &c),
-                ("tests/t.rs", &t),
+                ("src/a.rs", &lines(30)),
+                ("src/b.rs", &lines(20)),
+                ("src/c.rs", &lines(10)),
+                ("tests/t.rs", &lines(50)),
             ],
         );
         let mut ctx = Ctx::at(&root);
@@ -357,29 +354,29 @@ mod tests {
     /// CI, a whole run and a run without a record each mutate the whole crate on their own.
     #[test]
     fn ci_a_whole_run_or_a_missing_record_each_mutate_the_whole_crate() {
-        let ctx = |ci: bool, whole: bool, recorded: bool| {
+        let ctx = |in_ci: bool, whole: bool, recorded: bool| {
             let mut baseline = crate::run::baseline::Baseline::empty("0.1.0");
             if recorded {
-                let was = series(&[("src/a.rs#eq_op_invert", 1)]);
+                let was = Series::of(&[("src/a.rs#eq_op_invert", 1)]);
                 baseline.set(crate::gates::tools::MUTEST.name, was);
             }
             Ctx {
                 changed: std::sync::Arc::new(std::sync::OnceLock::from(Ok(paths(&["src/a.rs"])))),
-                ci,
+                ci: in_ci,
                 whole,
                 ..Ctx::for_root(std::path::PathBuf::from("."), baseline)
             }
         };
         assert_eq!(of(&ctx(false, false, true)), Ok(Some(paths(&["src/a.rs"]))));
-        for (ci, whole, recorded) in [
+        for (in_ci, whole, recorded) in [
             (true, false, true),
             (false, true, true),
             (false, false, false),
         ] {
             assert_eq!(
-                of(&ctx(ci, whole, recorded)),
+                of(&ctx(in_ci, whole, recorded)),
                 Ok(None),
-                "{ci} {whole} {recorded}"
+                "{in_ci} {whole} {recorded}"
             );
         }
     }
@@ -406,7 +403,7 @@ mod tests {
             ],
         );
         let mut baseline = crate::run::baseline::Baseline::empty("0.1.0");
-        baseline.set(crate::gates::tools::MUTEST.name, series(&[]));
+        baseline.set(crate::gates::tools::MUTEST.name, Series::of(&[]));
         let changed = paths(&["src/generated.rs", "src/lib.rs"]);
         let mut ctx = Ctx {
             changed: std::sync::Arc::new(std::sync::OnceLock::from(Ok(changed))),
@@ -453,15 +450,15 @@ mod tests {
 
     #[test]
     fn the_files_mutated_take_the_new_counts_and_the_rest_keep_the_record() {
-        let was = series(&[
+        let was = Series::of(&[
             ("src/a.rs#eq_op_invert", 2),
             ("src/b.rs#bool_expr_negate", 1),
         ]);
-        let measured = Measurement::of(series(&[("src/b.rs#eq_op_invert", 1)]), Vec::new());
+        let measured = Measurement::of(Series::of(&[("src/b.rs#eq_op_invert", 1)]), Vec::new());
         let merged = within(measured, &was, &paths(&["src/b.rs"]));
         assert_eq!(
             merged.series,
-            series(&[("src/a.rs#eq_op_invert", 2), ("src/b.rs#eq_op_invert", 1)])
+            Series::of(&[("src/a.rs#eq_op_invert", 2), ("src/b.rs#eq_op_invert", 1)])
         );
         assert_eq!(merged.findings, [note(1)]);
         assert_eq!(unchanged(was.clone()).series, was);
@@ -469,20 +466,20 @@ mod tests {
 
     #[test]
     fn files_that_cannot_be_judged_alone_give_way_to_the_whole_crate() {
-        let was = series(&[("src/a.rs#eq_op_invert", 2)]);
+        let was = Series::of(&[("src/a.rs#eq_op_invert", 2)]);
         let files = paths(&["src/b.rs", "src/c.rs"]);
-        let measuring = |key: &str| Measurement::of(series(&[(key, 1)]), Vec::new());
+        let measuring = |key: &str| Measurement::of(Series::of(&[(key, 1)]), Vec::new());
         let unasked = || Err("the whole crate was not asked for".to_string());
         let only = Some(measuring("src/b.rs#eq_op_invert"));
         let alone = widened(only, &was, &files, unasked).unwrap();
         assert_eq!(
             alone.series,
-            series(&[("src/a.rs#eq_op_invert", 2), ("src/b.rs#eq_op_invert", 1)])
+            Series::of(&[("src/a.rs#eq_op_invert", 2), ("src/b.rs#eq_op_invert", 1)])
         );
         assert_eq!(alone.findings, [note(2)]);
         let all = || Ok(measuring("src/z.rs#eq_op_invert"));
         let whole = widened(None, &was, &files, all).unwrap();
-        assert_eq!(whole.series, series(&[("src/z.rs#eq_op_invert", 1)]));
+        assert_eq!(whole.series, Series::of(&[("src/z.rs#eq_op_invert", 1)]));
         let said: Vec<String> = Finding::rendered(&whole.findings);
         assert_eq!(
             said,

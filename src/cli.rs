@@ -80,17 +80,17 @@ pub fn dispatch(args: &[&str]) -> ExitCode {
     let joined = args::joined(args);
     let args: Vec<&str> = joined.iter().map(String::as_str).collect();
     match parse(&args) {
-        Command::Run {
+        Command::Run(args::RunFlags {
             names,
             json,
             fast,
-            ci,
+            ci: in_ci,
             no_cache,
             verbose,
             miri_part,
             skip,
             scope,
-        } => {
+        }) => {
             let how = How {
                 format: json,
                 rows: verbose.asked(&names),
@@ -100,7 +100,7 @@ pub fn dispatch(args: &[&str]) -> ExitCode {
                 skip: &skip,
                 scope: Some(&scope),
             };
-            ExitCode::from(run_gates_code(&names, tier_for(fast, ci), how))
+            ExitCode::from(run_gates_code(&names, tier_for(fast, in_ci), how))
         }
         Command::CacheClear => clear_cache(),
         Command::Gates { json } => list_gates(json),
@@ -241,14 +241,9 @@ pub(crate) enum Tier {
 }
 
 impl Tier {
-    /// Only CI lacks the tools that `local_only` names, in both of its jobs.
-    fn meets_an_absent_tool(self) -> bool {
-        matches!(self, Tier::Ci { .. })
-    }
-
     /// Where this tier runs: only the CI tiers run on a CI host.
     fn host(self) -> Host {
-        if self.meets_an_absent_tool() {
+        if matches!(self, Tier::Ci { .. }) {
             Host::Ci
         } else {
             Host::Local
@@ -288,6 +283,7 @@ fn run_hook(args: &[&str]) -> ExitCode {
     };
     match asked(&args) {
         Asked::Committing => hooked(Tier::Committing, "pre-commit", EXPLAIN),
+        Asked::Pushing if pushes_nothing(&args) => ExitCode::SUCCESS,
         Asked::Pushing => hooked(Tier::Pushing, "pre-push", NO_VERIFY),
         Asked::Message(file) => check_message(message.as_deref().unwrap_or(file)),
         Asked::MessageGitIsComposing => {
@@ -315,9 +311,10 @@ fn in_project<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, Option<String>), St
     let Some(dir) = project else {
         return Ok((args, None));
     };
-    let message = match asked(&args) {
-        Asked::Message(file) => std::path::absolute(file).ok(),
-        _ => None,
+    let message = if let Asked::Message(file) = asked(&args) {
+        std::path::absolute(file).ok()
+    } else {
+        None
     };
     let here = std::env::current_dir().map_err(|e| format!("chock hook: {e}"))?;
     let found = here
@@ -333,6 +330,23 @@ fn in_project<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, Option<String>), St
     std::env::set_current_dir(&found)
         .map_err(|e| format!("cannot enter {}: {e}", found.display()))?;
     Ok((args, message.map(|path| path.display().to_string())))
+}
+
+/// Whether this pre-push publishes no commit the remote lacks, as for a tag on a pushed commit:
+/// git names the remote and lists the refs on stdin, which a terminal does not give.
+#[expect(clippy::print_stderr, reason = "the hook tells the user on stderr")]
+fn pushes_nothing(args: &[&str]) -> bool {
+    use std::io::IsTerminal as _;
+    let (Some(remote), Ok(here)) = (args.get(1), root()) else {
+        return false;
+    };
+    let stdin = std::io::stdin();
+    let pushed = (!stdin.is_terminal()).then(|| std::io::read_to_string(stdin).ok());
+    let nothing = vcs::publishes_nothing(&here, remote, &pushed.flatten().unwrap_or_default());
+    if nothing {
+        eprintln!("chock: this push publishes no commit that {remote} lacks, so no gate runs");
+    }
+    nothing
 }
 
 /// A hook's arguments without `--project <dir>`, which a hook declared at the top of a repository
@@ -938,19 +952,19 @@ mod tests {
 
     #[test]
     fn a_kept_report_says_how_long_ago_it_was_measured() {
-        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         assert_eq!(
-            ago(Some(1_000_000), at + std::time::Duration::from_secs(5)),
+            ago(Some(1_000_000), now + std::time::Duration::from_secs(5)),
             Some("just now".to_string())
         );
         assert_eq!(
-            ago(Some(1_000_000), at + std::time::Duration::from_mins(30)),
+            ago(Some(1_000_000), now + std::time::Duration::from_mins(30)),
             Some("30 minutes ago".to_string())
         );
         // No stamp, or a clock behind the record, gives `None`.
-        assert_eq!(ago(None, at), None);
+        assert_eq!(ago(None, now), None);
         assert_eq!(
-            ago(Some(1_000_000), at - std::time::Duration::from_secs(60)),
+            ago(Some(1_000_000), now - std::time::Duration::from_secs(60)),
             None
         );
     }
@@ -971,11 +985,7 @@ mod tests {
 
     #[test]
     fn a_target_and_profile_reach_the_runner_in_its_own_spelling_and_default_coverage_refuses() {
-        let config = Config {
-            target: Some("wasm32-wasip1".to_string()),
-            profile: Some("dist".to_string()),
-            ..Config::of(["test", "coverage"])
-        };
+        let config = Config::targeting(["test", "coverage"], "wasm32-wasip1", "dist");
         let mut runner = crate::run::default_runner().argv;
         runner.extend(["--target", "wasm32-wasip1", "--cargo-profile", "dist"].map(String::from));
         assert_eq!(runner_for(Some(&config)).argv, runner);
@@ -991,19 +1001,15 @@ mod tests {
                  name the command that writes the report in `coverage`"
             )
         );
-        let named = Config {
-            coverage: Some(vec!["bin/coverage-rust".to_string(), "{lcov}".to_string()]),
-            ..config
-        };
+        let named = config.with_coverage(["bin/coverage-rust", "{lcov}"]);
         assert!(coverage_for(Some(&named)).report.get().is_none());
     }
 
     #[test]
     fn default_compiler_commands_receive_features_without_rewriting_custom_commands() {
         let config = Config {
-            features: Some(vec!["testkit".to_string()]),
             no_default_features: Some(true),
-            ..Config::of(["test", "coverage"])
+            ..Config::featuring(["test", "coverage"], &["testkit"])
         };
         let flags = ["--no-default-features", "--features", "testkit"];
         let mut runner = crate::run::default_runner().argv;
@@ -1012,11 +1018,7 @@ mod tests {
         let mut coverage = crate::run::default_coverage().argv;
         coverage.extend(flags.map(String::from));
         assert_eq!(coverage_for(Some(&config)).argv, coverage);
-        let custom = Config {
-            runner: Some(vec!["bin/test-rust".to_string()]),
-            coverage: Some(vec!["bin/coverage-rust".to_string(), "{lcov}".to_string()]),
-            ..config
-        };
+        let custom = config.own_commands();
         assert_eq!(runner_for(Some(&custom)).argv, ["bin/test-rust"]);
         assert_eq!(
             coverage_for(Some(&custom)).argv,
@@ -1097,6 +1099,13 @@ mod tests {
 
     fn names(gates: &[&run::Gate]) -> Vec<&'static str> {
         gates.iter().map(|gate| gate.name).collect()
+    }
+
+    /// A pre-push that names no remote has nothing to compare, so the gates run.
+    #[test]
+    fn a_push_with_no_remote_named_runs_the_gates() {
+        assert!(!pushes_nothing(&["pre-push"]));
+        assert!(!pushes_nothing(&[]));
     }
 
     /// A closed pipe and any other refusal both end the output without a panic.
@@ -1291,9 +1300,9 @@ mod tests {
     fn a_change_says_what_it_set_and_what_comes_next() {
         let binsize = gates::find("binsize").unwrap();
         let mut config = Config::of(["binsize"]);
-        let ci = Change::Stage(Placed::From(Stage::Ci));
-        assert_eq!(ci.apply(&mut config, binsize), "runs at ci");
-        assert_eq!(ci.apply(&mut config, binsize), "already runs at ci");
+        let to_ci = Change::Stage(Placed::From(Stage::Ci));
+        assert_eq!(to_ci.apply(&mut config, binsize), "runs at ci");
+        assert_eq!(to_ci.apply(&mut config, binsize), "already runs at ci");
         assert_eq!(Change::On.apply(&mut config, binsize), "already on");
         assert_eq!(Change::Off(None).apply(&mut config, binsize), "off");
         let push = Change::Stage(Placed::From(Stage::Push));
@@ -1310,7 +1319,7 @@ mod tests {
                 .advice(&[])
                 .contains("only `chock run`")
         );
-        assert_eq!(ci.advice(&[]), "");
+        assert_eq!(to_ci.advice(&[]), "");
         assert_eq!(Change::Off(None).advice(&[]), "");
     }
 
@@ -1369,37 +1378,44 @@ mod tests {
     /// The hooks still run `local_only` checks, so the option cannot hide a red check.
     #[test]
     fn a_check_ci_cannot_run_is_still_run_by_the_hooks() {
-        let every = gates::enforced();
         // `slop`, because outpost gates are opt-in and `enforced` does not hold them.
         let config = Config {
             local_only: Some(vec!["slop".to_string()]),
             ..Config::of(["slop"])
         };
-        for tier in [Tier::Ci { fast: false }, Tier::Ci { fast: true }] {
-            let named = names_of(&for_tier(every.clone(), tier, Some(&config)));
-            assert!(!named.contains(&"slop"), "{tier:?}: {named:?}");
-        }
-        for tier in [Tier::Everything, Tier::Pushing, Tier::Committing] {
-            let named = names_of(&for_tier(every.clone(), tier, Some(&config)));
-            assert!(named.contains(&"slop"), "{tier:?}: {named:?}");
+        slop_runs(
+            &config,
+            [
+                (Tier::Ci { fast: false }, false),
+                (Tier::Ci { fast: true }, false),
+                (Tier::Everything, true),
+                (Tier::Pushing, true),
+                (Tier::Committing, true),
+            ],
+        );
+    }
+
+    /// Asserts, for each of `tiers`, whether `slop` runs under `config` at that tier.
+    fn slop_runs<const N: usize>(config: &Config, tiers: [(Tier, bool); N]) {
+        for (tier, runs) in tiers {
+            let named = names_of(&for_tier(gates::enforced(), tier, Some(config)));
+            assert_eq!(named.contains(&"slop"), runs, "{tier:?}: {named:?}");
         }
     }
 
     /// CI's fast job mirrors the commit, so only its full job runs a gate staged at CI.
     #[test]
     fn a_check_deferred_to_ci_is_run_by_ci_and_by_no_hook() {
-        let every = gates::enforced();
         let config = staged(&["slop"], Stage::Ci);
-        let named = names_of(&for_tier(
-            every.clone(),
-            Tier::Ci { fast: false },
-            Some(&config),
-        ));
-        assert!(named.contains(&"slop"), "{named:?}");
-        for tier in [Tier::Committing, Tier::Pushing, Tier::Ci { fast: true }] {
-            let named = names_of(&for_tier(every.clone(), tier, Some(&config)));
-            assert!(!named.contains(&"slop"), "{tier:?}: {named:?}");
-        }
+        slop_runs(
+            &config,
+            [
+                (Tier::Ci { fast: false }, true),
+                (Tier::Committing, false),
+                (Tier::Pushing, false),
+                (Tier::Ci { fast: true }, false),
+            ],
+        );
     }
 
     /// "32 gates ok" at the commit read as a pass, and the push then tripped coverage.
@@ -1464,7 +1480,7 @@ mod tests {
     #[test]
     fn a_list_runs_a_gate_at_its_steps_and_at_no_other() {
         let every = gates::enforced();
-        let at = |config: &Config, tier| names_of(&for_tier(every.clone(), tier, Some(config)));
+        let run = |config: &Config, tier| names_of(&for_tier(every.clone(), tier, Some(config)));
         let commit = placed(&["slop"], &Placed::At(vec![Stage::Commit]));
         let tiers = [
             Tier::Committing,
@@ -1473,7 +1489,7 @@ mod tests {
             Tier::Ci { fast: false },
             Tier::Everything,
         ];
-        let runs = |config: &Config| tiers.map(|tier| at(config, tier).contains(&"slop"));
+        let runs = |config: &Config| tiers.map(|tier| run(config, tier).contains(&"slop"));
         assert_eq!(runs(&commit), [true, false, false, false, true]);
         let push = placed(&["slop"], &Placed::At(vec![Stage::Push]));
         assert_eq!(runs(&push), [false, true, false, false, true]);

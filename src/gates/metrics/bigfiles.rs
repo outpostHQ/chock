@@ -3,24 +3,24 @@
 
 use crate::gates::metrics::splits;
 use crate::run::baseline::Keys;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// Production lines a file may hold before it is listed and held to its own count.
 pub const BUDGET: usize = 1000;
 
 /// The `bigfiles` gate: no Rust file grows past its size budget.
-pub const GATE: Gate = Gate {
-    name: "bigfiles",
-    about: "a Rust file over 1000 production lines grew, or a new one crossed the budget",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("bigfiles-v1")),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "bigfiles",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "production lines",
     },
-};
+    "a Rust file over 1000 production lines grew, or a new one crossed the budget",
+)
+.reading(Reads::tree("bigfiles-v1"));
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     read(ctx, BUDGET)
@@ -35,6 +35,7 @@ fn read(ctx: &Ctx, budget: usize) -> Result<Measurement, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::{Files, Rows};
     use crate::run::baseline::Series;
     use crate::testdir::Held;
 
@@ -42,73 +43,35 @@ mod tests {
         read(ctx, budget).map(|read| read.series)
     }
 
-    /// Three production lines: two `fn` lines and the empty line a trailing newline leaves.
-    fn two_functions(name: &str) -> crate::testdir::Held {
-        Held::tree(name, &[("src/lib.rs", "fn a() {}\nfn b() {}\n")])
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_under_the_budget_is_absent_from_the_series() {
-        let root = two_functions("bigfiles-under");
-        assert_eq!(over_budget(&root, 5).unwrap(), Series::new());
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_exactly_at_the_budget_is_not_over_it() {
-        let root = two_functions("bigfiles-exact");
-        assert_eq!(over_budget(&root, 3).unwrap(), Series::new());
-    }
-
+    /// A file under or at the budget is absent; one over it is recorded with its production count,
+    /// not its length, keyed by its path from the root. A file gated test-only is not measured.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_over_the_budget_is_recorded_with_its_own_count() {
-        let root = two_functions("bigfiles-over");
-        assert_eq!(over_budget(&root, 2).unwrap().get("src/lib.rs"), Some(3));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_key_is_the_path_relative_to_the_root_with_forward_slashes() {
-        let root = Held::tree(
-            "bigfiles-key",
-            &[("src/deep/inner.rs", "fn a() {}\nfn b() {}\n")],
-        );
-        let series = over_budget(&root, 1).unwrap();
-        assert_eq!(
-            series.0.keys().collect::<Vec<_>>(),
-            vec!["src/deep/inner.rs"]
-        );
-        assert_eq!(series.get("src/deep/inner.rs"), Some(3));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn what_is_recorded_is_the_production_count_and_not_the_length_of_the_file() {
-        let root = Held::tree(
-            "bigfiles-production",
-            &[(
-                "src/lib.rs",
-                "fn a() {}\n#[cfg(test)]\nmod tests {\nfn t() {}\nfn u() {}\nfn v() {}\n}\n",
-            )],
-        );
-        assert_eq!(over_budget(&root, 1).unwrap().get("src/lib.rs"), Some(2));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_gated_test_only_from_another_file_is_not_measured_at_all() {
-        let root = Held::tree(
-            "bigfiles-gated",
-            &[
-                ("src/lib.rs", "#[cfg(test)]\nmod fixtures;\n"),
-                ("src/fixtures.rs", "fn f() {}\nfn g() {}\nfn h() {}\n"),
-            ],
-        );
-        let series = over_budget(&root, 0).unwrap();
-        assert_eq!(series.get("src/lib.rs"), Some(1));
-        assert_eq!(series.get("src/fixtures.rs"), None);
+        // Three production lines: two `fn` lines and the empty line a trailing newline leaves.
+        let two = [("src/lib.rs", "fn a() {}\nfn b() {}\n")];
+        let tested = "fn a() {}\n#[cfg(test)]\nmod tests {\nfn t() {}\nfn u() {}\nfn v() {}\n}\n";
+        let gated = [
+            ("src/lib.rs", "#[cfg(test)]\nmod fixtures;\n"),
+            ("src/fixtures.rs", "fn f() {}\nfn g() {}\nfn h() {}\n"),
+        ];
+        let cases: [(Files<'_>, usize, Rows<'_>); 6] = [
+            (&two, 5, &[]),
+            (&two, 3, &[]),
+            (&two, 2, &[("src/lib.rs", 3)]),
+            (
+                &[("src/deep/inner.rs", "fn a() {}\nfn b() {}\n")],
+                1,
+                &[("src/deep/inner.rs", 3)],
+            ),
+            (&[("src/lib.rs", tested)], 1, &[("src/lib.rs", 2)]),
+            (&gated, 0, &[("src/lib.rs", 1)]),
+        ];
+        for (files, budget, want) in cases {
+            let root = Held::tree("bigfiles", files);
+            let series = over_budget(&root, budget).unwrap();
+            assert_eq!(series, Series::of(want), "{files:?} over {budget}");
+        }
     }
 
     #[test]

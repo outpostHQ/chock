@@ -14,6 +14,8 @@ use crate::run::{Ctx, Outcome, Scope};
 mod features;
 pub(in crate::gates) mod printed;
 
+pub(in crate::gates::tools) use features::for_named;
+
 pub(super) fn test(ctx: &Ctx) -> Result<Outcome, String> {
     let (out, changed) = first_run(ctx)?;
     let mut outcome = read_suite(&out, &ctx.root);
@@ -107,7 +109,10 @@ pub(super) fn failing_tests(out: &exec::Output) -> BTreeSet<String> {
 }
 
 /// Each test a verdict line in either stream names: a set, since the same line can reach both.
-fn verdict_lines(out: &exec::Output, verdict: impl Fn(&str) -> Option<String>) -> BTreeSet<String> {
+pub(crate) fn verdict_lines(
+    out: &exec::Output,
+    verdict: impl Fn(&str) -> Option<String>,
+) -> BTreeSet<String> {
     [&out.stdout, &out.stderr]
         .into_iter()
         .flat_map(|text| text.lines())
@@ -134,9 +139,9 @@ pub(super) fn failure(out: &exec::Output, test: &str, what: &str) -> String {
     let panic = [&out.stderr, &out.stdout].into_iter().find_map(|text| {
         let lines = plain_lines(text);
         let at = lines.iter().position(|line| line.starts_with(&head))?;
-        let place = &lines[at][head.len()..];
-        let place = place.trim_suffix(':');
-        let said: Vec<&str> = (lines[at + 1..].iter().map(String::as_str))
+        let (line, after) = lines.get(at..)?.split_first()?;
+        let place = line.strip_prefix(head.as_str())?.trim_suffix(':');
+        let said: Vec<&str> = (after.iter().map(String::as_str))
             .take_while(|line| !line.is_empty() && !line.starts_with("note:"))
             .take(TAIL)
             .collect();
@@ -314,7 +319,7 @@ pub(super) fn failed_twice(second: &exec::Output, root: &Path) -> Vec<Finding> {
             let lines: Vec<String> = (plain_lines(text).into_iter())
                 .filter(|line| !line.is_empty())
                 .collect();
-            let last = lines[lines.len().saturating_sub(TAIL)..].join(" | ");
+            let last = lines.rchunks(TAIL).next().unwrap_or_default().join(" | ");
             (!last.is_empty()).then(|| format!("; {stream} ends: {last}"))
         })
         .collect();
@@ -346,13 +351,27 @@ fn watched(ctx: &Ctx) -> Result<(exec::Output, Vec<String>), String> {
     Ok((out, changed))
 }
 
-/// The coverage run where it serves the `test` gate too, else the runner's.
+/// The coverage run where it serves `test` and started a test, else the runner's run.
 fn suite_or_coverage(ctx: &Ctx) -> Result<exec::Output, String> {
     if ctx.coverage.serves_tests {
-        crate::gates::coverage::run_command(ctx)
-    } else {
-        suite(ctx, "test")
+        let covered = crate::gates::coverage::run_command(ctx)?;
+        if covered.success() || tested(&covered) {
+            return Ok(covered);
+        }
+        ctx.covered.get_or_init(|| covered);
     }
+    suite(ctx, "test")
+}
+
+/// Whether a run started a test: nextest says `Starting`, libtest `running`, before the first.
+fn tested(out: &exec::Output) -> bool {
+    let mut said = out
+        .stderr
+        .lines()
+        .chain(out.stdout.lines())
+        .map(exec::strip_colour);
+    let started = |line: &str| line.starts_with("Starting ") || line.starts_with("running ");
+    said.any(|line| started(line.trim_start()))
 }
 
 /// Each file the repository holds that differs from its last commit, with a hash of its bytes, or
@@ -427,7 +446,7 @@ const NARROWED: [&[&str]; 5] = [
 fn options_at(words: &[&str]) -> Option<usize> {
     NARROWED.iter().find_map(|command| {
         let at = words.windows(command.len()).position(|run| run == *command);
-        at.map(|at| at + command.len())
+        at.and_then(|at| at.checked_add(command.len()))
     })
 }
 
@@ -460,14 +479,14 @@ fn narrowed(
         return Ok(argv.to_vec());
     }
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let Some(at) = options_at(&words) else {
+    let Some(start) = options_at(&words) else {
         return Err(format!(
             "`--package` and `--filter` narrow `cargo test` or `cargo nextest run`, and the \
              suite runs `{}`",
             words.join(" ")
         ));
     };
-    let (head, tail) = argv.split_at(at);
+    let (head, tail) = argv.split_at(start);
     let end = tail
         .iter()
         .position(|arg| arg == "--")
@@ -483,6 +502,19 @@ fn narrowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coverage run whose build broke started no test, so it cannot answer for the suite.
+    #[test]
+    fn a_run_that_started_a_test_is_told_from_one_whose_build_broke() {
+        let said = |stderr: &str| exec::Output::of(Some(101), "", stderr);
+        assert!(tested(&said("    Starting 12 tests across 2 binaries\n")));
+        assert!(tested(&exec::Output::of(
+            Some(101),
+            "running 3 tests\n",
+            ""
+        )));
+        assert!(!tested(&said("error: could not compile `keys` (lib)\n")));
+    }
 
     /// The features a package run keeps come from what `cargo metadata` says that package has.
     #[test]
@@ -519,8 +551,8 @@ mod tests {
         kept_for(&root, "test", &out, &mut found);
         let path = "target/test-scratch/chock/test.txt";
         let named = format!("this test failed (the whole output: {path})");
-        assert_eq!(found[0].message, named);
-        assert_eq!(found[1].message, "expected `u8`");
+        assert_eq!(found.first().unwrap().message, named);
+        assert_eq!(found.get(1).unwrap().message, "expected `u8`");
         let mut printed = [Finding::at("", "this test failed\n- left")];
         kept_for(&root, "test", &out, &mut printed);
         assert_eq!(printed[0].message, format!("{named}\n- left"));
@@ -638,8 +670,7 @@ mod tests {
         let root = crate::testdir::repo("suite-changes", &files);
         let edit = || std::fs::write(root.join("src/a.rs"), "edited before the run").unwrap();
         let ran = |argv: &[&str], vcs| {
-            let baseline = crate::run::baseline::Baseline::empty("0.1.0");
-            let mut ctx = Ctx::for_root(root.to_path_buf(), baseline);
+            let mut ctx = Ctx::at(&root);
             ctx.vcs = vcs;
             ctx.runner.argv = argv.iter().map(|arg| (*arg).to_string()).collect();
             let outcome = test(&ctx).unwrap();
@@ -731,8 +762,7 @@ mod tests {
     fn a_new_file_the_repository_does_not_ignore_is_a_change_too() {
         let files = [("src/a.rs", "a"), (".gitignore", "/target\n")];
         let root = crate::testdir::repo("suite-new-files", &files);
-        let baseline = crate::run::baseline::Baseline::empty("0.1.0");
-        let mut ctx = Ctx::for_root(root.to_path_buf(), baseline);
+        let mut ctx = Ctx::at(&root);
         ctx.vcs = Some(crate::project::vcs::Kind::Git);
         let before = changes_and_new(&ctx).unwrap();
         assert!(before.is_empty(), "{before:?}");

@@ -5,6 +5,20 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **`chock lsp --with rust-analyzer` runs both servers as one.** An editor that starts one server
+  per language gets rust-analyzer's messages and chock's copies together.
+- **A push of a tag on a pushed commit runs no gate.** The pre-push hook reads what git pushes;
+  when the remote holds each commit already, nothing is new to judge.
+- **A partial commit carries the passes it can.** `workflows` and `toolchain` name the files they
+  read, so a commit that leaves out other work still carries their passes to another clone.
+- **corbin's run, fixed:** a build of one package takes only its own features (`doc`, `binsize`,
+  `miri`); `miri` and `unused-deep` start the nightly that the project pins; `msrv` drops the
+  flags only a nightly takes; `test` runs the suite itself when the coverage build ran no test;
+  debt that moves to another file trips a gate and is no re-key. `unreferenced` runs where a
+  nested workspace's own index answers for a member that the outer one names.
+- **miri names the test it stopped in** from its backtrace, where libtest's own line for the test
+  was still in a buffer.
+- **CI runs a job again once** when GitHub could not give it a runner, and only then.
 - **`chock copies` reads C# verbatim strings right.** `@""""` is a text of one quote, and `@"…"`
   runs over lines. Before, the code after such a text had no tokens, so its copies were not found.
 - **A file that is not UTF-8 is read.** A Latin-1 byte reads as U+FFFD, and the lines stay where
@@ -12,7 +26,17 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A copy inside one wide place is reported.** A group no longer counts as a part of a larger one
   when two of its places are in one place of the larger group, which does not say that copy. On a
   judged set of 1502 copies in 37 repositories, the three fixes take `chock copies` from 1423 to
-  1441 found; it still reports 4 of 117 judged non-copies.
+  1441 found.
+- **`chock copies` finds more and reports fewer wrong places.** A group shows the part that all its
+  places share. A text or a number that changes the same way twice counts as a rename. A wide pair
+  that a group drops makes a group of its own, and the cut between two copies side by side falls
+  where they agree least. An F# `#nowarn` line counts as an import. A window in a crowd meets only
+  windows with the same text, so an edit in one file no longer changes the copies of another. On
+  the judged set: 1441 to 1453 found, and 4 to 1 of 117 judged non-copies reported.
+- **A one-line attribute that skips a test is no copy.** `#[ignore]` and
+  `#[cfg_attr(miri, ignore = "why")]` say how a test runs, as an import says what a file needs.
+  A skip that runs over several lines is a condition, and it still counts. The judged set gives
+  the same answer: 1453 found, 1 of 117 non-copies reported.
 
 ## [0.24.0] - 2026-12-03
 

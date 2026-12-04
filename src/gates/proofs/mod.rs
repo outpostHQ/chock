@@ -46,12 +46,9 @@ impl Tools {
         dir: &Path,
     ) -> Result<exec::Output, exec::ExecError> {
         let (first, rest) = self.command(program, args);
-        exec::run(&first, &strs(&rest), dir)
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        exec::run(&first, &rest, dir)
     }
-}
-
-fn strs(argv: &[String]) -> Vec<&str> {
-    argv.iter().map(String::as_str).collect()
 }
 
 /// Makes a scratch directory of chock's own. A relative path would put it in the directory that

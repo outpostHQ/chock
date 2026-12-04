@@ -185,7 +185,7 @@ fn named(lock: &str, name: &str, version: &str) -> Option<u32> {
     );
     let pair = |(first, next): (&str, &str)| first == name && next == version;
     let at = lock.lines().zip(lock.lines().skip(1)).position(pair)?;
-    u32::try_from(at + 1).ok()
+    u32::try_from(at).ok()?.checked_add(1)
 }
 
 /// The policy file a project writes for cargo-deny.
@@ -234,14 +234,16 @@ mod tests {
     use super::*;
 
     /// Real cargo-deny 0.20.2 output for a crate with no `license` field.
-    const UNLICENSED: &str = "warning[no-license-field]: license expression was not specified in manifest for crate 'tour = 0.1.0'\n \u{251c} tour v0.1.0\nwarning[unlicensed]: a valid license expression could not be retrieved for the crate\n  \u{250c}\u{2500} path+file:///w/proj#tour@0.1.0-synthesized.toml:2:9\n  \u{2502}\n2 \u{2502} name = \"tour\"\n  \u{2502}\nerror[unlicensed]: tour = 0.1.0 is unlicensed\n \u{251c} tour v0.1.0 (*)\n";
-
-    fn rendered(found: &[Finding]) -> Vec<String> {
-        found.iter().map(Finding::render).collect()
-    }
+    const UNLICENSED: &str = concat!(
+        "warning[no-license-field]: license expression was not specified in manifest for crate 'tour = 0.1.0'\n \u{251c} tour v0.1.0\nwarning[unlicensed]: a valid license expression could not be retrieved for the crate\n  \u{250c}\u{2500} path+file:///w/proj#tour@0.1.0-synthesized.toml:2:9\n",
+        "  \u{2502}\n2 \u{2502} name = \"tour\"\n  \u{2502}\nerror[unlicensed]: tour = 0.1.0 is unlicensed\n \u{251c} tour v0.1.0 (*)\n",
+    );
 
     /// Real cargo-deny 0.20.2 output for two `getrandom`s; its line 70 is in a list it made.
-    const DUPLICATE: &str = "warning[duplicate]: found 2 duplicate entries for crate 'getrandom'\n   \u{250c}\u{2500} /w/proj/Cargo.lock:70:1\n   \u{2502}\n70 \u{2502} \u{256d} getrandom 0.2.17 registry+https://github.com/rust-lang/crates.io-index\n71 \u{2502} \u{2502} getrandom 0.3.4 registry+https://github.com/rust-lang/crates.io-index\n   \u{2502} \u{2570}\u{2500}\u{2500}\n   \u{251c} getrandom v0.2.17\n     \u{2514}\u{2500}\u{2500} ring v0.17.14\n";
+    const DUPLICATE: &str = concat!(
+        "warning[duplicate]: found 2 duplicate entries for crate 'getrandom'\n   \u{250c}\u{2500} /w/proj/Cargo.lock:70:1\n   \u{2502}\n70 \u{2502} \u{256d} getrandom 0.2.17 registry+https://github.com/rust-lang/crates.io-index\n",
+        "71 \u{2502} \u{2502} getrandom 0.3.4 registry+https://github.com/rust-lang/crates.io-index\n   \u{2502} \u{2570}\u{2500}\u{2500}\n   \u{251c} getrandom v0.2.17\n     \u{2514}\u{2500}\u{2500} ring v0.17.14\n",
+    );
 
     /// The lock file that output is about, where each `getrandom` is named far from line 70.
     const LOCKED: &str = "version = 4\n\n[[package]]\nname = \"getrandom\"\nversion = \"0.2.17\"\n\n\
@@ -273,12 +275,12 @@ mod tests {
     #[test]
     fn a_coded_error_that_points_at_no_place_is_still_a_finding() {
         assert_eq!(
-            rendered(&unplaced(UNLICENSED)),
+            Finding::rendered(&unplaced(UNLICENSED)),
             vec![format!("unlicensed: tour = 0.1.0 is unlicensed{LICENSE}")]
         );
         let two = "error[banned]: crate a is banned\nerror[rejected]: crate b is rejected\n";
         assert_eq!(
-            rendered(&unplaced(two)),
+            Finding::rendered(&unplaced(two)),
             vec!["banned: crate a is banned", "rejected: crate b is rejected"]
         );
         // No code: a build that never ended. A place: the span reader has it. A warning: no failure.
@@ -296,7 +298,7 @@ mod tests {
         assert!(unread(&read), "{:?}", read.findings);
         let whole = with_unplaced(read, &out);
         assert_eq!(
-            rendered(&whole.findings),
+            Finding::rendered(&whole.findings),
             vec![format!("unlicensed: tour = 0.1.0 is unlicensed{LICENSE}")]
         );
         assert!(!unread(&whole));
@@ -355,12 +357,12 @@ mod tests {
         let gap = "deny.toml: no [licenses] section, so cargo-deny did not check licenses";
         let passed = with_unasked(Outcome::passed(), &asked);
         assert_eq!(
-            (passed.passed, rendered(&passed.findings)),
+            (passed.passed, Finding::rendered(&passed.findings)),
             (true, vec![gap.to_string()])
         );
         let banned = Outcome::failed(vec![Finding::at("Cargo.lock", "banned")]);
         assert_eq!(
-            rendered(&with_unasked(banned, &asked).findings),
+            Finding::rendered(&with_unasked(banned, &asked).findings),
             vec!["Cargo.lock: banned", gap]
         );
         let unread = Outcome::failed(Vec::new());
@@ -369,16 +371,21 @@ mod tests {
         assert_eq!(with_unasked(Outcome::passed(), &every), Outcome::passed());
     }
 
+    /// A `cargo deny` that overflowed its stack and left nothing to read.
+    fn crashed() -> Outcome {
+        let mut out = Outcome::failed(Vec::new());
+        out.said = Some("thread 'main' has overflowed its stack\nfatal runtime error\n".into());
+        out
+    }
+
+    fn advisory() -> Outcome {
+        Outcome::failed(vec![Finding::at("Cargo.lock", "zip 8.6.0").item("A-1")])
+    }
+
     /// The run scm saw: `bans` overflows its stack, and an advisory went unreported with it.
     #[test]
     fn a_check_that_crashes_alone_hides_no_finding_of_the_others() {
         let asked = ["advisories", "bans", "sources"];
-        let crashed = || {
-            let mut out = Outcome::failed(Vec::new());
-            out.said = Some("thread 'main' has overflowed its stack\nfatal runtime error\n".into());
-            out
-        };
-        let advisory = || Outcome::failed(vec![Finding::at("Cargo.lock", "zip 8.6.0").item("A-1")]);
         let deny = |checks: &[&str]| -> Result<Outcome, String> {
             Ok(match checks {
                 ["advisories"] => advisory(),
@@ -389,7 +396,7 @@ mod tests {
         let found = alone(&asked, crashed(), &deny).unwrap();
         assert!(!found.passed);
         assert_eq!(
-            rendered(&found.findings),
+            Finding::rendered(&found.findings),
             [
                 "Cargo.lock: A-1: zip 8.6.0",
                 "deny.toml: bans: `cargo deny check bans` stopped with nothing chock could read, so \
@@ -419,12 +426,6 @@ mod tests {
     #[test]
     fn only_a_silent_run_of_several_checks_runs_each_check_again() {
         let asked = ["advisories", "bans", "sources"];
-        let crashed = || {
-            let mut out = Outcome::failed(Vec::new());
-            out.said = Some("thread 'main' has overflowed its stack\n".into());
-            out
-        };
-        let advisory = || Outcome::failed(vec![Finding::at("Cargo.lock", "zip 8.6.0").item("A-1")]);
         let calls = &std::cell::Cell::new(0);
         let deny = |checks: &[&str]| -> Result<Outcome, String> {
             calls.set(calls.get() + 1);

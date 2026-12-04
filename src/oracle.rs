@@ -123,9 +123,9 @@ struct Allowed {
 /// Each line of a JSON-lines file; a line that does not read is an error with its number.
 fn lines<T: serde::de::DeserializeOwned>(path: &str) -> Result<Vec<T>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    (text.lines().enumerate())
+    ((1..).zip(text.lines()))
         .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(n, line)| serde_json::from_str(line).map_err(|e| format!("{path}:{}: {e}", n + 1)))
+        .map(|(n, line)| serde_json::from_str(line).map_err(|e| format!("{path}:{n}: {e}")))
         .collect()
 }
 
@@ -146,12 +146,12 @@ fn refused(rule: &Rule) -> Option<String> {
 
 /// `text` with each run of `min` or more characters that `is` accepts replaced by `token`.
 fn runs(text: &str, min: usize, token: &str, is: fn(&char) -> bool) -> (String, usize) {
-    let (mut out, mut hits, mut rest) = (String::new(), 0, text);
+    let (mut out, mut hits, mut rest) = (String::new(), 0_usize, text);
     while let Some(first) = rest.chars().next() {
         let run: usize = rest.chars().take_while(is).map(char::len_utf8).sum();
         let (kept, next) = rest.split_at(run.max(first.len_utf8()));
         out.push_str(if run >= min { token } else { kept });
-        hits += usize::from(run >= min);
+        hits = hits.saturating_add(usize::from(run >= min));
         rest = next;
     }
     (out, hits)
@@ -222,11 +222,8 @@ impl Plan {
         if let Some(why) = rules.iter().find_map(refused) {
             return Err(format!("{}: {why}", asked.normalize.unwrap_or_default()));
         }
-        let tokens = rules
-            .iter()
-            .map(|rule| rule.token.as_str())
-            .chain([side::DIR]);
-        let hits = Mutex::new(tokens.map(|token| (token.to_string(), 0)).collect());
+        let counted = rules.iter().map(|rule| (rule.token.clone(), 0));
+        let hits = Mutex::new(counted.chain([(side::DIR.to_string(), 0)]).collect());
         let fixture = asked.fixture.map(PathBuf::from);
         // outpost: ignore[path-is-dir-follows-symlinks] a link the user names is its directory.
         if let Some(dir) = fixture.as_ref().filter(|dir| !dir.is_dir()) {
@@ -264,7 +261,7 @@ impl Plan {
             // `Plan::of` counts every token from the start: the rules', and the directory's.
             let mut all = self.hits.lock();
             if let Some(counted) = (all.as_mut().ok()).and_then(|all| all.get_mut(&rule.token)) {
-                *counted += hits;
+                *counted = counted.saturating_add(hits);
             }
             text = next;
         }
@@ -387,7 +384,7 @@ fn difference(field: &str, at: &Value, old: &str, new: &str) -> Value {
         "at": at,
         "old": quoted(old),
         "new": quoted(new),
-        "line": same + 1,
+        "line": same.saturating_add(1),
         "old_line": old.lines().nth(same),
         "new_line": new.lines().nth(same),
     })
@@ -416,8 +413,8 @@ fn part<'a>(answer: &'a Answer, name: &str) -> &'a str {
 /// One difference for each part of a step that the two builds answered differently.
 fn steps(scenario: &Scenario, old: &Ran, new: &Ran, found: &mut Vec<Value>) {
     let steps = scenario.steps.iter().zip(old.steps.iter().zip(&new.steps));
-    for (n, (args, (a, b))) in steps.enumerate() {
-        let at = json!({"step": n + 1, "args": args});
+    for (n, (args, (a, b))) in (1..).zip(steps) {
+        let at = json!({"step": n, "args": args});
         let unlike = unlike(a, b).into_iter();
         found.extend(unlike.map(|name| difference(name, &at, part(a, name), part(b, name))));
     }
@@ -550,7 +547,7 @@ impl Report {
 
 /// One scenario for a person: its verdict, its name, and the first thing that explains it.
 fn line(row: &Value) -> String {
-    let first = &row["differences"][0];
+    let first = row.pointer("/differences/0").unwrap_or(&Value::Null);
     let why = match row["error"].as_str() {
         Some(error) => error.to_string(),
         None => format!(
@@ -599,6 +596,10 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
         }
+    }
+
+    fn top_row(report: &Report) -> &Value {
+        report.rows.first().unwrap()
     }
 
     #[test]
@@ -679,7 +680,7 @@ mod tests {
         let read = lines::<Scenario>(dir.join("corpus.jsonl").to_str().unwrap()).unwrap();
         let names: Vec<&str> = read.iter().map(|it| it.name.as_str()).collect();
         assert_eq!(names, ["a"]);
-        let only = &read[0];
+        let only = read.first().unwrap();
         assert_eq!(only.steps, [["x", "y"]]);
         assert!(only.stdin.is_empty() && only.env.is_empty());
         assert!(optional::<Scenario>(None).unwrap().is_empty());
@@ -745,15 +746,15 @@ mod tests {
 
     #[test]
     fn a_difference_quotes_both_values_and_the_first_line_that_is_not_the_same() {
-        let at = json!({"step": 1});
-        let row = difference("stdout", &at, "a\nb\nc\n", "a\nx\nc\n");
+        let place = json!({"step": 1});
+        let row = &difference("stdout", &place, "a\nb\nc\n", "a\nx\nc\n");
         assert_eq!(row["field"], "stdout");
-        assert_eq!(row["at"], at);
+        assert_eq!(row["at"], place);
         assert_eq!(row["line"], 2);
         assert_eq!(row["old_line"], "b");
         assert_eq!(row["new_line"], "x");
         assert_eq!(row["old"], "a\nb\nc\n");
-        let longer = difference("stdout", &at, "a\n", "a\nmore\n");
+        let longer = &difference("stdout", &place, "a\n", "a\nmore\n");
         assert_eq!(longer["line"], 2);
         assert_eq!(longer["old_line"], Value::Null);
         assert_eq!(longer["new_line"], "more");
@@ -822,15 +823,15 @@ mod tests {
     fn the_json_report_counts_each_verdict_and_each_token() {
         let shown =
             report(&["equal", "equal", "different", "allowed", "error"]).render_json("9.9.9");
-        let read: Value = serde_json::from_str(&shown).unwrap();
+        let read = &serde_json::from_str::<Value>(&shown).unwrap();
         assert_eq!(read["chock"], "9.9.9");
         assert_eq!(read["scenarios"], 5);
         assert_eq!(read["equal"], 2);
         assert_eq!(read["different"], 1);
         assert_eq!(read["allowed"], 1);
         assert_eq!(read["errors"], 1);
-        assert_eq!(read["normalized"]["<DIR>"], 3);
-        assert_eq!(read["rows"][2]["verdict"], "different");
+        assert_eq!(read.pointer("/normalized/<DIR>").unwrap(), 3);
+        assert_eq!(read.pointer("/rows/2/verdict").unwrap(), "different");
         assert!(
             read["network"]
                 .as_str()
@@ -881,7 +882,7 @@ mod tests {
             first_unlike(&first, &second).map(String::as_str),
             Some("sub/b.txt")
         );
-        assert_eq!(first["a.txt"], second["a.txt"]);
+        assert_eq!(first.get("a.txt").unwrap(), second.get("a.txt").unwrap());
         let mut none = BTreeMap::new();
         let why = tree(&dir, &dir.join("absent"), &mut none).unwrap_err();
         assert!(why.starts_with("cannot read "), "{why}");
@@ -908,34 +909,30 @@ mod tests {
         assert!(held(&dir.join("absent")).is_err());
     }
 
+    /// A link in a fixture stays a link, and the file it names stays a file.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot copy a file")]
-    fn a_fixture_is_copied_with_its_directories_and_one_that_is_absent_is_named() {
+    fn a_fixture_is_copied_with_its_directories_and_links_and_one_that_is_absent_is_named() {
         let from = crate::testdir::tree(
             "oracle-from",
             &[("a.txt", "one"), ("sub/deep/b.txt", "two")],
         );
-        let to = crate::testdir::make("oracle-to");
-        copied(&from, &to.join("work")).unwrap();
-        let read = |path: &str| std::fs::read_to_string(to.join("work").join(path)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", from.join("link")).unwrap();
+        let into = crate::testdir::make("oracle-to");
+        copied(&from, &into.join("work")).unwrap();
+        let read = |path: &str| std::fs::read_to_string(into.join("work").join(path)).unwrap();
         assert_eq!(read("a.txt"), "one");
         assert_eq!(read("sub/deep/b.txt"), "two");
-        let why = copied(&from.join("absent"), &to.join("other")).unwrap_err();
+        #[cfg(unix)]
+        {
+            let link = std::fs::read_link(into.join("work/link")).unwrap();
+            assert_eq!(link, Path::new("a.txt"));
+            assert!(!into.join("work/a.txt").is_symlink());
+            assert_eq!(read("link"), "one");
+        }
+        let why = copied(&from.join("absent"), &into.join("other")).unwrap_err();
         assert!(why.starts_with("cannot copy "), "{why}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot copy a file")]
-    fn a_link_in_a_fixture_stays_a_link_and_the_file_it_names_stays_a_file() {
-        let from = crate::testdir::tree("oracle-linked", &[("a.txt", "one")]);
-        std::os::unix::fs::symlink("a.txt", from.join("link")).unwrap();
-        let to = crate::testdir::make("oracle-links");
-        copied(&from, &to).unwrap();
-        let link = std::fs::read_link(to.join("link")).unwrap();
-        assert_eq!(link, Path::new("a.txt"));
-        assert!(!to.join("a.txt").is_symlink());
-        assert_eq!(std::fs::read_to_string(to.join("link")).unwrap(), "one");
     }
 
     /// One corpus line that runs `script` in a shell.
@@ -976,41 +973,62 @@ mod tests {
         format!("case $0 in *bash*) {new};; *) {old};; esac")
     }
 
+    /// `compared_shells`, asserting the row of the first scenario has `verdict`: the report, and
+    /// that row.
+    fn first_row(
+        name: &str,
+        corpus: &str,
+        more: &[(&str, &str)],
+        verdict: &str,
+    ) -> (Report, Value) {
+        let report = compared_shells(name, corpus, more);
+        assert_eq!(top_row(&report)["verdict"], verdict, "{:?}", report.rows);
+        let row = top_row(&report).clone();
+        (report, row)
+    }
+
+    /// `first_row`, with `flag` naming a file that holds `line` as its one JSON line.
+    fn flagged(
+        name: &str,
+        corpus: &str,
+        flag: &str,
+        line: &Value,
+        verdict: &str,
+    ) -> (Report, Value) {
+        let held = crate::testdir::tree(name, &[("lines.jsonl", &format!("{line}\n"))]);
+        let path = held.join("lines.jsonl");
+        first_row(name, corpus, &[(flag, path.to_str().unwrap())], verdict)
+    }
+
     #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn two_builds_that_answer_the_same_are_equal_though_each_ran_in_its_own_directory() {
         let script = "pwd; pwd >&2; echo kept > kept.txt; mkdir .git; echo $0 > .git/HEAD";
-        let report = compared_shells("oracle-equal", &scenario("same", script), &[]);
-        assert_eq!(report.rows[0]["verdict"], "equal", "{:?}", report.rows);
+        let (report, _) = first_row("oracle-equal", &scenario("same", script), &[], "equal");
         assert_eq!(report.code(), 0);
-        assert_eq!(report.hits["<DIR>"], 4);
+        assert_eq!(report.hits.get("<DIR>"), Some(&4));
     }
 
+    /// Each build gets the same fixed environment and nothing from the caller, and a scenario
+    /// gives its own stdin and environment to every step.
     #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn each_build_gets_the_same_fixed_environment_and_nothing_from_the_caller() {
+    fn each_build_gets_the_same_environment_and_the_input_its_scenario_names() {
         let new = "echo \"$TZ/$LC_ALL/$NO_COLOR/${CARGO_MANIFEST_DIR:-none}/${HOME##*/}/$GIT_AUTHOR_NAME\"";
-        let script = each(new, "echo 'UTC/C/1/none/home/chock oracle'");
-        let report = compared_shells("oracle-env", &scenario("env", &script), &[]);
-        assert_eq!(report.rows[0]["verdict"], "equal", "{:?}", report.rows);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_scenario_gives_its_own_stdin_and_environment_to_every_step() {
+        let env = scenario("env", &each(new, "echo 'UTC/C/1/none/home/chock oracle'"));
         let read = each(
             "read line; echo \"$line in $TZ\"",
             "echo 'typed in Asia/Kolkata'",
         );
-        let line = json!({
+        let fed = json!({
             "name": "fed", "steps": [["-c", "echo first"], ["-c", read]],
             "stdin": "typed\n", "env": {"TZ": "Asia/Kolkata"},
         });
-        let report = compared_shells("oracle-stdin", &format!("{line}\n"), &[]);
-        assert_eq!(report.rows[0]["verdict"], "equal", "{:?}", report.rows);
+        for (name, corpus) in [("oracle-env", env), ("oracle-stdin", format!("{fed}\n"))] {
+            first_row(name, &corpus, &[], "equal");
+        }
     }
 
     #[test]
@@ -1018,19 +1036,18 @@ mod tests {
     fn a_difference_names_its_step_its_stream_and_both_values() {
         let script = each("echo same; echo new >&2; exit 4", "echo same; echo old >&2");
         let corpus = scenario("ok", "echo ok") + &scenario("unlike", &script);
-        let report = compared_shells("oracle-unlike", &corpus, &[]);
-        assert_eq!(report.rows[0]["verdict"], "equal");
-        let row = &report.rows[1];
+        let (report, _) = first_row("oracle-unlike", &corpus, &[], "equal");
+        let row = report.rows.get(1).unwrap();
         assert_eq!(row["verdict"], "different");
         let fields: Vec<&str> = (row["differences"].as_array().unwrap().iter())
             .filter_map(|found| found["field"].as_str())
             .collect();
         assert_eq!(fields, ["exit", "stderr"]);
-        assert_eq!(row["differences"][0]["old"], "0");
-        assert_eq!(row["differences"][0]["new"], "4");
-        assert_eq!(row["differences"][1]["at"]["step"], 1);
-        assert_eq!(row["differences"][1]["old_line"], "old");
-        assert_eq!(row["differences"][1]["new_line"], "new");
+        assert_eq!(row.pointer("/differences/0/old").unwrap(), "0");
+        assert_eq!(row.pointer("/differences/0/new").unwrap(), "4");
+        assert_eq!(row.pointer("/differences/1/at/step").unwrap(), 1);
+        assert_eq!(row.pointer("/differences/1/old_line").unwrap(), "old");
+        assert_eq!(row.pointer("/differences/1/new_line").unwrap(), "new");
         assert_eq!(report.code(), 1);
     }
 
@@ -1039,30 +1056,21 @@ mod tests {
     fn an_accepted_difference_stays_in_the_report_and_no_longer_fails_the_run() {
         let script = each("echo new >&2", "echo old >&2");
         let allow = json!({"scenario": "warns", "field": "stderr", "reason": "a warning went"});
-        let dir = crate::testdir::tree("oracle-allow", &[("allow.jsonl", &format!("{allow}\n"))]);
-        let allow = dir.join("allow.jsonl");
-        let more = [("--allow", allow.to_str().unwrap())];
-        let report = compared_shells("oracle-allowed", &scenario("warns", &script), &more);
-        let row = &report.rows[0];
-        assert_eq!(row["verdict"], "allowed", "{row}");
-        assert_eq!(row["differences"][0]["field"], "stderr");
-        assert_eq!(row["allowed"][0]["reason"], "a warning went");
+        let warns = scenario("warns", &script);
+        let (report, row) = flagged("oracle-allowed", &warns, "--allow", &allow, "allowed");
+        assert_eq!(row.pointer("/differences/0/field").unwrap(), "stderr");
+        assert_eq!(row.pointer("/allowed/0/reason").unwrap(), "a warning went");
         assert_eq!(report.code(), 0);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn text_a_rule_covers_is_equal_and_the_report_counts_what_the_rule_replaced() {
-        let script = each("echo id 0123abcd9", "echo id fedcba987");
+        let ids = scenario("ids", &each("echo id 0123abcd9", "echo id fedcba987"));
         let rules = json!({"kind": "hex", "min": 8, "token": "<ID>"});
-        let dir = crate::testdir::tree("oracle-rules", &[("rules.jsonl", &format!("{rules}\n"))]);
-        let rules = dir.join("rules.jsonl");
-        let more = [("--normalize", rules.to_str().unwrap())];
-        let report = compared_shells("oracle-normal", &scenario("ids", &script), &more);
-        assert_eq!(report.rows[0]["verdict"], "equal", "{:?}", report.rows);
-        assert_eq!(report.hits["<ID>"], 2);
-        let unruled = compared_shells("oracle-unruled", &scenario("ids", &script), &[]);
-        assert_eq!(unruled.rows[0]["verdict"], "different");
+        let (report, _) = flagged("oracle-normal", &ids, "--normalize", &rules, "equal");
+        assert_eq!(report.hits.get("<ID>"), Some(&2));
+        first_row("oracle-unruled", &ids, &[], "different");
     }
 
     #[test]
@@ -1071,29 +1079,31 @@ mod tests {
         let fixture = crate::testdir::tree("oracle-fixture", &[("data/seed.txt", "seed\n")]);
         let script = "cat data/seed.txt; echo $0 >> data/seed.txt";
         let more = [("--fixture", fixture.to_str().unwrap())];
-        let report = compared_shells("oracle-files", &scenario("writes", script), &more);
-        let row = &report.rows[0];
-        assert_eq!(row["verdict"], "different", "{row}");
-        let found = &row["differences"][0];
-        assert!(row["differences"][1].is_null(), "{row}");
-        assert_eq!(found["field"], "tree");
-        assert_eq!(found["at"]["path"], "data/seed.txt");
+        let row = only_difference("oracle-files", &scenario("writes", script), &more, "tree");
+        assert_eq!(
+            row.pointer("/differences/0/at/path").unwrap(),
+            "data/seed.txt"
+        );
         let seed = std::fs::read_to_string(fixture.join("data/seed.txt")).unwrap();
         assert_eq!(seed, "seed\n");
+    }
+
+    /// The row of the first scenario, asserting it differs in one `field` only.
+    fn only_difference(name: &str, corpus: &str, more: &[(&str, &str)], field: &str) -> Value {
+        let (_, row) = first_row(name, corpus, more, "different");
+        assert!(row.pointer("/differences/1").is_none(), "{row}");
+        assert_eq!(row.pointer("/differences/0/field").unwrap(), field);
+        row
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_probe_runs_after_the_steps_and_what_it_shows_is_compared() {
         let more = [("--probe", "-c echo$IFS$TZ"), ("--probe", "-c echo$IFS$0")];
-        let report = compared_shells("oracle-probe", &scenario("quiet", "true"), &more);
-        let row = &report.rows[0];
-        assert_eq!(row["verdict"], "different", "{row}");
-        let found = &row["differences"][0];
-        assert!(row["differences"][1].is_null(), "{row}");
-        assert_eq!(found["field"], "probe");
-        assert_eq!(found["at"]["part"], "stdout");
-        assert_eq!(found["at"]["probe"][1], "echo$IFS$0");
+        let row = only_difference("oracle-probe", &scenario("quiet", "true"), &more, "probe");
+        let found = row.pointer("/differences/0").unwrap();
+        assert_eq!(found.pointer("/at/part").unwrap(), "stdout");
+        assert_eq!(found.pointer("/at/probe/1").unwrap(), "echo$IFS$0");
         let bash = |side: &str| found[side].as_str().unwrap().contains("bash");
         assert_eq!((bash("old"), bash("new")), (false, true), "{row}");
     }
@@ -1102,12 +1112,9 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn two_builds_that_both_run_out_of_time_are_a_difference_and_never_equal() {
         let started = std::time::Instant::now();
-        let more = [("--timeout", "1")];
-        let report = compared_shells("oracle-slow", &scenario("hangs", "sleep 600"), &more);
-        let row = &report.rows[0];
-        assert_eq!(row["verdict"], "different", "{row}");
-        assert_eq!(row["differences"][0]["field"], "exit");
-        assert_eq!(row["differences"][0]["old"], TIMEOUT);
+        let hangs = scenario("hangs", "sleep 600");
+        let row = only_difference("oracle-slow", &hangs, &[("--timeout", "1")], "exit");
+        assert_eq!(row.pointer("/differences/0/old").unwrap(), TIMEOUT);
         assert!(started.elapsed() < Duration::from_secs(60));
     }
 
@@ -1115,9 +1122,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_step_that_writes_more_than_chock_keeps_is_an_error_and_is_not_compared() {
         let flood = scenario("flood", "head -c 17000000 /dev/zero");
-        let report = compared_shells("oracle-flood", &flood, &[]);
-        let row = &report.rows[0];
-        assert_eq!(row["verdict"], "error");
+        let (report, ref row) = first_row("oracle-flood", &flood, &[], "error");
         let why = "`-c head -c 17000000 /dev/zero` wrote more than chock keeps of one stream";
         assert_eq!(row["error"], why);
         assert_eq!(report.code(), 2);
@@ -1133,9 +1138,9 @@ mod tests {
         let old = shell("sh");
         let not_a_program = asked(&["--old", &old, "--new", corpus, "--corpus", corpus]);
         let report = run(&not_a_program.unwrap()).unwrap();
-        assert_eq!(report.rows[0]["verdict"], "error", "{:?}", report.rows);
+        assert_eq!(top_row(&report)["verdict"], "error", "{:?}", report.rows);
         assert!(
-            report.rows[0]["error"]
+            top_row(&report)["error"]
                 .as_str()
                 .unwrap()
                 .contains("corpus.jsonl")

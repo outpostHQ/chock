@@ -21,164 +21,158 @@ use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 /// Runs the suite, and fails a crate that has no tests.
-pub const TEST: Gate = Gate {
-    name: "test",
-    about: "the suite passes, and the crate has one",
-    group: Group::Gates,
-    builds: true,
-    // A project's own runner must name its tools in `runner_tools`, or no verdict is recalled.
-    reads: Some(Reads::tree_runner_and(&["cargo"]).versioned("features-v1")),
-    kind: Kind::Binary(suite::test),
-};
+pub const TEST: Gate = Gate::new(
+    "test",
+    Group::Gates,
+    Kind::Binary(suite::test),
+    "the suite passes, and the crate has one",
+)
+// A project's own runner must name its tools in `runner_tools`, or no verdict is recalled.
+.reading(Reads::tree_runner_and(&["cargo"]).versioned("features-v1"))
+.building();
 
 /// Runs rustfmt and clippy, and fails on a change or a warning.
-pub const LINT: Gate = Gate {
-    name: "lint",
-    about: "formatting matches, and clippy is silent",
-    group: Group::Gates,
-    builds: true,
-    // rustfmt and clippy-driver are versioned apart from cargo, so each is named.
-    reads: Some(Reads::tree_and(&["cargo", "rustfmt", "clippy-driver"])),
-    kind: Kind::Binary(lint),
-};
+pub const LINT: Gate = Gate::new(
+    "lint",
+    Group::Gates,
+    Kind::Binary(lint),
+    "formatting matches, and clippy is silent",
+)
+// rustfmt and clippy-driver are versioned apart from cargo, so each is named.
+.reading(Reads::tree_and(&["cargo", "rustfmt", "clippy-driver"]))
+.building();
 
 /// Formatting alone, which needs no compiler, so a commit can wait for it; `lint` checks it again.
-pub const FMT: Gate = Gate {
-    name: "fmt",
-    about: "formatting matches rustfmt; it needs no compiler, so a commit can wait for it",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(Reads::tree_and(&["cargo", "rustfmt"])),
-    kind: Kind::Binary(fmt),
-};
+pub const FMT: Gate = Gate::new(
+    "fmt",
+    Group::OptIn,
+    Kind::Binary(fmt),
+    "formatting matches rustfmt; it needs no compiler, so a commit can wait for it",
+)
+.reading(Reads::tree_and(&["cargo", "rustfmt"]));
 
 /// Builds the documentation, and fails on a warning.
-pub const DOC: Gate = Gate {
-    name: "doc",
-    about: "the documentation builds with no warnings",
-    group: Group::Gates,
-    builds: true,
-    reads: Some(Reads::tree_and(&["cargo", "rustdoc"]).versioned("targets-v1")),
-    kind: Kind::Binary(doc::check),
-};
+pub const DOC: Gate = Gate::new(
+    "doc",
+    Group::Gates,
+    Kind::Binary(doc::check),
+    "the documentation builds with no warnings",
+)
+.reading(Reads::tree_and(&["cargo", "rustdoc"]).versioned("targets-v1"))
+.building();
 
 /// Runs `cargo deny`: no advisory, no disallowed licence and no unknown source.
-pub const DEPS: Gate = Gate {
-    name: "deps",
-    about: "no advisory, no disallowed licence, no unknown source",
-    group: Group::Quality,
-    builds: false,
-    reads: None,
-    kind: Kind::Binary(deps::check),
-};
+pub const DEPS: Gate = Gate::new(
+    "deps",
+    Group::Quality,
+    Kind::Binary(deps::check),
+    "no advisory, no disallowed licence, no unknown source",
+);
 
 /// Counts the dependencies that no source file references.
-pub const UNUSED: Gate = Gate {
-    name: "unused",
-    about: "dependencies nothing references, by source scan, against the count recorded",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(Reads::tree_and(&["cargo", "cargo-machete"]).versioned("unused-v1")),
+pub const UNUSED: Gate = Gate::new(
+    "unused",
+    Group::Quality,
     // A ratchet, since `cargo machete` objects to most existing projects.
-    kind: Kind::Ratchet {
+    Kind::Ratchet {
         measure: machete::unused,
         keys: Keys::Items,
         unit: "unused dependency(ies)",
     },
-};
+    "dependencies nothing references, by source scan, against the count recorded",
+)
+.reading(Reads::tree_and(&["cargo", "cargo-machete"]).versioned("unused-v1"));
 
 /// Runs cackle, which fails a dependency that reaches an API that `cackle.toml` does not grant.
-pub const ACL: Gate = Gate {
-    name: "acl",
-    about: "no dependency reaches an API its entry in cackle.toml does not grant",
-    group: Group::OptIn,
-    builds: true,
-    // Slow, and its inputs are the tree (policy, manifests, lockfile) and cargo-acl, so recall it.
-    reads: Some(Reads::tree_and(&["cargo", "cargo-acl"]).versioned("warnings-v1")),
-    kind: Kind::Binary(acl),
-};
+pub const ACL: Gate = Gate::new(
+    "acl",
+    Group::OptIn,
+    Kind::Binary(acl),
+    "no dependency reaches an API its entry in cackle.toml does not grant",
+)
+// Slow, and its inputs are the tree (policy, manifests, lockfile) and cargo-acl, so recall it.
+.reading(Reads::tree_and(&["cargo", "cargo-acl"]).versioned("warnings-v1"))
+.building();
 
 /// Counts the manifests whose dependency tables are out of order.
-pub const SORT: Gate = Gate {
-    name: "sort",
-    about: "manifests whose dependency tables are out of order, against the count recorded",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(Reads::tree_and(&["cargo", "cargo-sort"]).versioned("sort-v1")),
+pub const SORT: Gate = Gate::new(
+    "sort",
+    Group::Quality,
     // A ratchet, since `cargo sort --check` objects to most existing projects.
-    kind: Kind::Ratchet {
+    Kind::Ratchet {
         measure: sort,
         keys: Keys::Items,
         unit: "unsorted manifest(s)",
     },
-};
+    "manifests whose dependency tables are out of order, against the count recorded",
+)
+.reading(Reads::tree_and(&["cargo", "cargo-sort"]).versioned("sort-v1"));
 
 /// Counts misspellings in source, comments and docs, per file and word.
-pub const TYPOS: Gate = Gate {
-    name: "typos",
-    about: "misspellings in source, comments and docs, per file and word",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(Reads::tree_and(&["typos"]).versioned("typos-v1")),
-    kind: Kind::Ratchet {
+pub const TYPOS: Gate = Gate::new(
+    "typos",
+    Group::Quality,
+    Kind::Ratchet {
         measure: typos,
         keys: Keys::Items,
         unit: "misspelling(s)",
     },
-};
+    "misspellings in source, comments and docs, per file and word",
+)
+.reading(Reads::tree_and(&["typos"]).versioned("typos-v1"));
 
 /// Builds the crate on the oldest Rust that it claims to support.
-pub const MSRV: Gate = Gate {
-    name: "msrv",
-    about: "the crate still builds on the oldest Rust it claims to support",
-    group: Group::Quality,
-    builds: true,
-    // The declared rust-version is in a manifest the tree holds, and cargo carries the toolchain.
-    reads: Some(Reads::tree_and(&["cargo"])),
-    kind: Kind::Binary(msrv),
-};
+pub const MSRV: Gate = Gate::new(
+    "msrv",
+    Group::Quality,
+    Kind::Binary(msrv),
+    "the crate still builds on the oldest Rust it claims to support",
+)
+// The declared rust-version is in a manifest the tree holds, and cargo carries the toolchain.
+.reading(Reads::tree_and(&["cargo"]))
+.building();
 
 /// Counts the mutations that change a decision where no test notices.
-pub const MUTEST: Gate = Gate {
-    name: "mutest",
-    about: "mutations that changed a decision and no test noticed, per file and operator",
-    group: Group::OptIn,
-    builds: true,
-    // Both halves are in the tree: the code it mutates and the tests that fail to notice. A local
-    // run mutates only the files the change touched.
-    reads: Some(
-        Reads::tree_and(&["cargo", "cargo-mutest"])
-            .versioned("watchdog-v1:isolated-v1:results-v1:scoped-v1")
-            .and_change_set()
-            .and_tests(),
-    ),
-    kind: Kind::AnnotatedRatchet {
+pub const MUTEST: Gate = Gate::new(
+    "mutest",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure: super::mutation::mutest::measure,
         keys: Keys::Items,
         unit: "mutation(s) no test killed",
     },
-};
+    "mutations that changed a decision and no test noticed, per file and operator",
+)
+// Both halves are in the tree: the code it mutates and the tests that fail to notice. A local
+// run mutates only the files the change touched.
+.reading(
+    Reads::tree_and(&["cargo", "cargo-mutest"])
+        .versioned("watchdog-v1:isolated-v1:results-v1:scoped-v1")
+        .and_change_set()
+        .and_tests(),
+)
+.building();
 
 /// Counts unused dependencies from a compiled build, not a source scan.
-pub const UNUSED_DEEP: Gate = Gate {
-    name: "unused-deep",
-    about: "unused dependencies, compiled rather than scanned; needs nightly",
-    group: Group::OptIn,
-    builds: true,
-    // A nightly all-features compile whose inputs are the tree and cargo-udeps.
-    reads: Some(Reads::tree_and(&["cargo", "cargo-udeps"]).versioned("features-v1")),
-    kind: Kind::Binary(unused_deep),
-};
+pub const UNUSED_DEEP: Gate = Gate::new(
+    "unused-deep",
+    Group::OptIn,
+    Kind::Binary(unused_deep),
+    "unused dependencies, compiled rather than scanned; needs nightly",
+)
+// A nightly all-features compile whose inputs are the tree and cargo-udeps.
+.reading(Reads::tree_and(&["cargo", "cargo-udeps"]).versioned("features-v1"))
+.building();
 
 /// Shows where the bytes of the binary go: an instrument that never fails.
-pub const BSIZE: Gate = Gate {
-    name: "bsize",
-    about: "where the binary's bytes are — an instrument, not a gate",
-    group: Group::Instrument,
-    builds: true,
-    reads: Some(Reads::tree_and(&["cargo", "cargo-bsize"])),
-    kind: Kind::Binary(binsize::bsize),
-};
+pub const BSIZE: Gate = Gate::new(
+    "bsize",
+    Group::Instrument,
+    Kind::Binary(binsize::bsize),
+    "where the binary's bytes are — an instrument, not a gate",
+)
+.reading(Reads::tree_and(&["cargo", "cargo-bsize"]))
+.building();
 
 /// Every place a diagnostic points at, after rustc's `-->` or codespan's `┌─`.
 #[must_use]
@@ -301,15 +295,15 @@ fn from_both(
 }
 
 /// Runs the suite a second time in the same tree, with no clean between the runs.
-pub const IDEMPOTENT: Gate = Gate {
-    name: "idempotent",
-    about: "the suite passes a second time in the same tree, without cleaning between",
-    group: Group::OptIn,
-    builds: true,
-    // Same inputs as `test`.
-    reads: Some(Reads::tree_runner_and(&["cargo"]).versioned("features-v1")),
-    kind: Kind::Binary(suite::idempotent),
-};
+pub const IDEMPOTENT: Gate = Gate::new(
+    "idempotent",
+    Group::OptIn,
+    Kind::Binary(suite::idempotent),
+    "the suite passes a second time in the same tree, without cleaning between",
+)
+// Same inputs as `test`.
+.reading(Reads::tree_runner_and(&["cargo"]).versioned("features-v1"))
+.building();
 
 const UNFORMATTED: &str = "formatting differs — run `cargo fmt --all`";
 
@@ -501,8 +495,9 @@ fn unsorted(line: &str) -> Option<String> {
 }
 
 fn unused_deep(ctx: &Ctx) -> Result<Outcome, String> {
+    let nightly = crate::gates::cargo::toolchain::nightly(&ctx.root);
     let mut args = vec![
-        "+nightly",
+        nightly.as_str(),
         "udeps",
         "--all-targets",
         // Without it, a dependency used only under a feature reads as unused.
@@ -690,6 +685,29 @@ fn msrv(ctx: &Ctx) -> Result<Outcome, String> {
     let listed =
         exec::run("rustup", &["toolchain", "list"], &ctx.root).map_err(|e| e.to_string())?;
     let toolchain = format!("+{}", tests_the_promise(&listed, &version)?);
+    let read = |name: &str| std::env::var(name).ok();
+    let stable = configured_rustflags(&ctx.root, &read).and_then(stable_only);
+    let targets = [
+        "target",
+        "list",
+        "--installed",
+        "--toolchain",
+        toolchain.trim_start_matches('+'),
+    ];
+    let listed = stable
+        .as_ref()
+        .and_then(|_| exec::run("rustup", &targets, &ctx.root).ok());
+    let triples = listed
+        .filter(exec::Output::success)
+        .map_or_else(String::new, |out| out.stdout);
+    let (variables, flags) = target_flags(&triples, stable.as_deref().unwrap_or_default());
+    let mut env = vec![("RUSTUP_AUTO_INSTALL", "0")];
+    env.extend(
+        stable
+            .as_deref()
+            .map(|flags| ("CARGO_ENCODED_RUSTFLAGS", flags)),
+    );
+    env.extend(variables.iter().map(|name| (name.as_str(), flags.as_str())));
     // Stop rustup installing a missing toolchain, a large download inside a commit hook.
     let out = exec::run_env(
         "cargo",
@@ -705,10 +723,95 @@ fn msrv(ctx: &Ctx) -> Result<Outcome, String> {
             args
         },
         &ctx.root,
-        &[("RUSTUP_AUTO_INSTALL", "0")],
+        &env,
     )
     .map_err(|e| e.to_string())?;
     read_msrv(&out, &version, &ctx.root)
+}
+
+/// For each target, the variable whose flags replace the config's `build.rustflags` in a build
+/// script's own cargo, which keeps it where it clears `RUSTFLAGS`; and those flags, never none.
+fn target_flags(triples: &str, flags: &str) -> (Vec<String>, String) {
+    let named = |triple: &str| {
+        format!(
+            "CARGO_TARGET_{}_RUSTFLAGS",
+            triple.to_uppercase().replace(['-', '.'], "_")
+        )
+    };
+    let spaced = if flags.is_empty() {
+        "--cfg=chock_msrv".to_string()
+    } else {
+        flags.replace('\x1f', " ")
+    };
+    (triples.split_whitespace().map(named).collect(), spaced)
+}
+
+/// The rustflags cargo would pass: the environment's, else the project's cargo config as its cargo
+/// reads it, a query that a stable cargo answers under `RUSTC_BOOTSTRAP`.
+fn configured_rustflags(root: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    let words = |flags: &str| flags.split_whitespace().map(str::to_string).collect();
+    if let Some(encoded) = env("CARGO_ENCODED_RUSTFLAGS") {
+        return Some(encoded.split('\x1f').map(str::to_string).collect());
+    }
+    if let Some(flags) = env("RUSTFLAGS") {
+        return Some(words(&flags));
+    }
+    let asked = [
+        "-Zunstable-options",
+        "config",
+        "get",
+        "--format",
+        "json-value",
+        "build.rustflags",
+    ];
+    let out = exec::run_env("cargo", &asked, root, &[("RUSTC_BOOTSTRAP", "1")]).ok();
+    match serde_json::from_str(out.filter(exec::Output::success)?.stdout.trim()).ok()? {
+        serde_json::Value::Array(flags) => flags
+            .iter()
+            .map(|flag| Some(flag.as_str()?.to_string()))
+            .collect(),
+        serde_json::Value::String(flags) => Some(words(&flags)),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Object(_) => None,
+    }
+}
+
+/// The rustflags a stable compiler takes, as `CARGO_ENCODED_RUSTFLAGS` reads them, where `flags`
+/// hold a nightly's `-Z`: a project tuned for a nightly still promises its code to that Rust.
+fn stable_only(flags: Vec<String>) -> Option<String> {
+    const TAKES_NEXT: [&str; 15] = [
+        "-C",
+        "--codegen",
+        "--cfg",
+        "--check-cfg",
+        "-L",
+        "-l",
+        "-A",
+        "-W",
+        "-D",
+        "-F",
+        "--allow",
+        "--warn",
+        "--deny",
+        "--forbid",
+        "--cap-lints",
+    ];
+    if !flags.iter().any(|flag| flag.starts_with("-Z")) {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut words = flags.into_iter();
+    while let Some(flag) = words.next() {
+        if TAKES_NEXT.contains(&flag.as_str()) {
+            kept.push(flag);
+            kept.extend(words.next());
+        } else if TAKES_NEXT.iter().any(|stable| flag.starts_with(stable)) {
+            kept.push(flag);
+        }
+    }
+    Some(kept.join("\x1f"))
 }
 
 /// The installed toolchain to test the promise on. A failed `rustup` listing is an error, not none.
@@ -749,7 +852,7 @@ fn channel(name: &str) -> &str {
 fn satisfies(channel: &str, promised: &str) -> Option<u64> {
     let want: Vec<&str> = promised.split('.').collect();
     let have: Vec<&str> = channel.split('.').collect();
-    if have.len() < want.len() || have[..want.len()] != want[..] {
+    if !have.starts_with(&want) {
         return None;
     }
     Some(
@@ -847,7 +950,7 @@ fn without_comment(line: &str) -> &str {
     for (at, byte) in line.bytes().enumerate() {
         match byte {
             b'"' => quoted = !quoted,
-            b'#' if !quoted => return line[..at].trim_end(),
+            b'#' if !quoted => return line.get(..at).unwrap_or(line).trim_end(),
             _ => {}
         }
     }
@@ -870,10 +973,8 @@ fn declared_version(line: &str) -> Option<String> {
 mod tests {
     use super::suite::*;
     use super::*;
-
-    fn root() -> &'static Path {
-        Path::new("/w/proj")
-    }
+    use crate::gates::testing::{ran, root};
+    use crate::run::report::Verdict;
 
     /// Every gate this file defines, so a test can hold them all to the same rules.
     fn all() -> [&'static Gate; 14] {
@@ -925,9 +1026,8 @@ mod tests {
     #[test]
     fn a_span_in_codespan_shape_is_read_and_keeps_the_rule_that_found_it() {
         let text = "warning[license-not-encountered]: license was not encountered\n   \u{250c}\u{2500} /w/proj/deny.toml:13:6\n   \u{2502}\n";
-        let found = spans(text, root());
         assert_eq!(
-            found.iter().map(Finding::render).collect::<Vec<_>>(),
+            Finding::rendered(&spans(text, root())),
             vec!["deny.toml:13: license-not-encountered: license was not encountered"]
         );
     }
@@ -936,7 +1036,8 @@ mod tests {
     fn an_advisory_keeps_the_identifier_someone_would_search_for() {
         let text = "error[vulnerability]: a crate has a known vulnerability\n   \u{250c}\u{2500} /w/proj/Cargo.lock:42:1\n";
         let found = spans(text, root());
-        assert_eq!(found[0].item.as_deref(), Some("vulnerability"));
+        let item = found.first().and_then(|finding| finding.item.as_deref());
+        assert_eq!(item, Some("vulnerability"));
     }
 
     #[test]
@@ -948,17 +1049,14 @@ mod tests {
     #[test]
     fn every_span_in_the_output_is_reported_not_only_the_first() {
         let text = "error: one\n --> /w/proj/a.rs:1:1\nerror: two\n --> /w/proj/b.rs:2:1\n";
-        let found = spans(text, root());
-        assert_eq!(
-            found.iter().map(Finding::render).collect::<Vec<_>>(),
-            vec!["a.rs:1: one", "b.rs:2: two"]
-        );
+        let found = Finding::rendered(&spans(text, root()));
+        assert_eq!(found, vec!["a.rs:1: one", "b.rs:2: two"]);
     }
 
     #[test]
     fn a_path_written_relative_with_a_dot_slash_loses_it() {
         let found = spans("error: typo\n  --> ./src/a.rs:3:9\n", root());
-        assert_eq!(found[0].file, "src/a.rs");
+        assert_eq!(found.first().unwrap().file, "src/a.rs");
     }
 
     #[test]
@@ -977,43 +1075,45 @@ mod tests {
         assert_eq!(verdict(&out, root()), Outcome::passed());
     }
 
+    /// `read` judges a tool that printed `stdout` and `stderr` and ended with `code`: it passes
+    /// only where `expected` is a pass, and reports `said`.
+    fn judged(
+        read: impl Fn(&exec::Output) -> Outcome,
+        (code, stdout, stderr): (i32, &str, &str),
+        expected: Verdict,
+        said: &[&str],
+    ) {
+        let outcome = read(&exec::Output::of(Some(code), stdout, stderr));
+        assert_eq!(outcome.passed, expected == Verdict::Pass);
+        assert_eq!(Finding::rendered(&outcome.findings), said);
+    }
+
     #[test]
     fn a_tool_that_exited_clean_still_reports_the_advisory_it_printed() {
-        let out = exec::Output::of(
-            Some(0),
-            "",
-            "warning[unmaintained]: crate is unmaintained\n  ┌─ /w/proj/Cargo.lock:12:1\n",
-        );
-        let outcome = verdict(&out, root());
-        assert!(outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            vec!["Cargo.lock:12: unmaintained: crate is unmaintained"]
+        let advisory =
+            "warning[unmaintained]: crate is unmaintained\n  ┌─ /w/proj/Cargo.lock:12:1\n";
+        let said = ["Cargo.lock:12: unmaintained: crate is unmaintained"];
+        judged(
+            |out| verdict(out, root()),
+            (0, "", advisory),
+            Verdict::Pass,
+            &said,
         );
     }
 
     #[test]
     fn a_failing_tool_carries_the_spans_from_both_streams() {
-        let out = exec::Output::of(
-            Some(101),
+        let (stdout, stderr) = (
             "error: b\n --> /w/proj/b.rs:2:1\n",
             "error: a\n --> /w/proj/a.rs:1:1\n",
         );
-        let outcome = verdict(&out, root());
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            vec!["a.rs:1: a", "b.rs:2: b"]
+        let said = ["a.rs:1: a", "b.rs:2: b"];
+        judged(
+            |out| verdict(out, root()),
+            (101, stdout, stderr),
+            Verdict::Tripped,
+            &said,
         );
-    }
-
-    #[test]
-    fn an_error_is_told_from_a_warning_where_the_tool_said_which() {
-        assert!(note("error[E0425]: cannot find value").unwrap().error);
-        assert!(!note("warning: unused import").unwrap().error);
-        let both = "warning: w\n --> /w/proj/a.rs:1:1\nerror: e\n --> /w/proj/b.rs:2:1\n";
-        let rendered: Vec<String> = errors(both, root()).iter().map(Finding::render).collect();
-        assert_eq!(rendered, ["b.rs:2: e"]);
     }
 
     #[test]
@@ -1040,6 +1140,166 @@ mod tests {
         assert_eq!(
             noted,
             ["Cargo.toml:9: unused workspace dependency `thiserror`"]
+        );
+    }
+
+    /// The oldest stable Rust gets the flags it takes, where a nightly's `-Z` shows the rest are
+    /// for a nightly; flags with no `-Z` stay cargo's own.
+    #[test]
+    fn the_promise_is_checked_without_the_flags_only_a_nightly_takes() {
+        let (names, flags) = target_flags(
+            "wasm32-unknown-unknown\nx86_64-unknown-linux-gnu\n",
+            "-C\x1fopt-level=1",
+        );
+        let wasm = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
+        assert_eq!(
+            (names.first().map(String::as_str), flags.as_str()),
+            (Some(wasm), "-C opt-level=1")
+        );
+        assert_eq!(
+            target_flags("", "").1,
+            "--cfg=chock_msrv",
+            "an empty value would not replace them"
+        );
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let nightly = words(
+            "-Zunstable-options --jobs-frontend=8 -C opt-level=1 --cfg=tokio -Z threads=8 -Dwarnings",
+        );
+        let kept = stable_only(nightly).unwrap();
+        assert_eq!(
+            kept.split('\x1f').collect::<Vec<_>>(),
+            ["-C", "opt-level=1", "--cfg=tokio", "-Dwarnings"]
+        );
+        assert_eq!(stable_only(words("-Zthreads=8")).as_deref(), Some(""));
+        assert_eq!(stable_only(words("-C target-cpu=native")), None);
+    }
+
+    /// The suite, the deep check of unused dependencies and the build on the oldest Rust.
+    #[test]
+    fn a_suite_or_a_build_that_passed_is_a_pass_with_nothing_to_point_at() {
+        let out = ran("", Some(0));
+        assert_eq!(read_suite(&out, root()), Outcome::passed());
+        assert_eq!(read_deep(&out, root()).unwrap(), Outcome::passed());
+        assert_eq!(read_msrv(&out, "1.85", root()).unwrap(), Outcome::passed());
+    }
+
+    #[test]
+    fn a_test_nextest_named_on_both_streams_is_one_finding() {
+        let line = "        FAIL [   0.004s] walkdir tests::recursive::empty_follow\n";
+        let said = ["walkdir tests::recursive::empty_follow: this test failed"];
+        judged(
+            |out| read_suite(out, root()),
+            (100, line, line),
+            Verdict::Tripped,
+            &said,
+        );
+    }
+
+    #[test]
+    fn a_suite_that_failed_names_the_tests_that_failed() {
+        let failed = "        FAIL [   0.004s] chock a_rule_that_holds\n";
+        let said = ["chock a_rule_that_holds: this test failed"];
+        judged(
+            |out| read_suite(out, root()),
+            (100, failed, ""),
+            Verdict::Tripped,
+            &said,
+        );
+    }
+
+    #[test]
+    fn a_runner_stage_that_named_a_measure_getting_worse_reports_that_measure() {
+        let worse = "worse sparse 122 -> 130\nworse dead_items 0 -> 2\n";
+        let out = (1, worse, "Error: 2 measure(s) got worse\n");
+        let said = [
+            "dead_items: got worse: 0 to 2",
+            "sparse: got worse: 122 to 130",
+        ];
+        judged(|out| read_suite(out, root()), out, Verdict::Tripped, &said);
+    }
+
+    #[test]
+    fn a_measure_named_on_both_streams_is_reported_once() {
+        let out = (
+            1,
+            "worse sparse 1 -> 2\n",
+            "worse sparse 1 -> 2\nError: 1 measure(s) got worse\n",
+        );
+        let said = ["sparse: got worse: 1 to 2"];
+        judged(|out| read_suite(out, root()), out, Verdict::Tripped, &said);
+    }
+
+    #[test]
+    fn a_crate_that_would_not_build_is_reported_at_the_span_rustc_gave() {
+        let erred = "error[E0432]: unresolved import\n --> /w/proj/src/a.rs:3:5\n";
+        let said = ["src/a.rs:3: E0432: unresolved import"];
+        judged(
+            |out| read_suite(out, root()),
+            (101, "", erred),
+            Verdict::Tripped,
+            &said,
+        );
+    }
+
+    #[test]
+    fn a_crate_that_no_longer_builds_on_its_oldest_rust_is_reported_at_the_span() {
+        let erred = "error[E0658]: let...else is unstable\n --> /w/proj/src/a.rs:9:5\n";
+        let msrv = |out: &exec::Output| read_msrv(out, "1.64", root()).unwrap();
+        let said = ["src/a.rs:9: E0658: let...else is unstable"];
+        judged(msrv, (101, "", erred), Verdict::Tripped, &said);
+    }
+
+    #[test]
+    fn a_missing_toolchain_is_told_from_a_compile_error_and_names_how_to_install() {
+        let named = "error: toolchain '1.61-x86_64-unknown-linux-gnu' is not installed\n\
+                     help: run `rustup toolchain install 1.61-x86_64-unknown-linux-gnu` to install it\n";
+        for (stderr, want) in [
+            (
+                named,
+                Some("run `rustup toolchain install 1.61-x86_64-unknown-linux-gnu`"),
+            ),
+            (
+                "error: toolchain '1.61' is not installed\n",
+                Some("install it with `rustup toolchain install`"),
+            ),
+            ("error[E0432]: unresolved import\n --> src/a.rs:1:5\n", None),
+        ] {
+            assert_eq!(missing_toolchain(stderr).as_deref(), want, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn an_error_is_told_from_a_warning_where_the_tool_said_which() {
+        assert!(note("error[E0425]: cannot find value").unwrap().error);
+        assert!(!note("warning: unused import").unwrap().error);
+        let both = "warning: w\n --> /w/proj/a.rs:1:1\nerror: e\n --> /w/proj/b.rs:2:1\n";
+        let rendered = Finding::rendered(&errors(both, root()));
+        assert_eq!(rendered, ["b.rs:2: e"]);
+    }
+
+    /// The flags come from the environment first, then from the project's cargo config.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn the_flags_cargo_would_pass_come_from_the_environment_or_the_config() {
+        let config = "[build]\nrustflags = [\"-Zthreads=8\", \"-Cdebuginfo=0\"]\n";
+        let dir = crate::testdir::tree("rustflags", &[(".cargo/config.toml", config)]);
+        let owned =
+            |flags: &[&str]| Some(flags.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert_eq!(
+            configured_rustflags(&dir, &|_| None),
+            owned(&["-Zthreads=8", "-Cdebuginfo=0"])
+        );
+        let set = |wanted: &'static str, value: &'static str| {
+            move |name: &str| (name == wanted).then(|| value.to_string())
+        };
+        assert_eq!(
+            configured_rustflags(&dir, &set("RUSTFLAGS", "-Zx -Cy")),
+            owned(&["-Zx", "-Cy"])
+        );
+        let encoded = set("CARGO_ENCODED_RUSTFLAGS", "-Za\x1f-C b");
+        assert_eq!(
+            configured_rustflags(&dir, &encoded),
+            owned(&["-Za", "-C b"])
         );
     }
 
@@ -1223,12 +1483,8 @@ mod tests {
         let found = read_udeps(json, Path::new("/w")).unwrap();
         let unified = BTreeSet::from(["Cargo.toml#proc-macro2".to_string()]);
         let left = without_unified(found.clone(), &unified);
-        let named: Vec<_> = left
-            .findings
-            .iter()
-            .filter_map(|f| f.item.as_deref())
-            .collect();
-        assert_eq!((left.passed, named), (false, vec!["itoa"]));
+        assert!(!left.passed);
+        assert_eq!(crate::gates::testing::items(&left.findings), ["itoa"]);
         let both = BTreeSet::from([
             "Cargo.toml#proc-macro2".to_string(),
             "Cargo.toml#itoa".to_string(),
@@ -1250,7 +1506,7 @@ mod tests {
         };
         assert!(!passed);
         assert_eq!(
-            findings.iter().map(Finding::render).collect::<Vec<_>>(),
+            Finding::rendered(&findings),
             [
                 "Cargo.toml: serde: nothing compiled from this crate uses this dependencies entry",
                 "Cargo.toml: tempfile: nothing compiled from this crate uses this dev-dependencies entry"
@@ -1426,91 +1682,7 @@ mod tests {
     }
 
     fn ctx_here() -> Ctx {
-        Ctx::for_root(
-            std::path::PathBuf::from("."),
-            crate::run::baseline::Baseline::empty("0.1.0"),
-        )
-    }
-
-    #[test]
-    fn a_toolchain_this_machine_lacks_is_reported_with_the_command_that_installs_it() {
-        let stderr = "error: toolchain '1.61-x86_64-unknown-linux-gnu' is not installed\n\
-                      help: run `rustup toolchain install 1.61-x86_64-unknown-linux-gnu` to install it\n";
-        assert_eq!(
-            missing_toolchain(stderr),
-            Some("run `rustup toolchain install 1.61-x86_64-unknown-linux-gnu`".to_string())
-        );
-    }
-
-    #[test]
-    fn a_refusal_with_no_help_line_still_names_how_to_install() {
-        let stderr = "error: toolchain '1.61' is not installed\n";
-        assert_eq!(
-            missing_toolchain(stderr),
-            Some("install it with `rustup toolchain install`".to_string())
-        );
-    }
-
-    #[test]
-    fn a_real_compile_error_is_not_mistaken_for_a_missing_toolchain() {
-        let stderr = "error[E0432]: unresolved import\n --> src/a.rs:1:5\n";
-        assert_eq!(missing_toolchain(stderr), None);
-    }
-
-    #[test]
-    fn a_suite_that_passed_is_a_pass_with_nothing_to_point_at() {
-        let out = ran("", Some(0));
-        assert_eq!(read_suite(&out, root()), Outcome::passed());
-    }
-
-    #[test]
-    fn a_test_nextest_named_on_both_streams_is_one_finding() {
-        let line = "        FAIL [   0.004s] walkdir tests::recursive::empty_follow\n";
-        let out = exec::Output::of(Some(100), line, line);
-        let rendered: Vec<String> = Finding::rendered(&read_suite(&out, root()).findings);
-        assert_eq!(
-            rendered,
-            vec!["walkdir tests::recursive::empty_follow: this test failed"]
-        );
-    }
-
-    #[test]
-    fn a_suite_that_failed_names_the_tests_that_failed() {
-        let out = exec::Output::of(
-            Some(100),
-            "        FAIL [   0.004s] chock a_rule_that_holds\n",
-            "",
-        );
-        let outcome = read_suite(&out, root());
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            vec!["chock a_rule_that_holds: this test failed"]
-        );
-    }
-
-    #[test]
-    fn a_runner_stage_that_named_a_measure_getting_worse_reports_that_measure() {
-        let worse = "worse sparse 122 -> 130\nworse dead_items 0 -> 2\n";
-        let out = exec::Output::of(Some(1), worse, "Error: 2 measure(s) got worse\n");
-        let outcome = read_suite(&out, root());
-        assert!(!outcome.passed);
-        let said = [
-            "dead_items: got worse: 0 to 2",
-            "sparse: got worse: 122 to 130",
-        ];
-        assert_eq!(Finding::rendered(&outcome.findings), said);
-    }
-
-    #[test]
-    fn a_measure_named_on_both_streams_is_reported_once() {
-        let out = exec::Output::of(
-            Some(1),
-            "worse sparse 1 -> 2\n",
-            "worse sparse 1 -> 2\nError: 1 measure(s) got worse\n",
-        );
-        let rendered: Vec<String> = Finding::rendered(&read_suite(&out, root()).findings);
-        assert_eq!(rendered, vec!["sparse: got worse: 1 to 2"]);
+        Ctx::at(Path::new("."))
     }
 
     #[test]
@@ -1518,27 +1690,6 @@ mod tests {
         assert_eq!(worse("worse things have happened"), None);
         assert_eq!(worse("worse sparse"), None);
         assert!(worse("worse sparse 1 -> 2").is_some());
-    }
-
-    #[test]
-    fn a_crate_that_would_not_build_is_reported_at_the_span_rustc_gave() {
-        let out = exec::Output::of(
-            Some(101),
-            "",
-            "error[E0432]: unresolved import\n --> /w/proj/src/a.rs:3:5\n",
-        );
-        let outcome = read_suite(&out, root());
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            vec!["src/a.rs:3: E0432: unresolved import"]
-        );
-    }
-
-    #[test]
-    fn a_tree_the_compiler_finds_no_unused_dependency_in_passes_the_deep_check() {
-        let out = ran("", Some(0));
-        assert_eq!(read_deep(&out, root()).unwrap(), Outcome::passed());
     }
 
     #[test]
@@ -1675,27 +1826,6 @@ mod tests {
         assert_eq!(err, promised);
     }
 
-    #[test]
-    fn a_crate_that_still_builds_on_its_oldest_rust_passes() {
-        let out = ran("", Some(0));
-        assert_eq!(read_msrv(&out, "1.85", root()).unwrap(), Outcome::passed());
-    }
-
-    #[test]
-    fn a_crate_that_no_longer_builds_on_its_oldest_rust_is_reported_at_the_span() {
-        let out = exec::Output::of(
-            Some(101),
-            "",
-            "error[E0658]: let...else is unstable\n --> /w/proj/src/a.rs:9:5\n",
-        );
-        let outcome = read_msrv(&out, "1.64", root()).unwrap();
-        assert!(!outcome.passed);
-        assert_eq!(
-            Finding::rendered(&outcome.findings),
-            vec!["src/a.rs:9: E0658: let...else is unstable"]
-        );
-    }
-
     fn said(outcome: &Outcome) -> Vec<String> {
         Finding::rendered(&outcome.findings)
     }
@@ -1768,10 +1898,7 @@ mod tests {
     #[test]
     fn a_file_with_many_hunks_is_named_once() {
         let out = "Diff in /w/src/a.rs:3:\nDiff in /w/src/a.rs:99:\nDiff in /w/src/b.rs:7:\n";
-        let rendered: Vec<String> = unformatted(out, Path::new("/w"))
-            .iter()
-            .map(Finding::render)
-            .collect();
+        let rendered = Finding::rendered(&unformatted(out, Path::new("/w")));
         assert_eq!(
             rendered,
             vec![
@@ -1835,10 +1962,6 @@ mod tests {
         assert!(formatted(&clean, Path::new("/w")).unwrap().passed);
     }
 
-    fn ran(stdout: &str, code: Option<i32>) -> exec::Output {
-        exec::Output::of(code, stdout, "it broke")
-    }
-
     fn coloured(message: &str) -> exec::Output {
         exec::Output::of(
             Some(1),
@@ -1849,16 +1972,13 @@ mod tests {
 
     #[test]
     fn the_tests_that_failed_only_the_second_time_are_named() {
-        let db = "ws db::tests::a_second_open_reuses_the_file";
-        let fs = "ws fs::tests::a_scratch_dir_is_removed";
+        let store = "ws db::tests::a_second_open_reuses_the_file";
+        let dir = "ws fs::tests::a_scratch_dir_is_removed";
         let failed = |test: &str, took: &str| format!("        FAIL [   {took}s] {test}\n");
-        let second = exec::Output::of(Some(100), &failed(db, "0.005"), &failed(fs, "1.200"));
+        let second = exec::Output::of(Some(100), &failed(store, "0.005"), &failed(dir, "1.200"));
         let findings = failed_twice(&second, Path::new("/w"));
-        let named: Vec<_> = findings
-            .iter()
-            .filter_map(|it| it.item.as_deref())
-            .collect();
-        assert_eq!(named, [db, fs]);
+        let named = crate::gates::testing::items(&findings);
+        assert_eq!(named, [store, dir]);
     }
 
     /// A suite that leaves a file behind passes once and fails the second time in the same tree.
@@ -1867,8 +1987,7 @@ mod tests {
     fn a_suite_that_leaves_a_file_behind_fails_its_second_run_and_a_clean_one_passes_both() {
         let dir = crate::testdir::make("tools-idempotent");
         let run = |gate: fn(&Ctx) -> Result<Outcome, String>, argv: &[&str]| {
-            let baseline = crate::run::baseline::Baseline::empty("0.1.0");
-            let mut ctx = Ctx::for_root(dir.to_path_buf(), baseline);
+            let mut ctx = Ctx::at(&dir);
             ctx.runner.argv = argv.iter().map(|arg| (*arg).to_string()).collect();
             gate(&ctx)
         };
@@ -1906,13 +2025,10 @@ mod tests {
     fn a_second_run_that_named_no_test_still_reports_that_it_failed() {
         let second = exec::Output::of(Some(101), "==> unit\n\n==> e2e\n", "killed");
         let findings = failed_twice(&second, Path::new("/w"));
-        let named: Vec<&str> = findings
-            .iter()
-            .filter_map(|finding| finding.item.as_deref())
-            .collect();
+        let named = crate::gates::testing::items(&findings);
         assert_eq!(named, vec!["idempotent"]);
         assert_eq!(
-            findings[0].message,
+            findings.first().unwrap().message,
             "the suite passed once and failed the second time in the same tree; stdout ends: \
              ==> unit | ==> e2e; stderr ends: killed"
         );

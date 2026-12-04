@@ -10,48 +10,46 @@ use crate::gates::metrics::{dead, prodlines};
 use crate::gates::outpost::{Tested, UNKNOWN};
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::Finding;
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement, Outcome};
 
 /// Counts syntax that is about to be wrong, as outpost's hazard lenses read it.
-pub const HAZARDS: Gate = Gate {
-    name: "hazards",
-    about: "syntax that is about to be wrong — a value spliced into a command, a comparison whose \
-            halves match, a loop re-reading what it just read; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::Ratchet {
+pub const HAZARDS: Gate = Gate::new(
+    "hazards",
+    Group::OptIn,
+    Kind::Ratchet {
         measure: hazards,
-        // Keyed by file, so a hazard in a file that had none shows as new debt there.
+
         keys: Keys::Items,
         unit: "hazard(s)",
     },
-};
+    "syntax that is about to be wrong — a value spliced into a command, a comparison whose \
+     halves match, a loop re-reading what it just read; needs `outpost`",
+)
+.reading(OUTPOST);
 
 /// Counts shipped Rust that nothing reaches, or that only its own tests reach.
-pub const UNREFERENCED: Gate = Gate {
-    name: "unreferenced",
-    about: "shipped Rust that nothing reaches, or that only its own tests reach; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::Ratchet {
+pub const UNREFERENCED: Gate = Gate::new(
+    "unreferenced",
+    Group::OptIn,
+    Kind::Ratchet {
         measure: unreferenced,
         keys: Keys::Items,
         unit: "line(s) no shipped path reaches",
     },
-};
+    "shipped Rust that nothing reaches, or that only its own tests reach; needs `outpost`",
+)
+.reading(OUTPOST);
 
 /// Counts the regions outpost could not read, where no lens judged the code.
-pub const UNREAD: Gate = Gate {
-    name: "unread",
-    about: "regions outpost could not read, so no lens judged them; an advisory that never fails, \
-            because a grammar lagging the language is nobody's debt to pay; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::Binary(unread),
-};
+pub const UNREAD: Gate = Gate::new(
+    "unread",
+    Group::OptIn,
+    Kind::Binary(unread),
+    "regions outpost could not read, so no lens judged them; an advisory that never fails, \
+     because a grammar lagging the language is nobody's debt to pay; needs `outpost`",
+)
+.reading(OUTPOST);
 
 /// Regions Outpost's grammar could not model, reported but never ratcheted: the gap is the tool's.
 fn unread(ctx: &Ctx) -> Result<Outcome, String> {
@@ -76,20 +74,19 @@ fn gap(at: &str) -> Finding {
 }
 
 /// Keeps a retired hazard lens from reading as hazards that someone fixed.
-pub const LENSES: Gate = Gate {
-    name: "lenses",
-    about: "every hazard lens outpost still reports, so one retired does not read as the hazards \
-            being fixed; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::AnnotatedRatchet {
+pub const LENSES: Gate = Gate::new(
+    "lenses",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure: lenses,
-        // One row per lens, zeros included, so a missing row means the lens was retired.
+
         keys: Keys::Census,
         unit: "hazard(s)",
     },
-};
+    "every hazard lens outpost still reports, so one retired does not read as the hazards \
+     being fixed; needs `outpost`",
+)
+.reading(OUTPOST);
 
 fn hazards(ctx: &Ctx) -> Result<Series, String> {
     read_hazards(super::once(ctx)?)
@@ -361,36 +358,20 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_function_the_graph_and_the_tree_both_say_nothing_reaches_is_reported() {
-        let dir = Held::tree(
-            "intel-unreferenced",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn helper() {}\n"),
-            ],
-        );
         let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production"}]}"#;
-        let series = read_unreferenced(&said(json), &dir).unwrap();
+        let series = unreferenced("intel-unreferenced", "fn helper() {}\n", json).unwrap();
         assert_eq!(series.get("src/lib.rs#helper"), Some(21));
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_function_the_tree_names_again_is_reported_when_the_graph_knows_all_its_callers() {
-        let dir = Held::tree(
-            "intel-named-again",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                (
-                    "src/lib.rs",
-                    "fn helper() {}\nconst WHY: &str = \"helper\";\n#[test]\nfn t() { helper(); }\n",
-                ),
-            ],
-        );
+        let lib = "fn helper() {}\nconst WHY: &str = \"helper\";\n#[test]\nfn t() { helper(); }\n";
         let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production",
              "callers":"tests_only"}]}"#;
-        let series = read_unreferenced(&said(json), &dir).unwrap();
+        let series = unreferenced("intel-named-again", lib, json).unwrap();
         assert_eq!(series.get("src/lib.rs#helper"), Some(21));
     }
 
@@ -405,35 +386,22 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_method_reached_through_a_trait_is_not_reported() {
-        let dir = Held::tree(
-            "intel-trait-method",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                (
-                    "src/lib.rs",
-                    "struct S;\ntrait T { fn go(&self); }\nimpl T for S { fn go(&self) {} }\n",
-                ),
-            ],
-        );
+        let lib = "struct S;\ntrait T { fn go(&self); }\nimpl T for S { fn go(&self) {} }\n";
         let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"go","lines":4,"origin":"production"}]}"#;
-        assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), Series::new());
+        assert_eq!(
+            unreferenced("intel-trait-method", lib, json).unwrap(),
+            Series::new()
+        );
     }
 
-    /// The shape of corbin's JNI bridge: the graph walks from no export, so it finds the export and
-    /// every helper only the export calls.
+    /// The shape of a JNI bridge: the graph walks from no export, so it finds the export and every
+    /// helper only the export calls.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn what_an_exported_symbol_alone_calls_is_reached_through_it() {
         let src = "#[unsafe(no_mangle)]\npub unsafe extern \"system\" fn Java_a_B_c() { read(); }\n\
                    fn read() -> u8 { mount_of() }\nfn mount_of() -> u8 { 0 }\nfn lonely() {}\n";
-        let dir = Held::tree(
-            "intel-export-reaches",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", src),
-            ],
-        );
         let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"Java_a_B_c","lines":3,"origin":"production"},
             {"path":"src/lib.rs","name":"read","lines":3,"origin":"production"},
@@ -441,7 +409,10 @@ mod tests {
             {"path":"src/lib.rs","name":"lonely","lines":3,"origin":"production"}]}"#;
         let mut lonely = Series::new();
         lonely.set("src/lib.rs#lonely", 3);
-        assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), lonely);
+        assert_eq!(
+            unreferenced("intel-export-reaches", src, json).unwrap(),
+            lonely
+        );
     }
 
     #[expect(
@@ -482,32 +453,26 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn an_entity_in_a_language_this_scan_cannot_read_is_left_alone() {
-        let dir = Held::tree(
-            "intel-other-language",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn helper() {}\n"),
-            ],
-        );
         let json = r#"{"files_indexed":2,"lines_unknown_callers":0,"found":[
             {"path":"py/app.py","name":"read","lines":12,"origin":"production"}]}"#;
-        assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), Series::new());
+        let series = unreferenced("intel-other-language", "fn helper() {}\n", json);
+        assert_eq!(series.unwrap(), Series::new());
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_outpost_named_and_the_tree_does_not_hold_stops_the_gate() {
-        let dir = Held::tree(
-            "intel-absent-file",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn helper() {}\n"),
-            ],
-        );
         let json = r#"{"files_indexed":2,"lines_unknown_callers":0,"found":[
             {"path":"src/gone.rs","name":"helper","lines":3,"origin":"production"}]}"#;
-        let err = read_unreferenced(&said(json), &dir).unwrap_err();
+        let err = unreferenced("intel-absent-file", "fn helper() {}\n", json).unwrap_err();
         assert!(err.starts_with("outpost indexed src/gone.rs"), "{err}");
+    }
+
+    /// What `read_unreferenced` finds from Outpost's `json` in a crate whose one source is `lib`.
+    fn unreferenced(name: &str, lib: &str, json: &str) -> Result<Series, String> {
+        let manifest = ("Cargo.toml", "[package]\nname = \"p\"\n");
+        let dir = Held::tree(name, &[manifest, ("src/lib.rs", lib)]);
+        read_unreferenced(&said(json), &dir)
     }
 
     fn unreached(path: &str, name: &str, lines: u64, origin: &str) -> Unreached {
@@ -548,13 +513,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn code_outpost_calls_test_code_is_no_row_and_code_it_cannot_place_is() {
-        let dir = Held::tree(
-            "intel-origins",
-            &[
-                ("Cargo.toml", "[package]\nname = \"p\"\n"),
-                ("src/lib.rs", "fn one() {}\nfn two() {}\nfn three() {}\n"),
-            ],
-        );
+        let lib = "fn one() {}\nfn two() {}\nfn three() {}\n";
         let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
             {"path":"src/lib.rs","name":"one","lines":1,"origin":"test"},
             {"path":"src/lib.rs","name":"two","lines":1,"origin":"unknown"},
@@ -563,7 +522,7 @@ mod tests {
         let mut held = Series::new();
         held.set("src/lib.rs#two", 1);
         held.set("src/lib.rs#three", 1);
-        assert_eq!(read_unreferenced(&said(json), &dir).unwrap(), held);
+        assert_eq!(unreferenced("intel-origins", lib, json).unwrap(), held);
     }
 
     #[test]

@@ -62,13 +62,9 @@ pub struct Rules {
 impl Rules {
     /// Whether `gate` is on and walks into this file; `skips` is the gate's own directory filter.
     fn speaks(&self, gate: &str, skips: &dyn Fn(&str) -> bool) -> bool {
-        self.config.as_ref().is_none_or(|config| config.is_on(gate)) && self.walked_into(skips)
-    }
-
-    /// Whether a gate with the directory filter `skips` walks into this file, which no build
-    /// directory holds.
-    fn walked_into(&self, skips: &dyn Fn(&str) -> bool) -> bool {
-        !self.shown.split('/').any(skips) && !crate::project::in_build_dir(&self.shown)
+        self.config.as_ref().is_none_or(|config| config.is_on(gate))
+            && !self.shown.split('/').any(skips)
+            && !crate::project::in_build_dir(&self.shown)
     }
 
     /// An edited file is always one the change touches, so `clean_when_touched` holds it to zero.
@@ -148,8 +144,8 @@ fn promise_near(root: &std::path::Path, shown: &str) -> Option<Release> {
         std::fs::read_to_string(root.join(dir).join(crate::project::MANIFEST)).ok()
     };
     let mut dir = std::path::Path::new(shown).parent();
-    while let Some(at) = dir {
-        if let Some(text) = manifest(at) {
+    while let Some(folder) = dir {
+        if let Some(text) = manifest(folder) {
             let inherited = || {
                 let root = manifest(std::path::Path::new(""))?;
                 inherits(&text)
@@ -159,7 +155,7 @@ fn promise_near(root: &std::path::Path, shown: &str) -> Option<Release> {
             let promise = tools::rust_version(&text).or_else(inherited)?;
             return Release::parse(&promise);
         }
-        dir = at.parent();
+        dir = folder.parent();
     }
     None
 }
@@ -289,51 +285,41 @@ fn comments(path: &str, src: &str) -> Vec<Finding> {
 
 fn too_complicated(path: &str, src: &str, rules: &Rules) -> Vec<Finding> {
     let limit = u64::from(complexity::HARD_TO_FOLLOW);
-    complexity::functions(src, path).map_or_else(
-        |_| Vec::new(),
-        |found| {
-            found
-                .into_iter()
-                .filter(|one| {
-                    let score = u64::from(one.score);
-                    rules.over("complexity", &complexity::skipped, &one.name, score, limit)
-                })
-                .map(|one| {
-                    Finding::at(
-                        path,
-                        &format!(
-                            "{}: {} cognitive, over {}",
-                            one.name,
-                            one.score,
-                            complexity::HARD_TO_FOLLOW
-                        ),
-                    )
-                    .line(one.line)
-                })
-                .collect()
-        },
-    )
+    let found = complexity::functions(src, path).into_iter().flatten();
+    found
+        .filter(|one| {
+            let score = u64::from(one.score);
+            rules.over("complexity", &complexity::skipped, &one.name, score, limit)
+        })
+        .map(|one| {
+            Finding::at(
+                path,
+                &format!(
+                    "{}: {} cognitive, over {}",
+                    one.name,
+                    one.score,
+                    complexity::HARD_TO_FOLLOW
+                ),
+            )
+            .line(one.line)
+        })
+        .collect()
 }
 
 fn too_deep(path: &str, src: &str, rules: &Rules) -> Vec<Finding> {
-    nesting::depths(src).map_or_else(
-        |_| Vec::new(),
-        |found| {
-            found
-                .into_iter()
-                .filter(|(name, depth)| {
-                    let past = u64::from(depth.saturating_sub(nesting::SHALLOW));
-                    rules.over("nesting", &not_production, name, past, 0)
-                })
-                .map(|(name, depth)| {
-                    Finding::at(
-                        path,
-                        &format!("{name}: nested {depth} deep, over {}", nesting::SHALLOW),
-                    )
-                })
-                .collect()
-        },
-    )
+    let found = nesting::depths(src).into_iter().flatten();
+    found
+        .filter(|(name, depth)| {
+            let past = u64::from(depth.saturating_sub(nesting::SHALLOW));
+            rules.over("nesting", &not_production, name, past, 0)
+        })
+        .map(|(name, depth)| {
+            Finding::at(
+                path,
+                &format!("{name}: nested {depth} deep, over {}", nesting::SHALLOW),
+            )
+        })
+        .collect()
 }
 
 /// Where each hook firing is recorded, so `doctor` can tell a silent hook from a clean tree.
@@ -571,14 +557,11 @@ mod tests {
     fn explain_reads_the_held_files_from_the_baseline() {
         let dir = crate::testdir::make("edited-behind-held");
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::create_dir_all(dir.join(".chock")).unwrap();
         std::fs::write(dir.join("src/a.rs"), HELD).unwrap();
-        let held = holding(&[("slop", "src/a.rs", 1), ("slop", "src/gone.rs", 1)]);
-        std::fs::write(
-            dir.join(crate::run::baseline::FILE),
-            crate::project::document::render(&held),
-        )
-        .unwrap();
+        put_record(
+            &dir,
+            &holding(&[("slop", "src/a.rs", 1), ("slop", "src/gone.rs", 1)]),
+        );
         let mut passed = crate::run::report::GateReport::new(
             "slop",
             crate::run::report::Verdict::Pass,
@@ -632,7 +615,7 @@ mod tests {
         assert_eq!(told("src/big.rs", &["slop"], 0), [""; 0]);
         assert_eq!(told("tests/big.rs", &["bigfiles"], 0), [""; 0]);
         assert_eq!(rendered("src/big.rs", &big), over);
-        assert_eq!(rendered("src/big.rs", &big[1..]), [""; 0]);
+        assert_eq!(rendered("src/big.rs", big.get(1..).unwrap()), [""; 0]);
     }
 
     #[test]
@@ -681,13 +664,15 @@ mod tests {
         );
     }
 
+    /// The rules of `src/lib.rs` with `slop` and `phrases` on, each holding one finding there.
+    fn held_lib() -> Rules {
+        let held = holding(&[("slop", "src/lib.rs", 1), ("phrases", "src/lib.rs#a", 1)]);
+        at("src/lib.rs", &["slop", "phrases"], held)
+    }
+
     #[test]
     fn a_counted_key_reports_all_of_its_own_once_past_what_is_held() {
-        let rules = at(
-            "src/lib.rs",
-            &["slop", "phrases"],
-            holding(&[("slop", "src/lib.rs", 1), ("phrases", "src/lib.rs#a", 1)]),
-        );
+        let rules = held_lib();
         let block = |line: u32| Finding::at("src/lib.rs", "comment block").line(line);
         let phrase = |text: &str| Finding::at("src/lib.rs", "no").item(text);
         assert_eq!(rules.past("slop", &NOWHERE, vec![block(1)]), Vec::new());
@@ -715,11 +700,7 @@ mod tests {
 
     #[test]
     fn a_gate_held_clean_where_touched_reports_what_the_baseline_holds() {
-        let mut rules = at(
-            "src/lib.rs",
-            &["slop", "phrases"],
-            holding(&[("slop", "src/lib.rs", 1), ("phrases", "src/lib.rs#a", 1)]),
-        );
+        let mut rules = held_lib();
         rules.config.as_mut().unwrap().clean_when_touched = Some(vec!["slop".to_string()]);
         let block = Finding::at("src/lib.rs", "comment block").line(1);
         let phrase = Finding::at("src/lib.rs", "no").item("a");
@@ -746,12 +727,7 @@ mod tests {
             [format!("{file}: f: nested 5 deep, over 4")],
             "nothing is held yet"
         );
-        let held = holding(&[("nesting", "src/a.rs#f", 1)]);
-        std::fs::write(
-            dir.join(crate::run::baseline::FILE),
-            crate::project::document::render(&held),
-        )
-        .unwrap();
+        put_record(&dir, &holding(&[("nesting", "src/a.rs#f", 1)]));
         assert_eq!(
             told(),
             Vec::<String>::new(),
@@ -839,10 +815,9 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn phrases_come_from_the_project_config_less_those_it_allows_in_that_file() {
         let dir = crate::testdir::make("edited-forbidden");
-        let named = |path: &str| dir.join(path).to_string_lossy().into_owned();
         let phrases = |root: Option<&std::path::Path>, path: &str| rules_for(root, path).forbidden;
         assert_eq!(phrases(None, "src/lib.rs"), Vec::new());
-        assert_eq!(phrases(Some(&dir), &named("src/lib.rs")), Vec::new());
+        assert_eq!(phrases(Some(&dir), &under(&dir, "src/lib.rs")), Vec::new());
         let listed = vec![crate::project::config::Forbidden {
             text: "§".to_string(),
             why: "cite the file".to_string(),
@@ -852,8 +827,11 @@ mod tests {
         configured(&dir, &["phrases"], |config| {
             config.forbidden = Some(listed.clone());
         });
-        assert_eq!(phrases(Some(&dir), &named("src/lib.rs")), listed);
-        assert_eq!(phrases(Some(&dir), &named("plans/083.md")), Vec::new());
+        assert_eq!(phrases(Some(&dir), &under(&dir, "src/lib.rs")), listed);
+        assert_eq!(
+            phrases(Some(&dir), &under(&dir, "plans/083.md")),
+            Vec::new()
+        );
     }
 
     /// A seam whose `only` names the file does not apply there; one that does not is reported.
@@ -861,7 +839,6 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_path_used_past_its_seam_is_reported_as_the_file_is_written() {
         let dir = crate::testdir::make("edited-seams");
-        let named = |path: &str| dir.join(path).to_string_lossy().into_owned();
         let seam = crate::project::config::Seam {
             path: Some("iroh".to_string()),
             only: vec!["src/net/**".to_string()],
@@ -873,7 +850,11 @@ mod tests {
         });
         let src = "use iroh::Endpoint;\n";
         let faults_in = |path: &str| {
-            let found = faults(&named(path), src, &rules_for(Some(&dir), &named(path)));
+            let found = faults(
+                &under(&dir, path),
+                src,
+                &rules_for(Some(&dir), &under(&dir, path)),
+            );
             found.iter().map(|found| found.line).collect::<Vec<_>>()
         };
         assert_eq!(faults_in("src/lib.rs"), [Some(1)]);
@@ -881,6 +862,18 @@ mod tests {
         assert_eq!(faults_in("tests/end.rs"), Vec::<Option<u32>>::new());
         configured(&dir, &[], |config| config.seams = Some(vec![seam.clone()]));
         assert!(faults_in("src/lib.rs").is_empty(), "the gate is off");
+    }
+
+    /// The absolute path of `path` under `dir`, as an editor names it.
+    fn under(dir: &std::path::Path, path: &str) -> String {
+        dir.join(path).to_string_lossy().into_owned()
+    }
+
+    /// Writes `held` as the record of `dir`.
+    fn put_record(dir: &std::path::Path, held: &crate::run::baseline::Baseline) {
+        let path = dir.join(crate::run::baseline::FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, crate::project::document::render(held)).unwrap();
     }
 
     fn configured(
@@ -909,16 +902,16 @@ mod tests {
                 tree.iter().any(|held| std::path::Path::new(held) == path)
             })
         };
-        let at = |dir: &str| Some(std::path::PathBuf::from(dir));
-        assert_eq!(project("/r/crates/set/src/a.rs"), at("/r/crates/set"));
+        let expected = |dir: &str| Some(std::path::PathBuf::from(dir));
+        assert_eq!(project("/r/crates/set/src/a.rs"), expected("/r/crates/set"));
         assert_eq!(
             project("/r/crates/set/member/src/a.rs"),
-            at("/r/crates/set"),
+            expected("/r/crates/set"),
             "a workspace member answers to the root chock was set up in"
         );
         assert_eq!(
             project("/r/src/a.rs"),
-            at("/r"),
+            expected("/r"),
             "not set up: its own crate"
         );
         assert_eq!(project("/elsewhere/a.rs"), None);
@@ -937,7 +930,8 @@ mod tests {
             "// one\n// two\n// three\n",
             &Rules::default(),
         );
-        assert_eq!(told(&found), format!("  {}\n", found[0].render()));
+        let first = found.first().unwrap().render();
+        assert_eq!(told(&found), format!("  {first}\n"));
         assert_eq!(told(&[]), "");
     }
 

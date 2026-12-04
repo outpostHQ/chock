@@ -7,10 +7,7 @@ use crate::gates::tools::miri;
 /// The fix for a tripped gate; `None` for a name no gate answers to.
 #[must_use]
 pub fn fix(gate: &str) -> Option<&'static str> {
-    FIXES
-        .iter()
-        .find(|(name, _)| *name == gate)
-        .map(|(_, hint)| *hint)
+    super::lookup(&FIXES, gate)
 }
 
 /// The reason a gate gives when a tool it starts is not on this machine.
@@ -94,8 +91,7 @@ const INSTALLS: [(&str, &str); 6] = [
 ];
 
 fn installing(tool: &str) -> &'static str {
-    let found = INSTALLS.iter().find(|(name, _)| *name == tool);
-    found.map_or(PINNED, |(_, repair)| repair)
+    super::lookup(&INSTALLS, tool).unwrap_or(PINNED)
 }
 
 const FIXES: [(&str, &str); 70] = [

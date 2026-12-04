@@ -301,6 +301,7 @@ impl Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::pins::version_pinned as pin;
     use std::cell::RefCell;
     use std::fmt::Write as _;
 
@@ -397,18 +398,6 @@ mod tests {
         standing(start, Path::new("."))
     }
 
-    fn pin(crate_name: &str, want: &str) -> Pin {
-        Pin {
-            key: String::new(),
-            crate_name: crate_name.to_string(),
-            command: crate_name.to_string(),
-            want: want.to_string(),
-            setup: None,
-            systems: None,
-            git: None,
-        }
-    }
-
     const GIT: &str = "GIT_TERMINAL_PROMPT=0 git";
     const CARGO: &str = "RUSTUP_TOOLCHAIN=nightly-2026-10-17 CARGO_ENCODED_RUSTFLAGS= cargo";
 
@@ -454,7 +443,7 @@ mod tests {
         assert_eq!(commit_in(""), None);
         assert_eq!(commit_in(NEWEST), None);
         assert_eq!(commit_in(&format!("{NEWEST}\trefs/heads/main2\n")), None);
-        let (short_one, long_one) = (&NEWEST[1..], format!("{NEWEST}0"));
+        let (short_one, long_one) = (NEWEST.get(1..).unwrap(), format!("{NEWEST}0"));
         assert_eq!(commit_in(&branch(short_one)), None);
         assert_eq!(commit_in(&branch(&long_one)), None);
         assert_eq!(commit_in(&branch(&NEWEST.replace('3', "g"))), None);
@@ -501,69 +490,54 @@ mod tests {
         assert_eq!(recorded(""), None);
     }
 
+    /// What installing says where `main` is at `NEWEST` and the machine answers as `rules` say,
+    /// and each command it was asked. No clone is left behind.
+    fn installed(rules: &[(&str, i32, &str)]) -> (Result<String, String>, Vec<String>) {
+        let temp = crate::testdir::make("mutest-install");
+        let newest = branch(NEWEST);
+        let mut all = rules.to_vec();
+        all.push(("ls-remote", 0, newest.as_str()));
+        let machine = Machine::new(&all);
+        let said = installing(&machine, &temp);
+        let left: Vec<_> = std::fs::read_dir(&*temp).unwrap().collect();
+        assert!(left.is_empty(), "the clone is deleted: {left:?}");
+        (said, machine.log())
+    }
+
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_machine_without_the_build_gets_the_fork_built_at_the_newest_commit() {
-        let temp = crate::testdir::make("mutest-fresh");
-        let newest = branch(NEWEST);
-        let rules = [("ls-remote", 0, newest.as_str()), ("run --help", 0, HELP)];
-        let machine = Machine::new(&rules);
-        assert_eq!(
-            installing(&machine, &temp),
-            Ok("  installed cargo-mutest 392a078 — the newest commit of `main`".to_string())
-        );
-        assert_eq!(machine.log(), whole_install());
-        let left: Vec<_> = std::fs::read_dir(&*temp).unwrap().collect();
-        assert!(left.is_empty(), "the clone is deleted: {left:?}");
+        let (said, asked) = installed(&[("run --help", 0, HELP)]);
+        let built = "  installed cargo-mutest 392a078 — the newest commit of `main`";
+        assert_eq!(said, Ok(built.to_string()));
+        assert_eq!(asked, whole_install());
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_machine_with_the_build_of_the_newest_commit_builds_nothing() {
-        let temp = crate::testdir::make("mutest-current");
-        let (newest, listing) = (branch(NEWEST), records(NEWEST));
-        let rules = [
-            ("ls-remote", 0, newest.as_str()),
-            ("install --list", 0, listing.as_str()),
-            ("run --help", 0, HELP),
-        ];
-        let machine = Machine::new(&rules);
-        assert_eq!(
-            installing(&machine, &temp),
-            Ok(
-                "  current   cargo-mutest 392a078 — built from the newest commit of `main`"
-                    .to_string()
-            )
-        );
-        let mut asked = whole_install();
-        asked.drain(8..11);
-        assert_eq!(machine.log(), asked);
+        let listing = records(NEWEST);
+        let (said, asked) = installed(&[("install --list", 0, &listing), ("run --help", 0, HELP)]);
+        let current = "  current   cargo-mutest 392a078 — built from the newest commit of `main`";
+        assert_eq!(said, Ok(current.to_string()));
+        let mut whole = whole_install();
+        whole.drain(8..11);
+        assert_eq!(asked, whole);
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn an_older_build_and_a_recorded_build_that_does_not_answer_are_both_built_again() {
-        let newest = branch(NEWEST);
         for listing in [records(OLDER), records(NEWEST)] {
-            let temp = crate::testdir::make("mutest-again");
             // The tool takes the flag only after the build, when the older record is the case.
             let help = if listing == records(OLDER) {
                 HELP
             } else {
                 "Options:\n"
             };
-            let rules = [
-                ("ls-remote", 0, newest.as_str()),
-                ("install --list", 0, listing.as_str()),
-                ("run --help", 0, help),
-            ];
-            let machine = Machine::new(&rules);
-            let done = installing(&machine, &temp);
-            let built = machine
-                .log()
-                .iter()
-                .filter(|line| line.starts_with(CARGO))
-                .count();
+            let (done, asked) =
+                installed(&[("install --list", 0, &listing), ("run --help", 0, help)]);
+            let built = asked.iter().filter(|line| line.starts_with(CARGO)).count();
             assert_eq!(built, 3, "{listing}");
             let foreign = format!(
                 "  FAILED    cargo-mutest — the build finished, but {}; is another `cargo-mutest` earlier on `PATH`?",
@@ -581,7 +555,6 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn each_step_that_fails_ends_the_install_with_its_command_and_deletes_the_clone() {
-        let newest = branch(NEWEST);
         let stderr = "stderr (bounded output):\nerror: no\n";
         for (failing, command, ran) in [
             (
@@ -612,21 +585,11 @@ mod tests {
                 10,
             ),
         ] {
-            let temp = crate::testdir::make("mutest-step");
-            let rules = [
-                (failing, 101, "error: no\n"),
-                ("ls-remote", 0, newest.as_str()),
-            ];
-            let machine = Machine::new(&rules);
-            assert_eq!(
-                installing(&machine, &temp),
-                Err(format!(
-                    "  FAILED    cargo-mutest — `{command}` failed: error: no\n{stderr}"
-                ))
-            );
-            assert_eq!(machine.log(), whole_install()[..ran], "{failing}");
-            let left: Vec<_> = std::fs::read_dir(&*temp).unwrap().collect();
-            assert!(left.is_empty(), "{failing}: {left:?}");
+            let (said, asked) = installed(&[(failing, 101, "error: no\n")]);
+            let failed =
+                format!("  FAILED    cargo-mutest — `{command}` failed: error: no\n{stderr}");
+            assert_eq!(said, Err(failed), "{failing}");
+            assert_eq!(asked, whole_install().get(..ran).unwrap(), "{failing}");
         }
     }
 
@@ -695,17 +658,13 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_recorded_build_that_stops_answering_between_the_two_questions_is_an_error() {
-        let temp = crate::testdir::make("mutest-mute");
-        let (newest, listing) = (branch(NEWEST), records(NEWEST));
-        let rules = [
-            ("ls-remote", 0, newest.as_str()),
+        let listing = records(NEWEST);
+        let mute = [
             ("install --list", 0, listing.as_str()),
             ("run --help", NO_START, "not found"),
         ];
-        assert_eq!(
-            installing(&Machine::new(&rules), &temp),
-            Err("  FAILED    cargo-mutest — could not start cargo: not found".to_string())
-        );
+        let failed = "  FAILED    cargo-mutest — could not start cargo: not found";
+        assert_eq!(installed(&mute).0, Err(failed.to_string()));
     }
 
     #[test]
@@ -741,42 +700,39 @@ mod tests {
         }
     }
 
+    /// The standing of a usable tool whose cargo lists a build of `commit`, where `ls-remote`
+    /// answers as `remote` says.
+    fn standing_of(commit: &str, remote: (i32, &str)) -> Standing {
+        let listing = records(commit);
+        let rules = [
+            ("run --help", 0, HELP),
+            ("install --list", 0, listing.as_str()),
+            ("ls-remote", remote.0, remote.1),
+        ];
+        judged(&Machine::new(&rules))
+    }
+
     #[test]
     fn a_usable_tool_stands_by_its_recorded_commit_against_the_newest_one() {
-        let (newest, same, older) = (branch(NEWEST), records(NEWEST), records(OLDER));
-        let current = [
-            ("run --help", 0, HELP),
-            ("install --list", 0, same.as_str()),
-            ("ls-remote", 0, newest.as_str()),
-        ];
-        let found = judged(&Machine::new(&current));
-        assert_eq!(found, Standing::Current(NEWEST.to_string()));
-        assert_eq!(
-            found.row(),
-            (
-                Verdict::Pass,
-                "built from 392a078, the newest commit of `main`".to_string()
-            )
-        );
-
-        let behind = [
-            ("run --help", 0, HELP),
-            ("install --list", 0, older.as_str()),
-            ("ls-remote", 0, newest.as_str()),
-        ];
-        let found = judged(&Machine::new(&behind));
-        let expected = Standing::Behind {
+        let newest = branch(NEWEST);
+        let behind = Standing::Behind {
             have: OLDER.to_string(),
             newest: NEWEST.to_string(),
         };
-        assert_eq!(found, expected);
-        assert_eq!(
-            found.row(),
+        let pass = "built from 392a078, the newest commit of `main`";
+        let tripped = "built from 0123456; `main` is at 392a078: run `chock init --global`";
+        for (commit, standing, row) in [
             (
-                Verdict::Tripped,
-                "built from 0123456; `main` is at 392a078: run `chock init --global`".to_string()
-            )
-        );
+                NEWEST,
+                Standing::Current(NEWEST.to_string()),
+                (Verdict::Pass, pass),
+            ),
+            (OLDER, behind, (Verdict::Tripped, tripped)),
+        ] {
+            let found = standing_of(commit, (0, &newest));
+            assert_eq!(found, standing);
+            assert_eq!(found.row(), (row.0, row.1.to_string()));
+        }
     }
 
     #[test]
@@ -799,15 +755,10 @@ mod tests {
             );
         }
 
-        let older = records(OLDER);
-        let offline = [
-            ("run --help", 0, HELP),
-            ("install --list", 0, older.as_str()),
-            ("ls-remote", 128, "fatal: unable to access the fork\n"),
-        ];
+        let offline = standing_of(OLDER, (128, "fatal: unable to access the fork\n"));
         let why = format!(
             "built from 0123456; chock could not ask for the newest commit of `main`: `git ls-remote {FORK} refs/heads/main` failed: fatal: unable to access the fork"
         );
-        assert_eq!(judged(&Machine::new(&offline)), Standing::Unknown(why));
+        assert_eq!(offline, Standing::Unknown(why));
     }
 }

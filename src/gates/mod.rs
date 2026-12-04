@@ -12,6 +12,8 @@ pub mod proofs;
 pub mod repo;
 pub mod rules;
 pub mod source;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod text;
 pub mod tools;
 pub mod wiring;
@@ -169,10 +171,13 @@ pub fn settles_anywhere(gate: &str) -> bool {
 /// The chock release that first measured `key` of `gate`, where it came after the gate itself.
 #[must_use]
 pub fn measured_since(gate: &str, key: &str) -> Option<&'static str> {
-    added(gate)
-        .iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, since)| *since)
+    lookup(added(gate), key)
+}
+
+/// What `key` holds in a table of `(key, value)` pairs.
+pub(crate) fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
+    let found = table.iter().find(|(name, _)| *name == key);
+    found.map(|&(_, value)| value)
 }
 
 /// Whether `gate` counts a key that no chock up to `version` measured.
@@ -238,6 +243,15 @@ pub(crate) fn builds_alone(gate: &str) -> bool {
 
 /// A gate that reads what another writes, and that gate: it runs in that gate's lane when it has one.
 pub(crate) const FOLLOWS: [(&str, &str); 1] = [("crap", "coverage")];
+
+/// Refuses `entries` when the config lists no `what` under `key`: there is nothing to look for.
+pub(crate) fn listed<T>(entries: &[T], what: &str, key: &str) -> Result<(), String> {
+    if entries.is_empty() {
+        let file = crate::project::config::FILE;
+        return Err(format!("no {what} is listed under `{key}` in {file}"));
+    }
+    Ok(())
+}
 
 /// The gate that `name` names, if chock has one.
 #[must_use]

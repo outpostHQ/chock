@@ -41,15 +41,35 @@ fn some_tests(arg: &str) -> String {
     }
 }
 
-/// `options` with each feature list cut to the features that the members `packages` names can
-/// take, by cargo's rule. Unchanged where no member has a name, so that cargo's own error names it.
+/// `argv` with each feature list cut to what the packages it names with `-p` or `--package` can
+/// take: a build of one package refuses the workspace's whole list. Unchanged where it names none.
+pub(in crate::gates::tools) fn for_named(
+    argv: &[impl AsRef<str>],
+    metadata: Option<&Metadata>,
+) -> Vec<String> {
+    let argv: Vec<String> = argv.iter().map(|word| word.as_ref().to_string()).collect();
+    let next = argv.iter().skip(1).map(Some).chain([None]);
+    let named: Vec<String> = (argv.iter().zip(next))
+        .filter_map(|(word, next)| match word.as_str() {
+            "-p" | "--package" => next.cloned(),
+            _ => word.strip_prefix("--package=").map(str::to_string),
+        })
+        .collect();
+    match metadata {
+        Some(metadata) if !named.is_empty() => for_packages(argv, &named, metadata),
+        _ => argv,
+    }
+}
+
+/// `options` with each feature list cut to what the members `packages` names, by name or id, can
+/// take by cargo's rule; unchanged where no member has a name, so that cargo's error names it.
 fn for_packages(options: Vec<String>, packages: &[String], metadata: &Metadata) -> Vec<String> {
     let wanted: Vec<&str> = (packages.iter())
         .map(|package| package.split('@').next().unwrap_or(package))
         .collect();
     let members = &metadata.workspace_members;
     let selected: Vec<&Package> = (metadata.packages.iter())
-        .filter(|it| wanted.contains(&it.name.as_str()))
+        .filter(|it| wanted.contains(&it.name.as_str()) || packages.contains(&it.id))
         .filter(|it| members.is_empty() || members.contains(&it.id))
         .collect();
     if selected.is_empty() {
@@ -164,6 +184,34 @@ mod tests {
             words(kept),
             "what either takes"
         );
+    }
+
+    /// A build of the packages a command names, by name or by id, takes what they can.
+    #[test]
+    fn a_command_that_names_its_packages_takes_only_their_features() {
+        let read = corbin();
+        for (asked, kept) in [
+            (
+                "doc -p ts --features corbin/server,docs",
+                "doc -p ts --features docs",
+            ),
+            ("build --package=ts -F docs", "build --package=ts -F docs"),
+            (
+                "test --package ui --features corbin/test",
+                "test --package ui",
+            ),
+            (
+                "doc --workspace --features corbin/test",
+                "doc --workspace --features corbin/test",
+            ),
+        ] {
+            assert_eq!(
+                for_named(&words(asked), Some(&read)),
+                words(kept),
+                "{asked}"
+            );
+            assert_eq!(for_named(&words(asked), None), words(asked), "{asked}");
+        }
     }
 
     #[test]

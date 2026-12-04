@@ -281,6 +281,19 @@ fn pretty(value: &Value, indent: &str) -> String {
     text.replace('\n', &format!("\n{indent}"))
 }
 
+/// The refusal of `text`, which says it is schema `found`, as a `T` from a newer chock.
+#[cfg(test)]
+pub(crate) fn assert_newer<T: Versioned>(text: &str, path: &str, found: u32) -> Error {
+    let reads = T::SCHEMA;
+    let newer = Error::FromTheFuture {
+        path: path.to_string(),
+        found,
+        reads,
+    };
+    assert_eq!(parse::<T>(text, path).err().as_ref(), Some(&newer));
+    newer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,14 +308,17 @@ mod tests {
             .collect()
     }
 
+    /// Each write leaves the whole document and no temporary, and writing again replaces it.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_document_is_written_whole_and_leaves_no_temporary_behind() {
         let dir = crate::testdir::make("document-atomic");
         let path = dir.join("baseline.json");
-        write(&path, "{\"version\":1}").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"version\":1}");
-        assert_eq!(temporaries(&dir), Vec::<String>::new());
+        for text in ["{\"version\":1}", "first", "second"] {
+            write(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(temporaries(&dir), Vec::<String>::new(), "{text}");
+        }
     }
 
     #[test]
@@ -318,16 +334,6 @@ mod tests {
             std::io::ErrorKind::PermissionDenied.into(),
         );
         assert!(stays.to_string().contains("x.tmp stays: "), "{stays}");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn writing_again_replaces_what_was_there() {
-        let dir = crate::testdir::make("document-replace");
-        let path = dir.join("baseline.json");
-        write(&path, "first").unwrap();
-        write(&path, "second").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
     }
 
     #[test]
@@ -363,15 +369,7 @@ mod tests {
 
     #[test]
     fn a_document_from_a_newer_chock_is_refused_rather_than_half_read() {
-        let err = parse::<Probe>(r#"{"version":9,"held":"x"}"#, "p.json").unwrap_err();
-        assert_eq!(
-            err,
-            Error::FromTheFuture {
-                path: "p.json".to_string(),
-                found: 9,
-                reads: 2
-            }
-        );
+        let err = assert_newer::<Probe>(r#"{"version":9,"held":"x"}"#, "p.json", 9);
         assert_eq!(
             err.to_string(),
             "p.json is schema v9; this chock reads v2. Upgrade chock."
@@ -439,13 +437,11 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_written_document_reads_back_from_its_project_root() {
-        let dir = crate::testdir::make("document-roundtrip");
         let probe = Probe {
             version: 2,
             held: "kept".to_string(),
         };
-        std::fs::create_dir_all(dir.join(".chock")).unwrap();
-        std::fs::write(dir.join(Probe::FILE), render(&probe)).unwrap();
+        let dir = crate::testdir::tree("document-roundtrip", &[(Probe::FILE, &render(&probe))]);
         assert_eq!(read::<Probe>(&dir), Ok(Some(probe)));
     }
 

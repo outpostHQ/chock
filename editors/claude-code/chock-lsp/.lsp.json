@@ -1,0 +1,7 @@
+{
+  "chock": {
+    "command": "chock",
+    "args": ["lsp", "--with", "rust-analyzer"],
+    "extensionToLanguage": {".rs": "rust"}
+  }
+}

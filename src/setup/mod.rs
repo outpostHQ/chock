@@ -16,4 +16,15 @@ pub mod network;
 pub mod pins;
 mod repin;
 pub mod sha256;
+#[cfg(test)]
+mod testing;
 pub mod version;
+
+/// The name of each registered gate that `keep` holds for, in the order of the registry.
+pub(crate) fn gate_names(keep: impl Fn(&crate::run::Gate) -> bool) -> Vec<&'static str> {
+    crate::gates::registry()
+        .iter()
+        .filter(|gate| keep(gate))
+        .map(|gate| gate.name)
+        .collect()
+}

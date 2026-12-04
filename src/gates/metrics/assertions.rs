@@ -9,21 +9,21 @@ use syn::visit::Visit;
 use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust};
 use crate::gates::rules::is_test;
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// The `assertions` gate: tests that check how many items a result has, not which.
-pub const GATE: Gate = Gate {
-    name: "assertions",
-    about: "tests asserting a length or a count rather than the values, per test",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&[]).versioned("assertions-v1")),
-    kind: Kind::Ratchet {
+pub const GATE: Gate = Gate::new(
+    "assertions",
+    Group::Quality,
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "length assertion(s)",
     },
-};
+    "tests asserting a length or a count rather than the values, per test",
+)
+.reading(Reads::tree("assertions-v1"));
 
 /// Methods that answer "how many" and nothing about what.
 const COUNTING: [&str; 3] = ["len", "count", "is_empty"];
@@ -78,9 +78,9 @@ impl<'ast> Visit<'ast> for Count {
             .attrs
             .iter()
             .any(crate::gates::metrics::prodlines::is_test_gate);
-        self.testing += usize::from(test);
+        self.testing = self.testing.saturating_add(usize::from(test));
         syn::visit::visit_item_mod(self, node);
-        self.testing -= usize::from(test);
+        self.testing = self.testing.saturating_sub(usize::from(test));
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
@@ -106,67 +106,71 @@ impl Count {
     /// Walks one function under its own name, as test code when its attributes say it is.
     fn within(&mut self, attrs: &[syn::Attribute], name: String, walk: &dyn Fn(&mut Self)) {
         let test = usize::from(is_test(attrs));
-        self.testing += test;
+        self.testing = self.testing.saturating_add(test);
         self.inside.push(name);
         let outer = std::mem::take(&mut self.given);
         walk(self);
         self.given = outer;
         self.inside.pop();
-        self.testing -= test;
+        self.testing = self.testing.saturating_sub(test);
     }
 }
 
 /// The values passed to every call in the chain that makes a local: `Cache::new(2)`, and
 /// `with_capacity(CAP)` inside `Pool::builder().with_capacity(CAP).build()`.
 fn passed(expr: &syn::Expr) -> Vec<String> {
-    match expr {
-        syn::Expr::Call(call) => call.args.iter().filter_map(plain_value).collect(),
-        syn::Expr::MethodCall(call) => {
-            let mut found = passed(&call.receiver);
-            found.extend(call.args.iter().filter_map(plain_value));
-            found
-        }
-        syn::Expr::Try(inner) => passed(&inner.expr),
-        syn::Expr::Paren(inner) => passed(&inner.expr),
-        _ => Vec::new(),
+    if let syn::Expr::Try(syn::ExprTry { expr: inner, .. })
+    | syn::Expr::Paren(syn::ExprParen { expr: inner, .. }) = expr
+    {
+        return passed(inner);
     }
+    let (mut found, args) = if let syn::Expr::MethodCall(call) = expr {
+        (passed(&call.receiver), &call.args)
+    } else if let syn::Expr::Call(call) = expr {
+        (Vec::new(), &call.args)
+    } else {
+        return Vec::new();
+    };
+    found.extend(args.iter().filter_map(plain_value));
+    found
 }
 
 fn bound_name(pat: &syn::Pat) -> Option<String> {
-    match pat {
-        syn::Pat::Ident(bound) => Some(bound.ident.to_string()),
-        syn::Pat::Type(typed) => bound_name(&typed.pat),
-        _ => None,
+    if let syn::Pat::Type(typed) = pat {
+        return bound_name(&typed.pat);
     }
+    let syn::Pat::Ident(bound) = pat else {
+        return None;
+    };
+    Some(bound.ident.to_string())
 }
 
 /// An integer or a bare name, the two ways a test states a size.
 fn plain_value(expr: &syn::Expr) -> Option<String> {
-    match expr {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Int(int),
-            ..
-        }) => Some(int.base10_digits().to_string()),
-        syn::Expr::Path(path) if path.qself.is_none() => {
-            path.path.get_ident().map(ToString::to_string)
-        }
-        _ => None,
+    if let syn::Expr::Path(path) = expr {
+        let name = path.path.get_ident().filter(|_| path.qself.is_none());
+        return name.map(ToString::to_string);
     }
+    let syn::Expr::Lit(literal) = expr else {
+        return None;
+    };
+    let syn::Lit::Int(int) = &literal.lit else {
+        return None;
+    };
+    Some(int.base10_digits().to_string())
 }
 
 /// Whether `count` checks a size the test itself passed in, as in `Cache::new(2)` then
 /// `cache.len() == 2`. That is the claim, not a proxy for one.
 fn sized_by_setup(count: &syn::Expr, expected: &syn::Expr, given: &Given) -> bool {
-    let receiver = match count {
-        syn::Expr::MethodCall(call) if COUNTING.contains(&call.method.to_string().as_str()) => {
-            plain_value(&call.receiver)
-        }
-        _ => None,
+    let syn::Expr::MethodCall(call) = count else {
+        return false;
     };
-    receiver
-        .and_then(|name| given.get(&name))
-        .zip(plain_value(expected))
-        .is_some_and(|(passed, expected)| passed.contains(&expected))
+    COUNTING.contains(&call.method.to_string().as_str())
+        && plain_value(&call.receiver)
+            .and_then(|name| given.get(&name))
+            .zip(plain_value(expected))
+            .is_some_and(|(passed, expected)| passed.contains(&expected))
 }
 
 /// `sized_by_setup` over an assertion's two operands in either order, or the two sides of an `==`.
@@ -215,39 +219,43 @@ fn assertion_args(input: syn::parse::ParseStream<'_>, arity: usize) -> syn::Resu
 }
 
 fn count_value(expr: &syn::Expr) -> bool {
-    match expr {
-        syn::Expr::Paren(expr) => count_value(&expr.expr),
-        syn::Expr::Group(expr) => count_value(&expr.expr),
-        syn::Expr::Cast(expr) => count_value(&expr.expr),
-        syn::Expr::MethodCall(call) => {
-            call.args.is_empty() && COUNTING.contains(&call.method.to_string().as_str())
-        }
-        syn::Expr::Binary(expr) => count_value(&expr.left) || count_value(&expr.right),
-        _ => false,
+    if let syn::Expr::Paren(syn::ExprParen { expr: inner, .. })
+    | syn::Expr::Group(syn::ExprGroup { expr: inner, .. })
+    | syn::Expr::Cast(syn::ExprCast { expr: inner, .. }) = expr
+    {
+        return count_value(inner);
     }
+    if let syn::Expr::Binary(binary) = expr {
+        return count_value(&binary.left) || count_value(&binary.right);
+    }
+    let syn::Expr::MethodCall(call) = expr else {
+        return false;
+    };
+    call.args.is_empty() && COUNTING.contains(&call.method.to_string().as_str())
 }
 
 fn count_equality(expr: &syn::Expr) -> bool {
-    match expr {
-        syn::Expr::Paren(expr) => count_equality(&expr.expr),
-        syn::Expr::Group(expr) => count_equality(&expr.expr),
-        syn::Expr::Binary(expr) if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) => {
-            count_value(&expr.left) || count_value(&expr.right)
-        }
-        syn::Expr::Binary(expr)
-            if matches!(
-                expr.op,
-                syn::BinOp::And(_)
-                    | syn::BinOp::Or(_)
-                    | syn::BinOp::BitAnd(_)
-                    | syn::BinOp::BitOr(_)
-                    | syn::BinOp::BitXor(_)
-            ) =>
-        {
-            count_equality(&expr.left) || count_equality(&expr.right)
-        }
-        _ => false,
+    if let syn::Expr::Paren(syn::ExprParen { expr: inner, .. })
+    | syn::Expr::Group(syn::ExprGroup { expr: inner, .. }) = expr
+    {
+        return count_equality(inner);
     }
+    let syn::Expr::Binary(binary) = expr else {
+        return false;
+    };
+    let (left, right) = (&*binary.left, &*binary.right);
+    if matches!(binary.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+        return count_value(left) || count_value(right);
+    }
+    let joined = matches!(
+        binary.op,
+        syn::BinOp::And(_)
+            | syn::BinOp::Or(_)
+            | syn::BinOp::BitAnd(_)
+            | syn::BinOp::BitOr(_)
+            | syn::BinOp::BitXor(_)
+    );
+    joined && (count_equality(left) || count_equality(right))
 }
 
 #[cfg(test)]
@@ -260,6 +268,18 @@ mod tests {
             .iter()
             .map(|(_, n)| n)
             .sum()
+    }
+
+    /// What the macro visitor charges for `node` inside the function `name`, `testing` items deep
+    /// in test code.
+    fn charged(name: &str, testing: usize, node: &syn::Macro) -> BTreeMap<String, u64> {
+        let mut count = Count {
+            inside: vec![name.to_string()],
+            testing,
+            ..Count::default()
+        };
+        count.visit_macro(node);
+        count.found
     }
 
     /// Wraps `src` in a `#[cfg(test)]` module, where assertions are charged.
@@ -296,53 +316,61 @@ mod tests {
 
     #[test]
     fn count_values_require_counting_methods_but_preserve_casts_and_arithmetic() {
-        for (source, expected) in [
-            ("v.len()", true),
-            ("(v.len())", true),
-            ("v.len() as u64", true),
-            ("v.len() + 1", true),
-            ("1 + v.iter().count()", true),
-            ("v.is_empty()", true),
-            ("42", false),
-            ("(expected)", false),
-            ("expected as u64", false),
-            ("1 + 2", false),
-            ("v.capacity()", false),
-            ("v.len(context)", false),
-            ("v.length()", false),
-            ("v.len", false),
-            ("len(v)", false),
-        ] {
+        judged(
+            count_value,
+            &[
+                ("v.len()", true),
+                ("(v.len())", true),
+                ("v.len() as u64", true),
+                ("v.len() + 1", true),
+                ("1 + v.iter().count()", true),
+                ("v.is_empty()", true),
+                ("42", false),
+                ("(expected)", false),
+                ("expected as u64", false),
+                ("1 + 2", false),
+                ("v.capacity()", false),
+                ("v.len(context)", false),
+                ("v.length()", false),
+                ("v.len", false),
+                ("len(v)", false),
+            ],
+        );
+    }
+
+    /// Checks `judge` against the verdict each expression expects.
+    fn judged(judge: ExprPredicate, cases: &[(&str, bool)]) {
+        for (source, expected) in cases {
             let expr = syn::parse_str(source).unwrap();
-            assert_eq!(count_value(&expr), expected, "{source}");
+            assert_eq!(judge(&expr), *expected, "{source}");
         }
     }
 
     #[test]
     fn count_equalities_distinguish_both_operands_from_bounds_and_content() {
-        for (source, expected) in [
-            ("v.len() == 2", true),
-            ("2 != v.len()", true),
-            ("(ready && v.len() == 2)", true),
-            ("(v.len() == 2) || ready", true),
-            ("ready && (steady || v.len() == 2)", true),
-            ("(v.len() == 2) & ready", true),
-            ("ready | (v.len() == 2)", true),
-            ("(v.len() != 2) ^ ready", true),
-            ("(v.len() <= 4096) & ready", false),
-            ("ready | steady", false),
-            ("ready ^ steady", false),
-            ("(v.len() == 2) < ready", false),
-            ("v.len() > 0", false),
-            ("cache.len() <= 4096", false),
-            ("v.len() > 0 && v.len() < 1024", false),
-            ("result == expected", false),
-            ("ready || steady", false),
-            ("v.is_empty()", false),
-        ] {
-            let expr = syn::parse_str(source).unwrap();
-            assert_eq!(count_equality(&expr), expected, "{source}");
-        }
+        judged(
+            count_equality,
+            &[
+                ("v.len() == 2", true),
+                ("2 != v.len()", true),
+                ("(ready && v.len() == 2)", true),
+                ("(v.len() == 2) || ready", true),
+                ("ready && (steady || v.len() == 2)", true),
+                ("(v.len() == 2) & ready", true),
+                ("ready | (v.len() == 2)", true),
+                ("(v.len() != 2) ^ ready", true),
+                ("(v.len() <= 4096) & ready", false),
+                ("ready | steady", false),
+                ("ready ^ steady", false),
+                ("(v.len() == 2) < ready", false),
+                ("v.len() > 0", false),
+                ("cache.len() <= 4096", false),
+                ("v.len() > 0 && v.len() < 1024", false),
+                ("result == expected", false),
+                ("ready || steady", false),
+                ("v.is_empty()", false),
+            ],
+        );
     }
 
     #[test]
@@ -361,18 +389,9 @@ mod tests {
             let compared = (|input: syn::parse::ParseStream<'_>| assertion_args(input, arity))
                 .parse2(source.parse().unwrap())
                 .unwrap();
-            let names = compared
-                .into_iter()
-                .map(|expr| match expr {
-                    syn::Expr::Path(path) => path.path.get_ident().map(ToString::to_string),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>();
-            assert_eq!(
-                names,
-                Some(expected.into_iter().map(String::from).collect()),
-                "{source}"
-            );
+            let text = |expr: &syn::Expr| quote::ToTokens::to_token_stream(expr).to_string();
+            let names: Vec<String> = compared.iter().map(text).collect();
+            assert_eq!(names, expected, "{source}");
         }
     }
 
@@ -440,41 +459,19 @@ mod tests {
     #[test]
     fn a_macro_without_a_name_cannot_be_mistaken_for_an_assertion() {
         let mut node: syn::Macro = syn::parse_str("assert_eq!(v.len(), 2)").unwrap();
-        let mut count = Count {
-            inside: vec!["example".to_string()],
-            found: BTreeMap::new(),
-            testing: 1,
-            given: Given::new(),
-        };
-        count.visit_macro(&node);
-        assert_eq!(count.found, BTreeMap::from([("example".to_string(), 1)]));
-        count.found.clear();
+        let found = charged("example", 1, &node);
+        assert_eq!(found, BTreeMap::from([("example".to_string(), 1)]));
         node.path.segments.clear();
-        count.visit_macro(&node);
-        assert_eq!(count.found, BTreeMap::new());
+        assert_eq!(charged("example", 1, &node), BTreeMap::new());
     }
 
     /// Calls the visitor directly so mutation testing reaches it.
     #[test]
     fn the_macro_visitor_charges_nothing_outside_test_code() {
         let node: syn::Macro = syn::parse_str("assert_eq!(v.len(), 2)").unwrap();
-        let mut shipped = Count {
-            inside: vec!["finalize".to_string()],
-            found: BTreeMap::new(),
-            testing: 0,
-            given: Given::new(),
-        };
-        shipped.visit_macro(&node);
-        assert_eq!(shipped.found, BTreeMap::new());
+        assert_eq!(charged("finalize", 0, &node), BTreeMap::new());
         let content: syn::Macro = syn::parse_str("assert_eq!(v, [1])").unwrap();
-        let mut testing = Count {
-            inside: vec!["t".to_string()],
-            found: BTreeMap::new(),
-            testing: 1,
-            given: Given::new(),
-        };
-        testing.visit_macro(&content);
-        assert_eq!(testing.found, BTreeMap::new());
+        assert_eq!(charged("t", 1, &content), BTreeMap::new());
     }
 
     #[test]
@@ -519,72 +516,69 @@ mod tests {
 
     #[test]
     fn a_length_assertion_is_charged_to_the_test_it_is_written_in() {
-        let src = "#[test]\nfn a_name_is_the_key() { assert_eq!(v.len(), 1); }\n";
-        assert_eq!(
-            counted(src).unwrap(),
-            vec![("a_name_is_the_key".to_string(), 1)]
-        );
-    }
-
-    #[test]
-    fn a_method_on_an_impl_is_named_the_same_way_a_free_function_is() {
-        let src = in_tests("impl T { fn reads(&self) { assert_eq!(v.len(), 2); } }\n");
-        assert_eq!(counted(&src).unwrap(), vec![("reads".to_string(), 1)]);
-    }
-
-    #[test]
-    fn two_functions_of_one_name_in_a_file_are_charged_to_one_key_together() {
-        let src = in_tests(
-            "mod a { fn t() { assert_eq!(v.len(), 1); } }\nmod b { fn t() { assert!(v.len() == 2); } }\n",
-        );
-        assert_eq!(counted(&src).unwrap(), vec![("t".to_string(), 2)]);
-    }
-
-    #[test]
-    fn an_assertion_in_a_nested_helper_is_charged_to_the_helper() {
-        let src = in_tests("fn outer() { fn inner() { assert_eq!(v.len(), 1); } inner(); }\n");
-        assert_eq!(counted(&src).unwrap(), vec![("inner".to_string(), 1)]);
-    }
-
-    #[test]
-    fn a_production_invariant_is_not_a_test_asserting_a_length() {
-        let src = "fn finalize(buf: &[u8]) { debug_assert_eq!(buf.len(), HEADER_SIZE); \
-                   assert!(buf.len() == HEADER_SIZE); }\n";
-        assert_eq!(counted(src).unwrap(), Vec::<(String, u64)>::new());
-    }
-
-    #[test]
-    fn a_test_attribute_or_a_test_cfg_makes_its_assertions_count() {
-        let src = "#[tokio::test]\nasync fn a() { assert_eq!(v.len(), 1); }\n\
-                   #[cfg(test)]\nfn helper() { debug_assert_eq!(v.len(), 2); }\n\
-                   fn shipped() { assert_eq!(v.len(), 3); }\n";
-        assert_eq!(
-            counted(src).unwrap(),
-            vec![("a".to_string(), 1), ("helper".to_string(), 1)]
-        );
-    }
-
-    #[test]
-    fn a_file_with_no_length_assertion_yields_no_key_at_all() {
-        let read = counted("fn t() { assert_eq!(v, [1]); }\n").unwrap();
-        assert_eq!(read, Vec::<(String, u64)>::new());
-    }
-
-    #[test]
-    fn a_key_names_the_file_and_the_test_together() {
-        let read = vec![
-            ("src/a.rs".to_string(), vec![("t".to_string(), 2)]),
-            ("src/b.rs".to_string(), vec![("t".to_string(), 1)]),
+        let cases: [(String, &[(&str, u64)]); 7] = [
+            (
+                "#[test]\nfn a_name_is_the_key() { assert_eq!(v.len(), 1); }\n".to_string(),
+                &[("a_name_is_the_key", 1)],
+            ),
+            // A method on an impl is named the same way a free function is.
+            (
+                in_tests("impl T { fn reads(&self) { assert_eq!(v.len(), 2); } }\n"),
+                &[("reads", 1)],
+            ),
+            // Two functions of one name in a file are charged to one key together.
+            (
+                in_tests(
+                    "mod a { fn t() { assert_eq!(v.len(), 1); } }\nmod b { fn t() { assert!(v.len() == 2); } }\n",
+                ),
+                &[("t", 2)],
+            ),
+            // An assertion in a nested helper is charged to the helper.
+            (
+                in_tests("fn outer() { fn inner() { assert_eq!(v.len(), 1); } inner(); }\n"),
+                &[("inner", 1)],
+            ),
+            // A production invariant is not a test asserting a length.
+            (
+                "fn finalize(buf: &[u8]) { debug_assert_eq!(buf.len(), HEADER_SIZE); \
+                 assert!(buf.len() == HEADER_SIZE); }\n"
+                    .to_string(),
+                &[],
+            ),
+            // A test attribute or a test cfg makes its assertions count.
+            (
+                "#[tokio::test]\nasync fn a() { assert_eq!(v.len(), 1); }\n\
+                 #[cfg(test)]\nfn helper() { debug_assert_eq!(v.len(), 2); }\n\
+                 fn shipped() { assert_eq!(v.len(), 3); }\n"
+                    .to_string(),
+                &[("a", 1), ("helper", 1)],
+            ),
+            // A file with no length assertion yields no key at all.
+            ("fn t() { assert_eq!(v, [1]); }\n".to_string(), &[]),
         ];
-        let series = keyed(read);
-        assert_eq!(series.get("src/a.rs#t"), Some(2));
-        assert_eq!(series.get("src/b.rs#t"), Some(1));
+        for (src, expected) in cases {
+            let read = counted(&src).unwrap();
+            let keys: Vec<(&str, u64)> = read.iter().map(|(key, n)| (key.as_str(), *n)).collect();
+            assert_eq!(keys, expected, "{src}");
+        }
     }
 
     #[test]
-    fn a_walk_that_read_no_length_assertion_anywhere_records_nothing() {
-        let read = vec![("src/a.rs".to_string(), Vec::<(String, u64)>::new())];
-        assert_eq!(keyed(read), Series::new());
+    fn a_key_names_the_file_and_the_test_together_and_a_walk_with_none_records_nothing() {
+        let file = |shown: &str, tests: &[(&str, u64)]| {
+            let charged = tests.iter().map(|(name, n)| ((*name).to_string(), *n));
+            (shown.to_string(), charged.collect::<Vec<_>>())
+        };
+        let walks = [
+            (
+                vec![file("src/a.rs", &[("t", 2)]), file("src/b.rs", &[("t", 1)])],
+                vec![("src/a.rs#t", 2), ("src/b.rs#t", 1)],
+            ),
+            (vec![file("src/a.rs", &[])], vec![]),
+        ];
+        for (read, expected) in walks {
+            assert_eq!(crate::testdir::rows(&keyed(read)), expected);
+        }
     }
 
     #[test]

@@ -3,22 +3,22 @@
 
 use crate::exec;
 use crate::run::baseline::{Keys, Series};
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
 /// Counts the crates that the dependency graph compiles more than once.
-pub const GATE: Gate = Gate {
-    name: "dupdeps",
-    about: "crates the dependency graph compiles more than once, against the count recorded",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("dupdeps-v1")),
+pub const GATE: Gate = Gate::new(
+    "dupdeps",
+    Group::Quality,
     // A ratchet, since most graphs already carry some duplicates.
-    kind: Kind::Ratchet {
+    Kind::Ratchet {
         measure,
         keys: Keys::Items,
         unit: "duplicate crate build(s)",
     },
-};
+    "crates the dependency graph compiles more than once, against the count recorded",
+)
+.reading(Reads::cargo("dupdeps-v1"));
 
 /// Lists duplicates for every target, so the count is the same on every platform. `--locked` is
 /// passed only when a lockfile exists, since cargo refuses it otherwise.

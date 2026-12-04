@@ -17,19 +17,19 @@ use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 pub const FILE: &str = "lcov.info";
 
 /// Holds the lines that no test runs, per file, to the count on record.
-pub const GATE: Gate = Gate {
-    name: "coverage",
-    about: "lines no test executed, per file, against the count recorded",
-    group: Group::Quality,
-    builds: true,
-    // The command that writes the report names its own tools; a project's own says `coverage_tools`.
-    reads: Some(Reads::tree_and(&["cargo"]).and_coverage()),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "coverage",
+    Group::Quality,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "uncovered line(s)",
     },
-};
+    "lines no test executed, per file, against the count recorded",
+)
+// The command that writes the report names its own tools; a project's own says `coverage_tools`.
+.reading(Reads::tree_and(&["cargo"]).and_coverage())
+.building();
 
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let path = ensure(ctx)?;
@@ -109,19 +109,32 @@ fn report_digest(path: &Path) -> Result<u64, String> {
     Ok(digest.finish())
 }
 
+/// What rustc says where a build takes the coverage flags for a target with no profiler runtime.
+const NESTED: &str = "can't find crate for `profiler_builtins`";
+
+const NESTED_FIX: &str = ". A build that a build script starts, such as one for wasm, took the \
+                          coverage flags, through `--no-rustc-wrapper` too: that build must clear \
+                          CARGO_ENCODED_RUSTFLAGS and RUSTFLAGS";
+
 fn write_report(ctx: &Ctx) -> Result<Report, String> {
     let path = ctx.root.join(FILE);
     // The `test` gate's run is this one where it serves both, so the suite runs once.
     let run = if ctx.coverage.serves_tests {
-        crate::gates::tools::suite::first_run(ctx)?.0
+        let shared = crate::gates::tools::suite::first_run(ctx)?.0;
+        ctx.covered.get().cloned().unwrap_or(shared)
     } else {
         run_command(ctx)?
     };
     if !run.success() {
         return Err(format!(
-            "the coverage run failed, so there is nothing to measure: {}{}",
+            "the coverage run failed, so there is nothing to measure: {}{}{}",
             run.failure_details(),
-            crate::gates::tools::suite::printed::quoted(&run)
+            crate::gates::tools::suite::printed::quoted(&run),
+            if run.stderr.contains(NESTED) {
+                NESTED_FIX
+            } else {
+                ""
+            }
         ));
     }
     wrote(&path)?;
@@ -150,13 +163,27 @@ pub(crate) fn run_command(ctx: &Ctx) -> Result<crate::exec::Output, String> {
         Err(e) => return Err(format!("cannot remove the old {FILE}: {e}")),
     }
     let flags = profdata_flags(&std::env::var("LLVM_PROFDATA_FLAGS").unwrap_or_default());
-    crate::exec::run_env(
-        program,
-        &args,
-        &ctx.root,
-        &[("LLVM_PROFDATA_FLAGS", &flags)],
-    )
-    .map_err(|e| format!("{e} — this gate needs a command that writes {FILE}"))
+    let run = |args: &[&str]| {
+        crate::exec::run_env(program, args, &ctx.root, &[("LLVM_PROFDATA_FLAGS", &flags)])
+            .map_err(|e| format!("{e} — this gate needs a command that writes {FILE}"))
+    };
+    let out = run(&args)?;
+    match unwrapped(&args) {
+        Some(again) if !out.success() && out.stderr.contains(NESTED) => run(&again),
+        _ => Ok(out),
+    }
+}
+
+/// The command again with cargo-llvm-cov's flags in `RUSTFLAGS`, not in the `RUSTC_WRAPPER` that
+/// a build a build script starts keeps, so that build, such as one for wasm, takes none of them.
+fn unwrapped<'a>(args: &[&'a str]) -> Option<Vec<&'a str>> {
+    let ours = args.contains(&"llvm-cov") && !args.contains(&"--no-rustc-wrapper");
+    let at = args
+        .iter()
+        .position(|arg| *arg == "--")
+        .unwrap_or(args.len());
+    let (before, after) = args.split_at(at);
+    ours.then(|| [before, &["--no-rustc-wrapper"], after].concat())
 }
 
 /// The coverage command; one that gives the `test` verdict too fails, like the runner, where no
@@ -386,6 +413,24 @@ fn unreadable(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second run passes cargo-llvm-cov's flags in `RUSTFLAGS`, before any test argument.
+    #[test]
+    fn a_run_that_a_nested_build_broke_runs_again_without_the_wrapper() {
+        let again =
+            |line: &str| unwrapped(&line.split(' ').collect::<Vec<_>>()).map(|args| args.join(" "));
+        let asked = "llvm-cov nextest --lcov -- --skip slow";
+        assert_eq!(
+            again(asked).as_deref(),
+            Some("llvm-cov nextest --lcov --no-rustc-wrapper -- --skip slow")
+        );
+        assert_eq!(
+            again("llvm-cov test").as_deref(),
+            Some("llvm-cov test --no-rustc-wrapper")
+        );
+        assert_eq!(again("llvm-cov test --no-rustc-wrapper"), None);
+        assert_eq!(again("tarpaulin --out lcov"), None);
+    }
 
     /// A narrowed run keeps the record of each file of a member it did not test, and judges the
     /// files of the members it did.
@@ -680,7 +725,7 @@ mod tests {
         let mut dir = held("coverage-named");
         writer(&mut dir, WRITE);
         let named = measure(&dir).unwrap().findings;
-        let said: Vec<String> = named.iter().map(Finding::render).collect();
+        let said = Finding::rendered(&named);
         let listed = "every file's lines: target/test-scratch/chock/coverage.txt";
         assert_eq!(
             said,

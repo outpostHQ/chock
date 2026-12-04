@@ -1,7 +1,6 @@
 //! The `mutest` gate. An eligible target that failed to build stops the run before any survivor is
 //! compared; an ineligible one is only an advisory.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::exec;
@@ -170,7 +169,11 @@ fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) ->
 /// Checks that every target cargo tests either wrote results or was named ineligible.
 fn accounted(ctx: &Ctx, out: &exec::Output, results: &Results) -> Result<(), String> {
     let metadata = crate::project::metadata(&ctx.root)?;
-    super::targets::all_written(&metadata, &results.targets()?, &skipped_names(out))
+    super::targets::all_written(
+        &metadata,
+        &results.targets()?,
+        &suite::verdict_lines(out, skipped),
+    )
 }
 
 // `--isolate all`: even a safe mutation can abort, e.g. a `Default::default` that calls itself.
@@ -296,8 +299,8 @@ fn confirmed(out: &exec::Output) -> bool {
 
 /// Whether the timeouts may come from load: past `TIMEOUT_LIMIT` percent, and none re-run alone.
 fn untrusted(out: &exec::Output, totals: &survivors::Totals) -> bool {
-    u128::from(totals.timed_out) * 100 > u128::from(totals.total) * u128::from(TIMEOUT_LIMIT)
-        && !confirmed(out)
+    let limit = u128::from(totals.total).saturating_mul(u128::from(TIMEOUT_LIMIT));
+    u128::from(totals.timed_out).saturating_mul(100) > limit && !confirmed(out)
 }
 
 /// `read` for a run of only some files, or `None` where their mutations alone pass the timeout
@@ -380,7 +383,8 @@ fn failed_target(out: &exec::Output) -> Option<String> {
             names.push(name);
             // A failed test's output, when it printed any, sits between its header and its line.
             let header = format!("---- {name} stdout ----");
-            top = (lines[..top - 1].iter().rposition(|line| *line == header)).unwrap_or(top - 1);
+            let above = top.saturating_sub(1);
+            top = (lines.iter().take(above).rposition(|line| *line == header)).unwrap_or(above);
         }
         names.reverse();
         let rest = match names.len().saturating_sub(NAMED) {
@@ -391,7 +395,7 @@ fn failed_target(out: &exec::Output) -> Option<String> {
             "{} test(s) failed when mutest ran the tests before any mutation, so it measured \
              nothing: {}{rest}",
             names.len(),
-            names[..names.len().min(NAMED)].join(", ")
+            names.get(..NAMED).unwrap_or(&names).join(", ")
         )
     };
     let stopped = lines.iter().position(|line| line == STOPPED);
@@ -403,17 +407,9 @@ fn failed_target(out: &exec::Output) -> Option<String> {
 /// An advisory per integration test mutest skipped. It changes no survivor baseline; the test gate
 /// still runs those tests.
 fn ineligible(out: &exec::Output) -> Vec<Finding> {
-    skipped_names(out)
+    suite::verdict_lines(out, skipped)
         .into_iter()
         .map(|name| Finding::at("", NOT_LINKED).item(&format!("integration test {name}")))
-        .collect()
-}
-
-fn skipped_names(out: &exec::Output) -> BTreeSet<String> {
-    [&out.stdout, &out.stderr]
-        .into_iter()
-        .flat_map(|text| text.lines())
-        .filter_map(|line| skipped(&exec::strip_colour(line)))
         .collect()
 }
 
@@ -494,6 +490,17 @@ mod tests {
             totals: Some(counts(1, 0, 10)),
             ..Joined::default()
         })
+    }
+
+    /// The results of a run, under `totals`, where `eq_op_invert` survived and `call_delete` timed
+    /// out.
+    fn timed_out(totals: survivors::Totals) -> Joined {
+        Joined {
+            survivors: vec![survivor("eq_op_invert")],
+            timed_out: vec![survivor("call_delete")],
+            tests: Vec::new(),
+            totals: Some(totals),
+        }
     }
 
     /// The results of a run that detected all ten mutations.
@@ -621,27 +628,56 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_named_survivors_is_keyed_by_file_and_operator() {
-        let found = counted(&ran(TOTALS, Some(0)), &one).unwrap();
-        assert_eq!(found.get("src/a.rs#eq_op_invert"), Some(1));
-    }
-
-    #[test]
-    fn a_run_that_detected_everything_holds_nothing() {
-        let clean = "mutations: 100.00%. 10 detected; 0 undetected; 10 total\n";
-        assert_eq!(counted(&ran(clean, Some(0)), &none), Ok(Series::new()));
-    }
-
-    #[test]
-    fn a_run_that_left_too_much_unresolved_is_refused_rather_than_scored() {
-        let totals =
-            "mutations: 90%. 5 detected (4 timed out; 0 crashed); 1 undetected; 10 total\n";
+    fn a_run_is_scored_by_its_survivors_unless_it_resolved_too_little_or_nothing() {
+        let survived = vec![("src/a.rs#eq_op_invert", 1)];
         let gave_up = totalled(&one, Some(counts(1, 4, 10)));
-        let err = counted(&ran(totals, Some(3)), &gave_up).unwrap_err();
-        assert_eq!(
-            err,
-            "mutest gave up on 4 of 10 mutations, so the score is not trustworthy; re-run on an idle machine"
-        );
+        let halfway = totalled(&one, Some(counts(1, 1, 50)));
+        let nearly = totalled(&one, Some(counts(1, 1, 100)));
+        let named: Survivors<'_> = &one;
+        let cases = [
+            (TOTALS, 0, named, Ok(survived.clone())),
+            (
+                "mutations: 100.00%. 10 detected; 0 undetected; 10 total\n",
+                0,
+                &none,
+                Ok(vec![]),
+            ),
+            (
+                "mutations: 90%. 5 detected (4 timed out; 0 crashed); 1 undetected; 10 total\n",
+                3,
+                &gave_up,
+                Err(
+                    "mutest gave up on 4 of 10 mutations, so the score is not trustworthy; \
+                     re-run on an idle machine",
+                ),
+            ),
+            (
+                "mutations: 98%. 48 detected (1 timed out; 0 crashed); 1 undetected; 50 total\n",
+                3,
+                &halfway,
+                Ok(survived.clone()),
+            ),
+            (
+                "mutations: 99%. 98 detected (1 timed out; 0 crashed); 1 undetected; 100 total\n",
+                0,
+                &nearly,
+                Ok(survived),
+            ),
+            (
+                "",
+                1,
+                &unevaluated,
+                Err("mutest reported no mutation totals, so nothing was measured: it broke"),
+            ),
+        ];
+        for (totals, code, results, want) in cases {
+            let series = counted(&ran(totals, Some(code)), results);
+            let rows = series
+                .as_ref()
+                .map(crate::testdir::rows)
+                .map_err(String::as_str);
+            assert_eq!(rows, want, "{totals}");
+        }
     }
 
     const CONFIRMED_PAST: &str = "mutations: 90%. 5 detected (4 timed out; 0 crashed); 1 undetected; 10 total\n\
@@ -657,14 +693,7 @@ mod tests {
             within.unwrap().is_some(),
             "confirmed hangs need no whole-crate run"
         );
-        let timed = || {
-            Ok(Joined {
-                survivors: vec![survivor("eq_op_invert")],
-                timed_out: vec![survivor("call_delete")],
-                tests: Vec::new(),
-                totals: Some(counts(1, 4, 10)),
-            })
-        };
+        let timed = || Ok(timed_out(counts(1, 4, 10)));
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
         let some = read(&ran(CONFIRMED_PAST, Some(3)), &timed, &was).unwrap();
         let said: Vec<String> = Finding::rendered(&some.findings);
@@ -704,27 +733,11 @@ mod tests {
     }
 
     #[test]
-    fn a_run_at_the_limit_itself_is_still_scored() {
-        let totals =
-            "mutations: 98%. 48 detected (1 timed out; 0 crashed); 1 undetected; 50 total\n";
-        let at = totalled(&one, Some(counts(1, 1, 50)));
-        let series = counted(&ran(totals, Some(3)), &at).unwrap();
-        assert_eq!(series.get("src/a.rs#eq_op_invert"), Some(1));
-    }
-
-    #[test]
     fn a_scored_run_names_each_mutation_that_timed_out_and_nothing_when_none_did() {
         let totals =
             "mutations: 98%. 48 detected (1 timed out; 0 crashed); 1 undetected; 50 total\n";
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        let timed = || {
-            Ok(Joined {
-                survivors: vec![survivor("eq_op_invert")],
-                timed_out: vec![survivor("call_delete")],
-                tests: Vec::new(),
-                totals: Some(counts(1, 1, 50)),
-            })
-        };
+        let timed = || Ok(timed_out(counts(1, 1, 50)));
         let some = read(&ran(totals, Some(3)), &timed, &was).unwrap();
         let said: Vec<String> = Finding::rendered(&some.findings);
         assert_eq!(
@@ -734,26 +747,12 @@ mod tests {
                  (call_delete); run again on an idle machine to judge it"
             ]
         );
-        assert_eq!(some.findings[0].grade, crate::run::report::Grade::Candidate);
+        assert_eq!(
+            some.findings.first().unwrap().grade,
+            crate::run::report::Grade::Candidate
+        );
         let none = read(&ran(TOTALS, Some(2)), &one, &was).unwrap();
         assert!(none.findings.is_empty(), "{:?}", none.findings);
-    }
-
-    #[test]
-    fn a_run_that_resolved_nearly_everything_is_scored() {
-        let totals =
-            "mutations: 99%. 98 detected (1 timed out; 0 crashed); 1 undetected; 100 total\n";
-        let nearly = totalled(&one, Some(counts(1, 1, 100)));
-        let series = counted(&ran(totals, Some(0)), &nearly).unwrap();
-        assert_eq!(series.get("src/a.rs#eq_op_invert"), Some(1));
-    }
-
-    #[test]
-    fn a_failed_run_naming_no_survivor_measured_nothing() {
-        assert_eq!(
-            counted(&ran("", Some(1)), &unevaluated).unwrap_err(),
-            "mutest reported no mutation totals, so nothing was measured: it broke"
-        );
     }
 
     #[test]
@@ -851,11 +850,7 @@ mod tests {
             "{SKIPPED}warning: integration test `heredoc` links no mutant crate, so no mutation can reach its tests\n"
         );
         let measured = unrecorded(&out, &one).unwrap();
-        let names: Vec<_> = measured
-            .findings
-            .iter()
-            .filter_map(|f| f.item.as_deref())
-            .collect();
+        let names = crate::gates::testing::items(&measured.findings);
         assert_eq!(
             names,
             ["integration test commands", "integration test heredoc"]
@@ -928,7 +923,7 @@ mod tests {
 
     #[test]
     fn every_mutation_is_isolated_and_written_where_chock_reads_it_under_the_project_features() {
-        let at = "--metadata-out-root-dir=/results";
+        let out_dir = "--metadata-out-root-dir=/results";
         let expected = |features: &[&'static str]| {
             let mut argv = vec![
                 "mutest",
@@ -938,7 +933,7 @@ mod tests {
                 "--isolate",
                 "all",
                 "--parallel-mutants",
-                at,
+                out_dir,
                 #[cfg(target_os = "linux")]
                 "--require-progress",
             ];
@@ -947,22 +942,22 @@ mod tests {
         };
         let features = ["--no-default-features", "--features", "testkit,extra"];
         assert_eq!(
-            invocation(&features.map(String::from), at, None, &[]),
+            invocation(&features.map(String::from), out_dir, None, &[]),
             expected(&features)
         );
         assert_eq!(
-            invocation(&["--all-features".into()], at, None, &[]),
+            invocation(&["--all-features".into()], out_dir, None, &[]),
             expected(&["--all-features"])
         );
-        assert_eq!(invocation(&[], at, None, &[]), expected(&[]));
+        assert_eq!(invocation(&[], out_dir, None, &[]), expected(&[]));
         let filter = "--filter-mutations=file:src/a.rs";
         assert_eq!(
-            invocation(&["--all-features".into()], at, Some(filter), &[]),
+            invocation(&["--all-features".into()], out_dir, Some(filter), &[]),
             expected(&[filter, "--all-features"])
         );
         let more = ["--exhaustive", "--timings"];
         assert_eq!(
-            invocation(&["--all-features".into()], at, Some(filter), &more),
+            invocation(&["--all-features".into()], out_dir, Some(filter), &more),
             expected(&["--exhaustive", "--timings", filter, "--all-features"])
         );
     }
@@ -995,10 +990,7 @@ mod tests {
         let ctx = || Ctx {
             test_wrapper: vec!["sh".to_string(), "asked.sh".to_string()],
             mutest_args: vec!["--timings".to_string()],
-            ..Ctx::for_root(
-                dir.to_path_buf(),
-                crate::run::baseline::Baseline::empty("0.1.0"),
-            )
+            ..Ctx::at(&dir)
         };
         let exhaustive = || Ctx {
             exhaustive: true,

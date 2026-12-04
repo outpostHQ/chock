@@ -33,7 +33,7 @@ use verdicts::{VerdictKeys, keyed, recalled};
 use workers::on_workers;
 
 mod measured_ratchet;
-use measured_ratchet::measured_ratchet;
+use measured_ratchet::Ruling;
 pub use measured_ratchet::portable;
 
 /// What a pass/fail gate found. `passed` is the tool's own verdict rather than a count of
@@ -58,14 +58,7 @@ impl Outcome {
     /// A pass with nothing found.
     #[must_use]
     pub fn passed() -> Self {
-        Self {
-            passed: true,
-            findings: Vec::new(),
-            said: None,
-            counted: None,
-            tests_ms: std::collections::BTreeMap::new(),
-            partial: None,
-        }
+        Self::noted(Vec::new())
     }
 
     /// A pass that carries what the tool said. A warn-level diagnostic is not a failure, and
@@ -74,11 +67,7 @@ impl Outcome {
     pub fn noted(findings: Vec<Finding>) -> Self {
         Self {
             passed: true,
-            findings,
-            said: None,
-            counted: None,
-            tests_ms: std::collections::BTreeMap::new(),
-            partial: None,
+            ..Self::failed(findings)
         }
     }
 
@@ -128,7 +117,8 @@ impl Outcome {
     pub fn saying(mut self, out: &crate::exec::Output) -> Self {
         let wrote = [out.stdout.as_str(), out.stderr.as_str()];
         let wrote: Vec<&str> = wrote.into_iter().filter(|text| !text.is_empty()).collect();
-        self.said = Some(wrote.join(STREAMS) + cut_short(out));
+        let cut = if out.truncated { CUT_SHORT } else { "" };
+        self.said = Some(wrote.join(STREAMS) + cut);
         self
     }
 }
@@ -139,11 +129,6 @@ const STREAMS: &str = "\u{c}";
 /// Ends what a cut capture said, so the last lines chock kept are not read as the tool's last.
 const CUT_SHORT: &str =
     "\n(the tool printed more than chock keeps, so these are not the last lines it wrote)";
-
-/// `CUT_SHORT` where the capture was cut, and nothing where it holds all the tool wrote.
-fn cut_short(out: &crate::exec::Output) -> &'static str {
-    if out.truncated { CUT_SHORT } else { "" }
-}
 
 /// `Err` is always "could not run", never "found something". A gate that reports a tool crash as a
 /// clean result is the one failure a quality system cannot afford.
@@ -281,6 +266,38 @@ pub type FirstRun =
     std::sync::Arc<std::sync::OnceLock<Result<(crate::exec::Output, Vec<String>), String>>>;
 
 impl Gate {
+    /// A gate that compiles nothing and that no run recalls, until [`Gate::reading`] says what it
+    /// reads and [`Gate::building`] that it compiles.
+    #[must_use]
+    pub const fn new(name: &'static str, group: Group, kind: Kind, about: &'static str) -> Self {
+        Self {
+            name,
+            about,
+            group,
+            builds: false,
+            reads: None,
+            kind,
+        }
+    }
+
+    /// The same gate, recalled from an earlier verdict while what it `reads` holds still.
+    #[must_use]
+    pub const fn reading(self, reads: crate::run::verdicts::Reads) -> Self {
+        Self {
+            reads: Some(reads),
+            ..self
+        }
+    }
+
+    /// The same gate, whose answer costs a compile.
+    #[must_use]
+    pub const fn building(self) -> Self {
+        Self {
+            builds: true,
+            ..self
+        }
+    }
+
     /// What this gate counts in, or `None` where it answers pass or fail. It takes any gate, so
     /// both answers are reachable; a caller that filters to ratchets first has a dead arm.
     #[must_use]
@@ -450,11 +467,7 @@ fn key_format(gate: &Gate, reader: &str, host: Host, key: &str) -> String {
 /// Runs one gate and judges it, or says why it could not run.
 pub fn run_one(gate: &Gate, ctx: &Ctx) -> GateReport {
     if ctx.depth >= MAX_DEPTH {
-        return GateReport::cannot_run(
-            gate.name,
-            rerun(gate.name).as_str(),
-            "refusing to recurse: chock is already two gates deep",
-        );
+        return stopped(gate, "refusing to recurse: chock is already two gates deep");
     }
     let started = Instant::now();
     let keys = keyed(gate, ctx);
@@ -587,14 +600,10 @@ fn observed(gate: &Gate, ctx: &Ctx) -> GateReport {
 /// absent measured nothing, and calling that zero would be a false pass.
 fn surveyed(gate: &Gate, ctx: &Ctx, unit: &str) -> GateReport {
     if let Some(missing) = absent_tool(gate, ctx) {
-        return GateReport::cannot_run(
-            gate.name,
-            rerun(gate.name).as_str(),
-            &crate::gates::fixes::not_installed(missing),
-        );
+        return stopped(gate, &crate::gates::fixes::not_installed(missing));
     }
     match measured(gate, ctx) {
-        Err(reason) => GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &reason),
+        Err(reason) => stopped(gate, &reason),
         Ok(read) => {
             let mut report = GateReport::new(gate.name, Verdict::Pass, rerun(gate.name).as_str());
             report.measured = Some(read.series.summed());
@@ -625,11 +634,22 @@ fn debt_report(gate: &Gate, ctx: &Ctx, inspect: Inspect, unit: &str) -> GateRepo
         Ok(inspection) => inspection,
         Err(why) => return outcome_report(gate, Err(why)),
     };
-    if !inspection.blockers.is_empty() || held_to_zero(gate, ctx) {
+    // No record and none to take: a strict gate, or any gate in CI, holds the tree to zero.
+    let held_to_zero = !ctx.baseline.has(gate.name) && !takes_first(gate, ctx);
+    if !inspection.blockers.is_empty() || held_to_zero {
         return outcome_report(gate, Ok(inspection.outcome()));
     }
     let read = Measurement::of(inspection.series(), inspection.debt);
-    measured_ratchet(gate, ctx, read, Keys::Items, unit)
+    let keys = Keys::Items;
+    let ruling = Ruling {
+        gate,
+        ctx,
+        keys,
+        unit,
+    };
+    ruling
+        .measured(read)
+        .unwrap_or_else(|why| stopped(gate, &why))
 }
 
 fn binary(gate: &Gate, ctx: &Ctx, check: Check) -> GateReport {
@@ -638,14 +658,12 @@ fn binary(gate: &Gate, ctx: &Ctx, check: Check) -> GateReport {
 
 pub(crate) fn outcome_report(gate: &Gate, outcome: Result<Outcome, String>) -> GateReport {
     match outcome {
-        Err(reason) => GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &reason),
+        Err(reason) => stopped(gate, &reason),
         // A passing gate keeps its findings: they are advisories.
         Ok(outcome) if outcome.passed => reported(gate, Verdict::Pass, outcome),
-        Ok(outcome) if outcome.findings.is_empty() => GateReport::cannot_run(
-            gate.name,
-            rerun(gate.name).as_str(),
-            &said_nothing(outcome.said.as_deref()),
-        ),
+        Ok(outcome) if outcome.findings.is_empty() => {
+            stopped(gate, &said_nothing(outcome.said.as_deref()))
+        }
         Ok(outcome) => reported(gate, Verdict::Tripped, outcome),
     }
 }
@@ -704,15 +722,29 @@ fn tail_of(said: &str) -> String {
     };
     let wrote = said.split(STREAMS).map(written);
     let wrote: Vec<Vec<String>> = wrote.filter(|lines| !lines.is_empty()).collect();
-    let share = QUOTED_LINES / wrote.len().max(1);
-    let end = |lines: &Vec<String>| lines[lines.len().saturating_sub(share)..].join("\n");
+    let share = QUOTED_LINES.checked_div(wrote.len()).unwrap_or(0);
+    let from = |lines: &[String]| lines.len().saturating_sub(share);
+    let end = |lines: &Vec<String>| lines.split_at(from(lines)).1.join("\n");
     wrote.iter().map(end).collect::<Vec<String>>().join("\n")
 }
 
+/// Whether every key on both sides names a file the tree holds and no file is on both sides: debt
+/// paid in one file and new in another, which a reader that changed its keys cannot give.
+fn moved(now: &Series, was: &Series, holds: &dyn Fn(&str) -> bool) -> bool {
+    let file = |key: &String| key.split('#').next().unwrap_or_default().to_string();
+    let files = |of: &Series| {
+        of.0.keys()
+            .map(file)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (here, there) = (files(now), files(was));
+    here.iter().chain(&there).all(|named| holds(named)) && here.is_disjoint(&there)
+}
+
 /// Why this run cannot be compared with the record, if it cannot. Sharing no key at all is a reader
-/// that changed, not a tree that got worse.
+/// that changed, not a tree that got worse, unless the debt moved between files the tree `holds`.
 #[must_use]
-fn rekeyed(now: &Series, was: &Series, keys: Keys) -> Option<String> {
+fn rekeyed(now: &Series, was: &Series, keys: Keys, holds: &dyn Fn(&str) -> bool) -> Option<String> {
     if was.is_empty() {
         return None;
     }
@@ -732,7 +764,7 @@ fn rekeyed(now: &Series, was: &Series, keys: Keys) -> Option<String> {
     if matches!(keys, Keys::Items) && was.0.values().all(|held| *held == 0) {
         return None;
     }
-    if now.0.keys().any(|key| was.get(key).is_some()) {
+    if now.0.keys().any(|key| was.get(key).is_some()) || moved(now, was, holds) {
         return None;
     }
     let mine = now.0.keys().next().map_or("", String::as_str);
@@ -754,11 +786,6 @@ fn takes_first(gate: &Gate, ctx: &Ctx) -> bool {
     !ctx.ci && lacks_record(gate, ctx)
 }
 
-/// No record and none to take: a strict gate, or any gate in CI, holds the tree to zero.
-fn held_to_zero(gate: &Gate, ctx: &Ctx) -> bool {
-    !ctx.baseline.has(gate.name) && !takes_first(gate, ctx)
-}
-
 /// What CI says of a gate whose record no change committed.
 fn uncommitted(gate: &str) -> String {
     format!(
@@ -778,64 +805,80 @@ fn numbered(gate: &Gate, verdict: Verdict, now: u64, was: u64, unit: &str) -> Ga
     report
 }
 
+/// The report of a gate that could not rule on the tree, for `why`.
+fn stopped(gate: &Gate, why: &str) -> GateReport {
+    GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), why)
+}
+
+/// The same, for a gate that counts in `unit`.
+fn stopped_in(gate: &Gate, unit: &str, why: &str) -> GateReport {
+    let mut report = stopped(gate, why);
+    report.unit = Some(unit.to_string());
+    report
+}
+
 /// The ratchet, in the only place it is written. A local run takes a gate's first record from what
 /// it measured. CI writes no record, so there a gate without one cannot rule on the tree.
 fn ratchet(gate: &Gate, ctx: &Ctx, keys: Keys, unit: &str) -> GateReport {
     // A missing tool is said before a missing baseline: recording one would not help.
     if let Some(missing) = absent_tool(gate, ctx) {
-        let mut report = GateReport::cannot_run(
-            gate.name,
-            rerun(gate.name).as_str(),
-            &crate::gates::fixes::not_installed(missing),
-        );
-        report.unit = Some(unit.to_string());
-        return report;
+        return stopped_in(gate, unit, &crate::gates::fixes::not_installed(missing));
     }
     // Asked before measuring, which can take minutes of release builds.
     if ctx.ci && lacks_record(gate, ctx) {
-        let mut report = GateReport::cannot_run(
-            gate.name,
-            rerun(gate.name).as_str(),
-            &uncommitted(gate.name),
-        );
-        report.unit = Some(unit.to_string());
-        return report;
+        return stopped_in(gate, unit, &uncommitted(gate.name));
     }
     let read = match read_of(gate, ctx) {
         Ok(read) => read,
         Err(reason) => {
-            return GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &reason);
+            return stopped(gate, &reason);
         }
     };
-    ruled_on(gate, ctx, read, keys, unit)
+    Ruling {
+        gate,
+        ctx,
+        keys,
+        unit,
+    }
+    .ruled_on(read)
 }
 
-/// The verdict on what a gate read. A read that left a file out rules on nothing: it writes no
-/// record, and shows what the rest hold.
-fn ruled_on(gate: &Gate, ctx: &Ctx, read: Measurement, keys: Keys, unit: &str) -> GateReport {
-    if read.unmeasured.is_empty() {
-        return faulted(gate, ctx, read, keys, unit);
+impl Ruling<'_> {
+    /// The verdict on what a gate read. A read that left a file out rules on nothing: it writes no
+    /// record, and shows what the rest hold.
+    fn ruled_on(self, read: Measurement) -> GateReport {
+        if read.unmeasured.is_empty() {
+            return self.faulted(read);
+        }
+        let Self {
+            gate,
+            ctx,
+            keys,
+            unit,
+        } = self;
+        let was = held_against(gate, ctx, &read.series);
+        let over = compared(&read.series, &was, keys, gate.name, unit, &read.details).1;
+        let why = read.unread();
+        let report = stopped_in(gate, unit, &why);
+        with_findings(report, read, over)
     }
-    let was = held_against(gate, ctx, &read.series);
-    let over = compared(&read.series, &was, keys, gate.name, unit, &read.details).1;
-    let why = read.unread();
-    let mut report = GateReport::cannot_run(gate.name, rerun(gate.name).as_str(), &why);
-    report.unit = Some(unit.to_string());
-    with_findings(report, read, over)
-}
 
-/// A read of every file. One with a fault trips whatever the record holds and writes no record;
-/// its rows are compared at zero, so a row gone is named and a fault is not named twice.
-fn faulted(gate: &Gate, ctx: &Ctx, read: Measurement, keys: Keys, unit: &str) -> GateReport {
-    if read.faults.is_empty() {
-        return measured_ratchet(gate, ctx, read, keys, unit);
+    /// A read of every file. One with a fault trips whatever the record holds and writes no
+    /// record; its rows are compared at zero, so a row gone is named and a fault is not named twice.
+    fn faulted(self, read: Measurement) -> GateReport {
+        if read.faults.is_empty() {
+            return self
+                .measured(read)
+                .unwrap_or_else(|why| stopped(self.gate, &why));
+        }
+        let (gate, ctx, keys, unit) = (self.gate, self.ctx, self.keys, self.unit);
+        let was = held_against(gate, ctx, &read.series);
+        let zeroed = ctx.baseline.has(gate.name).then(|| read.series.zeroed());
+        let over = zeroed.map(|now| compared(&now, &was, keys, gate.name, unit, &read.details).1);
+        let total = read.series.summed();
+        let report = numbered(gate, Verdict::Tripped, total, was.summed(), unit);
+        with_findings(report, read, over.unwrap_or_default())
     }
-    let was = held_against(gate, ctx, &read.series);
-    let zeroed = ctx.baseline.has(gate.name).then(|| read.series.zeroed());
-    let over = zeroed.map(|now| compared(&now, &was, keys, gate.name, unit, &read.details).1);
-    let total = read.series.summed();
-    let report = numbered(gate, Verdict::Tripped, total, was.summed(), unit);
-    with_findings(report, read, over.unwrap_or_default())
 }
 
 /// The report with the read's faults first, then what its rows went over, then its other findings.
@@ -942,18 +985,14 @@ mod tests {
     use super::*;
     use crate::gates;
     use crate::gates::tools::miri::Part;
-    use crate::run::baseline::Baseline;
+    use crate::run::baseline::{Baseline, Change};
     use crate::run::compare::finding_for;
     use crate::run::report::{Detail, Gating, locked_in};
     use std::path::PathBuf;
 
     fn ctx_with(gate: &str, pairs: &[(&str, u64)]) -> Ctx {
         let mut baseline = Baseline::empty("0.1.0");
-        let mut series = Series::new();
-        for (key, value) in pairs {
-            series.set(key, *value);
-        }
-        baseline.set(gate, series);
+        baseline.set(gate, Series::of(pairs));
         Ctx::for_root(PathBuf::from("/w"), baseline)
     }
 
@@ -1022,22 +1061,21 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Pass);
         assert_eq!((report.measured, report.baseline), (Some(1), Some(1)));
         assert_eq!(report.findings, existing_debt(&ctx).unwrap().debt);
-        let mut first = Series::new();
-        first.set("src/unused.rs", 1);
+        let first = Series::of(&[("src/unused.rs", 1)]);
         assert_eq!(report.tightened, Some(first));
         // CI writes no record, so there the same debt fails and only a clean tree passes.
-        let ci = Ctx {
+        let on_ci = Ctx {
             ci: true,
             ..ctx_with("another", &[])
         };
-        let held = run_one(&debt_gate(existing_debt), &ci);
+        let held = run_one(&debt_gate(existing_debt), &on_ci);
         assert_eq!(
             (held.verdict, held.tightened.clone()),
             (Verdict::Tripped, None)
         );
-        assert_eq!(held.findings, existing_debt(&ci).unwrap().debt);
+        assert_eq!(held.findings, existing_debt(&on_ci).unwrap().debt);
         let clean = debt_gate(|_| Ok(Inspection::default()));
-        assert_eq!(run_one(&clean, &ci).verdict, Verdict::Pass);
+        assert_eq!(run_one(&clean, &on_ci).verdict, Verdict::Pass);
         // A clean tree's first record is empty, and it is still a record.
         assert_eq!(run_one(&clean, &ctx).tightened, Some(Series::new()));
     }
@@ -1054,6 +1092,16 @@ mod tests {
         strict.strict = vec!["probe".to_string()];
         let held = run_one(&debt_gate(existing_debt), &strict);
         assert_eq!((held.verdict, held.tightened), (Verdict::Tripped, None));
+        let refused = debt_report(
+            &debt_gate(existing_debt),
+            &ctx,
+            |_| Err("no tree".into()),
+            "x",
+        );
+        assert_eq!(
+            (refused.verdict, refused.cannot_run_reason),
+            (Verdict::CannotRun, Some("no tree".into()))
+        );
     }
 
     #[test]
@@ -1125,6 +1173,12 @@ mod tests {
         }
     }
 
+    /// Why a gate could not run, once its report says so and exits 2.
+    fn refusal(report: &GateReport) -> Option<&str> {
+        assert_eq!((report.verdict, report.exit_code), (Verdict::CannotRun, 2));
+        report.cannot_run_reason.as_deref()
+    }
+
     fn ratchet_of(measure: Measure, keys: Keys, unit: &'static str) -> Gate {
         gate_of(Kind::Ratchet {
             measure,
@@ -1153,18 +1207,17 @@ mod tests {
     }
 
     fn two_items(_ctx: &Ctx) -> Result<Series, String> {
-        let mut series = Series::new();
-        series.set("src/a.rs", 10);
-        series.set("src/b.rs", 5);
+        let series = Series::of(&[("src/a.rs", 10), ("src/b.rs", 5)]);
         Ok(series)
     }
 
     fn one_file_four_ways(_ctx: &Ctx) -> Result<Series, String> {
-        let mut series = Series::new();
-        series.set("src/a.rs#at_record", 3);
-        series.set("src/a.rs#clean", 0);
-        series.set("src/a.rs#over_record", 4);
-        series.set("src/b.rs#untouched", 5);
+        let series = Series::of(&[
+            ("src/a.rs#at_record", 3),
+            ("src/a.rs#clean", 0),
+            ("src/a.rs#over_record", 4),
+            ("src/b.rs#untouched", 5),
+        ]);
         Ok(series)
     }
 
@@ -1235,9 +1288,10 @@ mod tests {
     #[test]
     fn a_change_set_that_cannot_be_read_stops_the_gate_rather_than_passing_it() {
         let gate = ratchet_of(one_file_four_ways, Keys::Items, "lines");
-        let report = run_one(&gate, &kept_clean(Err("no repository".to_string())));
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        let why = report.cannot_run_reason.unwrap_or_default();
+        let why = why_not(run_one(
+            &gate,
+            &kept_clean(Err("no repository".to_string())),
+        ));
         assert!(
             why.contains("`clean_when_touched` needs the changed files: no repository"),
             "{why}"
@@ -1278,13 +1332,12 @@ mod tests {
         assert_eq!(report.measured, Some(15));
         assert_eq!(report.unit.as_deref(), Some("lines"));
 
-        let refused = survey_one(&ratchet_of(measured_nothing, Keys::Items, "lines"), &ctx);
-        assert_eq!(refused.verdict, Verdict::CannotRun);
         assert!(
-            refused
-                .cannot_run_reason
-                .unwrap_or_default()
-                .contains("nothing chock could read")
+            why_not(survey_one(
+                &ratchet_of(measured_nothing, Keys::Items, "lines"),
+                &ctx
+            ))
+            .contains("nothing chock could read")
         );
     }
 
@@ -1292,14 +1345,15 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_survey_still_refuses_a_gate_whose_tool_is_not_installed() {
         let ctx = ctx_with("probe", &[]);
-        let report = survey_one(&gate_without_its_tool(), &ctx);
-        assert_eq!(report.verdict, Verdict::CannotRun);
         assert!(
-            report
-                .cannot_run_reason
-                .unwrap_or_default()
-                .contains("a-tool-nothing-installs")
+            why_not(survey_one(&gate_without_its_tool(), &ctx)).contains("a-tool-nothing-installs")
         );
+    }
+
+    /// The reason `report` gives for not running; a report that ran fails the test.
+    fn why_not(report: GateReport) -> String {
+        assert_eq!(report.verdict, Verdict::CannotRun, "{report:?}");
+        report.cannot_run_reason.unwrap_or_default()
     }
 
     fn ratchet_gate() -> Gate {
@@ -1316,9 +1370,7 @@ mod tests {
     }
 
     fn a_key_from_another_tree(_ctx: &Ctx) -> Result<Series, String> {
-        let mut series = Series::new();
-        series.set("src/a.rs", 10);
-        series.set("/home/someone/else/src/b.rs", 5);
+        let series = Series::of(&[("src/a.rs", 10), ("/home/someone/else/src/b.rs", 5)]);
         Ok(series)
     }
 
@@ -1328,9 +1380,7 @@ mod tests {
         ctx.baseline
             .units
             .insert("probe".to_string(), "duplicated group(s)".to_string());
-        let report = run_one(&ratchet_gate(), &ctx);
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        let why = report.cannot_run_reason.unwrap_or_default();
+        let why = why_not(run_one(&ratchet_gate(), &ctx));
         assert!(why.contains("counts lines where the record holds"), "{why}");
         assert!(why.contains("duplicated group(s)"), "{why}");
     }
@@ -1339,9 +1389,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_ratchet_whose_tool_is_absent_names_the_tool_and_not_the_baseline() {
         let ctx = ctx_with("probe", &[]);
-        let report = run_one(&gate_without_its_tool(), &ctx);
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        let why = report.cannot_run_reason.unwrap_or_default();
+        let why = why_not(run_one(&gate_without_its_tool(), &ctx));
         assert!(why.contains("a-tool-nothing-installs"), "{why}");
         assert!(!why.contains("baseline"), "{why}");
     }
@@ -1376,51 +1424,56 @@ mod tests {
 
     #[test]
     fn a_run_sharing_no_key_with_its_baseline_is_refused_rather_than_called_debt() {
-        let mut was = Series::new();
-        was.set("a.py#long-comment-block", 3);
-        let mut now = Series::new();
-        now.set("a.py#hazard_long_comment_block", 3);
-        let why = rekeyed(&now, &was, Keys::Items).unwrap_or_default();
+        let was = Series::of(&[("a.py#long-comment-block", 3)]);
+        let now = Series::of(&[("a.py#hazard_long_comment_block", 3)]);
+        let why = rekeyed(&now, &was, Keys::Items, &|_| true).unwrap_or_default();
         assert!(why.contains("shares no key with the baseline"), "{why}");
+        // Debt paid in one file of the tree and new in another moved; it is no re-key.
+        let mut moved = Series::new();
+        moved.set("b.py#long-comment-block", 3);
+        assert_eq!(rekeyed(&moved, &was, Keys::Items, &|_| true), None);
+        assert!(rekeyed(&moved, &was, Keys::Items, &|file| file == "a.py").is_some());
+        assert!(
+            !super::moved(&was, &was, &|_| true),
+            "debt in the same file did not move"
+        );
         assert!(why.contains("chock baseline"), "{why}");
 
         // One key in common is a tree that moved, which the ratchet is for.
-        let mut overlapping = Series::new();
-        overlapping.set("a.py#long-comment-block", 9);
-        overlapping.set("b.py#hazard_new", 1);
-        assert_eq!(rekeyed(&overlapping, &was, Keys::Items), None);
+        let overlapping = Series::of(&[("a.py#long-comment-block", 9), ("b.py#hazard_new", 1)]);
+        assert_eq!(rekeyed(&overlapping, &was, Keys::Items, &|_| false), None);
         // Nothing on record yet is the first recording, not a re-key.
-        assert_eq!(rekeyed(&now, &Series::new(), Keys::Items), None);
+        assert_eq!(rekeyed(&now, &Series::new(), Keys::Items, &|_| false), None);
     }
 
     /// scm's `duplicates` record held one item at zero, and its first new duplicate read as a
     /// changed reader, so the gate could not run where it should have tripped.
     #[test]
     fn an_item_record_that_owes_nothing_takes_a_new_item_as_debt_not_as_a_re_key() {
-        let mut was = Series::new();
-        was.set("src/a.rs#past_group", 0);
-        let mut now = Series::new();
-        now.set("src/b.rs#load_symbols", 12);
-        assert_eq!(rekeyed(&now, &was, Keys::Items), None);
+        let mut was = Series::of(&[("src/a.rs#past_group", 0)]);
+        let now = Series::of(&[("src/b.rs#load_symbols", 12)]);
+        assert_eq!(rekeyed(&now, &was, Keys::Items, &|_| false), None);
         // A census answers for each key it holds, at zero too.
-        assert!(rekeyed(&now, &was, Keys::Census).is_some());
+        assert!(rekeyed(&now, &was, Keys::Census, &|_| false).is_some());
         // One item that owes something is still evidence of the reader.
         was.set("src/c.rs#held", 3);
-        assert!(rekeyed(&now, &was, Keys::Items).is_some());
+        assert!(rekeyed(&now, &was, Keys::Items, &|_| false).is_some());
     }
 
     /// A census owes a row per key, so measuring none is a gate that stopped answering — `lenses`
     /// reported that as tripped. An item gone is debt paid, which `citations` reaching zero showed.
     #[test]
     fn measuring_nothing_is_refused_for_a_census_and_welcomed_for_an_item() {
-        let mut was = Series::new();
-        was.set("hazard_long_comment_block", 3);
-        let why = rekeyed(&Series::new(), &was, Keys::Census).unwrap_or_default();
+        let was = Series::of(&[("hazard_long_comment_block", 3)]);
+        let why = rekeyed(&Series::new(), &was, Keys::Census, &|_| false).unwrap_or_default();
         assert!(why.contains("stopped answering"), "{why}");
         assert!(why.contains("1 key(s)"), "{why}");
         // The goal state, not a failure: every recorded item was fixed.
-        assert_eq!(rekeyed(&Series::new(), &was, Keys::Items), None);
-        assert_eq!(rekeyed(&Series::new(), &was, Keys::Measures), None);
+        assert_eq!(rekeyed(&Series::new(), &was, Keys::Items, &|_| false), None);
+        assert_eq!(
+            rekeyed(&Series::new(), &was, Keys::Measures, &|_| false),
+            None
+        );
     }
 
     /// A baseline is committed and read on CI and in every other checkout, so a key naming one
@@ -1428,9 +1481,7 @@ mod tests {
     #[test]
     fn a_measurement_keyed_outside_this_project_is_refused_rather_than_recorded() {
         let gate = ratchet_of(a_key_from_another_tree, Keys::Items, "lines");
-        let report = run_one(&gate, &ctx_with("probe", &[("src/a.rs", 10)]));
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        let why = report.cannot_run_reason.unwrap_or_default();
+        let why = why_not(run_one(&gate, &ctx_with("probe", &[("src/a.rs", 10)])));
         assert!(why.contains("/home/someone/else/src/b.rs"), "{why}");
         assert!(why.contains("one machine's paths"), "{why}");
     }
@@ -1500,9 +1551,7 @@ mod tests {
         );
         let report = run_one(&settling_gate(), &ctx);
         assert_eq!(report.verdict, Verdict::Pass);
-        let mut lower = Series::new();
-        lower.set("src/a.rs", 10);
-        lower.set("src/b.rs", 5);
+        let lower = Series::of(&[("src/a.rs", 10), ("src/b.rs", 5)]);
         assert_eq!(report.tightened, Some(lower.clone()));
         let settled = locked_in(&ctx.baseline, &[report], Gating::Commit).unwrap();
         assert_eq!(settled.record.gate("slop"), lower);
@@ -1847,8 +1896,7 @@ mod tests {
     /// A strict gate is held to zero, so its sites are named against no record.
     #[test]
     fn a_strict_gate_names_its_sites_against_no_record() {
-        let mut held = Series::new();
-        held.set("src/a.rs", 2);
+        let held = Series::of(&[("src/a.rs", 2)]);
         let mut baseline = Baseline::default();
         baseline.record("slop", "comment block(s)", held.clone());
         let mut ctx = Ctx::for_root(PathBuf::new(), baseline);
@@ -1861,8 +1909,7 @@ mod tests {
     #[test]
     fn a_file_held_clean_where_touched_names_its_sites_against_no_record() {
         let touching = kept_clean(Ok(vec!["src/a.rs".to_string()]));
-        let mut rest = Series::new();
-        rest.set("src/b.rs#untouched", 5);
+        let rest = Series::of(&[("src/b.rs#untouched", 5)]);
         assert_eq!(touching.named_against("probe"), rest);
         let whole = touching.record("probe");
         assert_eq!(whole.get("src/a.rs#at_record"), Some(3));
@@ -1982,9 +2029,10 @@ mod tests {
     }
 
     fn three_long(_ctx: &Ctx) -> Result<Measurement, String> {
-        let mut series = Series::new();
-        series.set("clippy::redundant_clone", 2);
-        series.set(gates::tools::codeslop::LONG_LITERAL, 3);
+        let series = Series::of(&[
+            ("clippy::redundant_clone", 2),
+            (gates::tools::codeslop::LONG_LITERAL, 3),
+        ]);
         Ok(Measurement::of(series, Vec::new()))
     }
 
@@ -2029,8 +2077,7 @@ mod tests {
         assert_eq!(read().chock, "0.20.0");
         assert_eq!(read().gate(gate.name), three_long(&ctx).unwrap().series);
         let mut lacking = read();
-        let mut old_keys = Series::new();
-        old_keys.set("clippy::redundant_clone", 2);
+        let old_keys = Series::of(&[("clippy::redundant_clone", 2)]);
         lacking.set(gate.name, old_keys);
         let report = run_one(
             &gate,
@@ -2049,8 +2096,7 @@ mod tests {
         let (gate, older) = codeslop_recorded_by("0.19.0");
         let report = run_one(&gate, &older);
         assert_eq!(report.verdict, Verdict::Pass);
-        let mut added = Series::new();
-        added.set(gates::tools::codeslop::LONG_LITERAL, 3);
+        let added = Series::of(&[(gates::tools::codeslop::LONG_LITERAL, 3)]);
         assert_eq!(report.new_measures, added);
         let settled = locked_in(&older.baseline, &[report], Gating::Other).unwrap();
         assert_eq!(
@@ -2119,25 +2165,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_item_the_baseline_never_saw_is_new_debt_and_trips() {
-        let ctx = ctx_with("probe", &[("src/a.rs", 10)]);
-        let report = run_one(&ratchet_gate(), &ctx);
-        assert_eq!(report.verdict, Verdict::Tripped);
-        assert_eq!(
-            report.findings[0].render(),
-            "src/b.rs: 5 lines, not in the baseline"
-        );
-    }
-
     /// A lens outpost added is checking that grew, the mirror of a lens it retired. At zero it is
     /// named and passes.
     #[test]
     fn a_census_row_first_produced_at_zero_is_named_in_a_finding_and_still_passes() {
         fn a_quiet_new_lens(_ctx: &Ctx) -> Result<Series, String> {
-            let mut series = Series::new();
-            series.set("held", 3);
-            series.set("quiet", 0);
+            let series = Series::of(&[("held", 3), ("quiet", 0)]);
             Ok(series)
         }
         let ctx = ctx_with("probe", &[("held", 3)]);
@@ -2145,10 +2178,10 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Pass);
         assert_eq!(report.exit_code, 0);
         assert_eq!(
-            report.findings[0].render(),
+            report.findings.first().unwrap().render(),
             "quiet: 0 hazard(s), newly measured — `chock baseline probe` puts it on record"
         );
-        assert_eq!(report.findings[0].baseline, None);
+        assert_eq!(report.findings.first().unwrap().baseline, None);
     }
 
     /// An item is somebody's to add, so a new one is debt and fails. It must not also be reported as
@@ -2165,6 +2198,77 @@ mod tests {
             .filter(|said| said.contains("src/b.rs"))
             .collect();
         assert_eq!(named, vec!["src/b.rs: 5 lines, not in the baseline"]);
+    }
+
+    /// Each gate against its record: the verdict, and the first finding or none at all.
+    #[test]
+    fn each_record_gives_its_verdict_and_its_first_finding() {
+        type Case<'a> = (
+            &'a str,
+            Gate,
+            &'a [(&'a str, u64)],
+            Verdict,
+            Option<&'a str>,
+        );
+        fn one_quiet_lens(_ctx: &Ctx) -> Result<Series, String> {
+            Ok(Series::of(&[("half-an-inverse", 0)]))
+        }
+        fn advised(_ctx: &Ctx) -> Result<Outcome, String> {
+            let advice = Finding::at("Cargo.toml", "advisory, profile.release.panic");
+            Ok(Outcome::noted(vec![advice]))
+        }
+        let lints = [
+            ("clippy::redundant_clone", 3),
+            ("src/a.rs", 10),
+            ("src/b.rs", 5),
+        ];
+        let cases: [Case<'_>; 5] = [
+            (
+                "an item the record never saw is new debt",
+                ratchet_gate(),
+                &[("src/a.rs", 10)],
+                Verdict::Tripped,
+                Some("src/b.rs: 5 lines, not in the baseline"),
+            ),
+            (
+                "deleting a file is how a ratchet goes down: a measure is asked, never an item",
+                ratchet_gate(),
+                &[("src/a.rs", 10), ("src/b.rs", 5), ("src/deleted.rs", 40)],
+                Verdict::Pass,
+                None,
+            ),
+            (
+                "codeslop keys by lint, so a lint fixed to zero leaves the series and is no lost check",
+                ratchet_of(two_items, Keys::Measures, "findings"),
+                &lints,
+                Verdict::Pass,
+                None,
+            ),
+            (
+                "a census row that fell to zero and still reports its row",
+                census_gate(one_quiet_lens),
+                &[("half-an-inverse", 4)],
+                Verdict::Pass,
+                None,
+            ),
+            (
+                "a pass still carries its advisory, or a reader sees it only beside a failure",
+                gate_of(Kind::Binary(advised)),
+                &[],
+                Verdict::Pass,
+                Some("Cargo.toml: advisory, profile.release.panic"),
+            ),
+        ];
+        for (why, gate, pairs, verdict, first) in cases {
+            let report = run_one(&gate, &ctx_with("probe", pairs));
+            let code = u8::from(verdict == Verdict::Tripped);
+            assert_eq!((report.verdict, report.exit_code), (verdict, code), "{why}");
+            let said = Finding::rendered(&report.findings);
+            match first {
+                Some(line) => assert_eq!(said.first().map(String::as_str), Some(line), "{why}"),
+                None => assert_eq!(said, Vec::<String>::new(), "{why}"),
+            }
+        }
     }
 
     fn census_gate(measure: Measure) -> Gate {
@@ -2199,50 +2303,6 @@ mod tests {
         assert_eq!(finding.measured, None);
     }
 
-    /// Deleting a file is how a ratchet is meant to go down, so the question is asked of a measure
-    /// and never of an item.
-    #[test]
-    fn an_item_on_record_that_this_run_no_longer_finds_is_a_fix_rather_than_a_failure() {
-        let ctx = ctx_with(
-            "probe",
-            &[("src/a.rs", 10), ("src/b.rs", 5), ("src/deleted.rs", 40)],
-        );
-        let report = run_one(&ratchet_gate(), &ctx);
-        assert_eq!(report.verdict, Verdict::Pass);
-        assert_eq!(report.findings, Vec::<Finding>::new());
-    }
-
-    /// `codeslop` keys by whichever clippy lint fired, so a lint fixed to zero leaves the series.
-    /// Charging that as a lost check would fail a project for fixing its code.
-    #[test]
-    fn a_measure_whose_last_finding_was_fixed_passes_rather_than_reading_as_a_lost_check() {
-        let gate = ratchet_of(two_items, Keys::Measures, "findings");
-        let ctx = ctx_with(
-            "probe",
-            &[
-                ("clippy::redundant_clone", 3),
-                ("src/a.rs", 10),
-                ("src/b.rs", 5),
-            ],
-        );
-        let report = run_one(&gate, &ctx);
-        assert_eq!(report.verdict, Verdict::Pass);
-        assert_eq!(report.findings, Vec::<Finding>::new());
-    }
-
-    #[test]
-    fn a_census_row_that_fell_to_zero_and_still_reports_its_row_passes() {
-        fn one_quiet_lens(_ctx: &Ctx) -> Result<Series, String> {
-            let mut series = Series::new();
-            series.set("half-an-inverse", 0);
-            Ok(series)
-        }
-        let ctx = ctx_with("probe", &[("half-an-inverse", 4)]);
-        let report = run_one(&census_gate(one_quiet_lens), &ctx);
-        assert_eq!(report.verdict, Verdict::Pass);
-        assert_eq!(report.findings, Vec::<Finding>::new());
-    }
-
     #[test]
     fn a_run_that_both_grew_and_lost_a_row_reports_each_of_them() {
         let ctx = ctx_with(
@@ -2271,49 +2331,26 @@ mod tests {
         }
         let gate = ratchet_of(broken, Keys::Items, "lines");
         let report = run_one(&gate, &ctx_with("probe", &[]));
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        assert_eq!(report.exit_code, 2);
+        refusal(&report);
         assert_eq!(report.measured, None);
-    }
-
-    /// `profile` reports an advisory this way. Dropped here, it reached a reader only on a run the
-    /// gate had already failed — which is the one moment an advisory reads as the failure.
-    #[test]
-    fn a_gate_that_passed_still_carries_what_it_had_to_say() {
-        fn advised(_ctx: &Ctx) -> Result<Outcome, String> {
-            Ok(Outcome::noted(vec![Finding::at(
-                "Cargo.toml",
-                "advisory, profile.release.panic",
-            )]))
-        }
-        let report = run_one(&gate_of(Kind::Binary(advised)), &ctx_with("probe", &[]));
-        assert_eq!(report.verdict, Verdict::Pass);
-        assert_eq!(report.exit_code, 0);
-        assert_eq!(
-            report.findings[0].render(),
-            "Cargo.toml: advisory, profile.release.panic"
-        );
     }
 
     #[test]
     fn a_gate_that_read_part_of_its_input_rules_on_nothing_and_keeps_its_findings() {
-        fn unused(_ctx: &Ctx) -> Result<Outcome, String> {
-            Ok(Outcome::passed())
-        }
-        let gate = gate_of(Kind::Binary(unused));
+        let gate = gate_of(Kind::Binary(agreeable));
         let left = ["/t/a.profraw: invalid instrumentation profile data".to_string()];
         let failed = || Outcome::failed(vec![Finding::at("src/lib.rs", "over its record")]);
         let report = outcome_report(&gate, Ok(failed().read_in_part(&left)));
         assert_eq!(report.verdict, Verdict::CannotRun);
         assert_eq!(report.cannot_run_reason, Some(unread_of(&left)));
-        assert_eq!(report.findings[0].render(), "src/lib.rs: over its record");
+        let finding = report.findings.first().unwrap();
+        assert_eq!(finding.render(), "src/lib.rs: over its record");
         let whole = outcome_report(&gate, Ok(failed().read_in_part(&[])));
         assert_eq!(whole.verdict, Verdict::Tripped);
     }
 
     fn scoped_measurement(_ctx: &Ctx) -> Result<Measurement, String> {
-        let mut series = Series::new();
-        series.set("src/a.rs#eq_op_invert", 1);
+        let series = Series::of(&[("src/a.rs#eq_op_invert", 1)]);
         let note = Finding::at(
             "",
             "not applicable to linked-crate mutation; not mutation-covered",
@@ -2420,10 +2457,8 @@ mod tests {
         assert_eq!(report.findings, scoped_measurement(&ctx).unwrap().findings);
         let run = Run::new("0.1.0", vec![report]);
         let read: Run = serde_json::from_str(&run.render_json()).unwrap();
-        assert_eq!(
-            read.gates[0].findings[0].item.as_deref(),
-            Some("integration test commands")
-        );
+        let finding = read.gates.first().unwrap().findings.first().unwrap();
+        assert_eq!(finding.item.as_deref(), Some("integration test commands"));
         let text = run.render(report::Rows::Every, report::Leaves::default());
         assert!(text.contains("advisory, and it passed"), "{text}");
         assert!(text.contains("not mutation-covered"), "{text}");
@@ -2436,9 +2471,9 @@ mod tests {
             &ctx_with("probe", &[("src/a.rs#eq_op_invert", 0)]),
         );
         assert_eq!(report.verdict, Verdict::Tripped);
-        assert_eq!(report.findings[0].measured, Some(1));
+        assert_eq!(report.findings.first().unwrap().measured, Some(1));
         assert_eq!(
-            report.findings[1].item.as_deref(),
+            report.findings.get(1).unwrap().item.as_deref(),
             Some("integration test commands")
         );
         assert_eq!(report.baseline, Some(0));
@@ -2569,32 +2604,46 @@ mod tests {
                 ..Outcome::passed()
             })
         }
-        let quick = Gate {
-            name: "quick",
-            ..gate_of(Kind::Binary(off_caller))
-        };
-        let slow = Gate {
-            name: "slow",
-            builds: true,
-            ..gate_of(Kind::Binary(on_caller))
-        };
-        let mut ctx = ctx_with("probe", &[]);
-        ctx.jobs = 4;
+        let quick = binary("quick", off_caller);
+        let slow = building("slow", on_caller);
         CALLER.set(std::thread::current().id()).unwrap();
+        let (names, heard) = told_run(&[&quick, &slow, &quick], &with_jobs(4));
+        assert_eq!(names, ["quick Pass", "slow Pass", "quick Pass"]);
+        assert_eq!(heard, ["slow"], "only the gate that compiles, as it ends");
+    }
+
+    /// A gate named `name` that answers with `check`.
+    fn binary(name: &'static str, check: Check) -> Gate {
+        Gate {
+            name,
+            ..gate_of(Kind::Binary(check))
+        }
+    }
+
+    /// The same gate, one that compiles.
+    fn building(name: &'static str, check: Check) -> Gate {
+        Gate {
+            builds: true,
+            ..binary(name, check)
+        }
+    }
+
+    fn with_jobs(jobs: usize) -> Ctx {
+        let mut ctx = ctx_with("probe", &[]);
+        ctx.jobs = jobs;
+        ctx
+    }
+
+    /// Runs `gates`: each one's name and verdict in order, and the gates told as they ended.
+    fn told_run(gates: &[&Gate], ctx: &Ctx) -> (Vec<String>, Vec<String>) {
         let heard = std::sync::Mutex::new(Vec::new());
         let told = |report: &GateReport| heard.lock().unwrap().push(report.gate.clone());
-        let run = run_all(&[&quick, &slow, &quick], &ctx, "0.1.0", &told);
-        let names: Vec<String> = run
+        let run = run_all(gates, ctx, "0.1.0", &told);
+        let names = run
             .gates
             .iter()
-            .map(|gate| format!("{} {:?}", gate.gate, gate.verdict))
-            .collect();
-        assert_eq!(names, ["quick Pass", "slow Pass", "quick Pass"]);
-        assert_eq!(
-            *heard.lock().unwrap(),
-            ["slow"],
-            "only the gate that compiles, as it ends"
-        );
+            .map(|gate| format!("{} {:?}", gate.gate, gate.verdict));
+        (names.collect(), heard.into_inner().unwrap())
     }
 
     /// A quick gate that fails is told before the builds, which can take an hour, start.
@@ -2603,25 +2652,11 @@ mod tests {
         fn refused(_ctx: &Ctx) -> Result<Outcome, String> {
             Err("no tool".to_string())
         }
-        let passes = || gate_of(Kind::Binary(|_| Ok(Outcome::passed())));
-        let fails = Gate {
-            name: "fails",
-            ..gate_of(Kind::Binary(refused))
-        };
-        let slow = Gate {
-            name: "slow",
-            builds: true,
-            ..passes()
-        };
-        let heard = std::sync::Mutex::new(Vec::new());
-        let told = |report: &GateReport| heard.lock().unwrap().push(report.gate.clone());
-        run_all(
-            &[&slow, &passes(), &fails],
-            &ctx_with("probe", &[]),
-            "0.1.0",
-            &told,
-        );
-        assert_eq!(*heard.lock().unwrap(), ["fails", "slow"]);
+        let passes = gate_of(Kind::Binary(agreeable));
+        let fails = binary("fails", refused);
+        let slow = building("slow", agreeable);
+        let (_, heard) = told_run(&[&slow, &passes, &fails], &ctx_with("probe", &[]));
+        assert_eq!(heard, ["fails", "slow"]);
     }
 
     static LANES_CALLER: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
@@ -2634,38 +2669,16 @@ mod tests {
                 ..Outcome::passed()
             })
         }
-        let apart = Gate {
-            name: "binsize",
-            builds: true,
-            ..gate_of(Kind::Binary(in_a_lane))
-        };
-        let suite = Gate {
-            name: "slow",
-            builds: true,
-            ..gate_of(Kind::Binary(in_a_lane))
-        };
-        let also_apart = Gate {
-            name: "bsize",
-            builds: true,
-            ..gate_of(Kind::Binary(in_a_lane))
-        };
-        let mut ctx = ctx_with("probe", &[]);
-        ctx.jobs = 32;
+        let [apart, suite, also_apart] =
+            ["binsize", "slow", "bsize"].map(|name| building(name, in_a_lane));
+        let ctx = with_jobs(32);
         LANES_CALLER.set(std::thread::current().id()).unwrap();
-        let heard = std::sync::Mutex::new(Vec::new());
-        let told = |report: &GateReport| heard.lock().unwrap().push(report.gate.clone());
         let gates = [&suite, &apart, &suite, &also_apart];
-        let run = run_all(&gates, &ctx, "0.1.0", &told);
-        let names: Vec<String> = run
-            .gates
-            .iter()
-            .map(|gate| format!("{} {:?}", gate.gate, gate.verdict))
-            .collect();
+        let (names, mut heard) = told_run(&gates, &ctx);
         assert_eq!(
             names,
             ["slow Pass", "binsize Pass", "slow Pass", "bsize Pass"]
         );
-        let mut heard = heard.into_inner().unwrap();
         heard.sort();
         assert_eq!(heard, ["binsize", "bsize", "slow", "slow"]);
         assert_eq!(
@@ -2676,49 +2689,31 @@ mod tests {
 
     #[test]
     fn a_slow_gate_with_a_record_that_fits_runs_on_a_lane_of_its_own() {
-        let named = |name| Gate {
-            name,
-            builds: true,
-            ..gate_of(Kind::Binary(agreeable))
-        };
-        let (test, mutest, miri) = (named("test"), named("mutest"), named("miri"));
-        let bsize = named("bsize");
-        let gates = [&test, &mutest, &miri, &bsize];
-        let ctx = ctx_with("probe", &[]);
-        let peaks =
-            [("mutest", 9), ("miri", 7), ("test", 2)].map(|(gate, mb)| (gate.to_string(), mb));
+        let names = ["test", "mutest", "miri", "bsize"];
+        let lanes = |peaks: &[(&str, u64)], room| lanes_at(&names, peaks, room);
+        let peaks = [("mutest", 9), ("miri", 7), ("test", 2)];
         let each = [vec![0], vec![3], vec![1], vec![2]];
-        assert_eq!(lanes::lanes_of(&gates, &ctx, &peaks, 18), each, "9 + 7 + 2");
-        assert_eq!(
-            lanes::lanes_of(&gates, &ctx, &peaks, 17),
-            [vec![0, 2], vec![3], vec![1]]
-        );
+        assert_eq!(lanes(&peaks, 18), each, "9 + 7 + 2");
+        assert_eq!(lanes(&peaks, 17), [vec![0, 2], vec![3], vec![1]]);
         let none = [vec![0, 1, 2], vec![3]];
-        assert_eq!(
-            lanes::lanes_of(&gates, &ctx, &[], 1000),
-            none,
-            "no record, no lane"
-        );
+        assert_eq!(lanes(&[], 1000), none, "no record, no lane");
+    }
+
+    /// The lanes of gates that build, by name, with the most each held in MB and the room for all.
+    fn lanes_at(names: &[&'static str], peaks: &[(&str, u64)], room: u64) -> Vec<Vec<usize>> {
+        let gates: Vec<Gate> = names.iter().map(|name| building(name, agreeable)).collect();
+        let peaks: Vec<(String, u64)> = peaks
+            .iter()
+            .map(|(gate, mb)| (gate.to_string(), *mb))
+            .collect();
+        let ctx = ctx_with("probe", &[]);
+        lanes::lanes_of(&gates.iter().collect::<Vec<_>>(), &ctx, &peaks, room)
     }
 
     #[test]
     fn crap_reads_the_coverage_report_in_the_lane_of_coverage() {
-        let named = |name| Gate {
-            name,
-            builds: true,
-            ..gate_of(Kind::Binary(agreeable))
-        };
-        let (test, coverage, crap, miri) = (
-            named("test"),
-            named("coverage"),
-            named("crap"),
-            named("miri"),
-        );
-        let gates = [&test, &coverage, &crap, &miri];
-        let ctx = ctx_with("probe", &[]);
-        let peaks = [("coverage", 5), ("crap", 1), ("miri", 7), ("test", 2)]
-            .map(|(gate, mb)| (gate.to_string(), mb));
-        let lanes = |room| lanes::lanes_of(&gates, &ctx, &peaks, room);
+        let peaks = [("coverage", 5), ("crap", 1), ("miri", 7), ("test", 2)];
+        let lanes = |room| lanes_at(&["test", "coverage", "crap", "miri"], &peaks, room);
         assert_eq!(
             lanes(14),
             [vec![0], vec![], vec![1, 2], vec![3]],
@@ -2753,20 +2748,17 @@ mod tests {
 
     #[test]
     fn a_binary_gate_passes_and_fails_on_its_tools_own_verdict() {
-        fn ok(_ctx: &Ctx) -> Result<Outcome, String> {
-            Ok(Outcome::passed())
-        }
         fn bad(_ctx: &Ctx) -> Result<Outcome, String> {
             Ok(Outcome::failed(vec![Finding::at("src/a.rs", "boom")]))
         }
         let ctx = ctx_with("probe", &[]);
         assert_eq!(
-            run_one(&gate_of(Kind::Binary(ok)), &ctx).verdict,
+            run_one(&gate_of(Kind::Binary(agreeable)), &ctx).verdict,
             Verdict::Pass
         );
         let failed = run_one(&gate_of(Kind::Binary(bad)), &ctx);
         assert_eq!(failed.verdict, Verdict::Tripped);
-        assert_eq!(failed.findings[0].render(), "src/a.rs: boom");
+        assert_eq!(failed.findings.first().unwrap().render(), "src/a.rs: boom");
     }
 
     /// The shape every tool-output parser fails into when its tool changes format: a non-zero
@@ -2777,10 +2769,8 @@ mod tests {
             Ok(Outcome::failed(Vec::new()))
         }
         let report = run_one(&gate_of(Kind::Binary(bad)), &ctx_with("probe", &[]));
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        assert_eq!(report.exit_code, 2);
         assert_eq!(
-            report.cannot_run_reason.as_deref(),
+            refusal(&report),
             Some(format!("{SAID_NOTHING}, so there is nothing here to act on").as_str())
         );
     }
@@ -2863,21 +2853,13 @@ mod tests {
 
     #[test]
     fn measuring_a_pass_fail_gate_is_refused_rather_than_answered_with_zero() {
-        fn ok(_ctx: &Ctx) -> Result<Outcome, String> {
-            Ok(Outcome::passed())
-        }
-        let gate = gate_of(Kind::Binary(ok));
+        let gate = gate_of(Kind::Binary(agreeable));
         assert!(measure(&gate, &ctx_with("probe", &[])).is_err());
     }
 
     #[test]
     fn a_key_naming_a_function_inside_a_file_splits_into_both() {
-        let change = crate::run::baseline::Change::Grew {
-            key: "src/a.rs#parse".to_string(),
-            was: 3,
-            now: 9,
-        };
-        let finding = finding_for(&change, "cognitive");
+        let finding = finding_for(&Change::grew("src/a.rs#parse", 3, 9), "cognitive");
         assert_eq!(finding.file, "src/a.rs");
         assert_eq!(finding.item.as_deref(), Some("parse"));
         assert_eq!(finding.baseline, Some(3));
@@ -2886,12 +2868,7 @@ mod tests {
 
     #[test]
     fn a_key_that_names_no_file_is_carried_as_the_item() {
-        let change = crate::run::baseline::Change::Grew {
-            key: "clippy::redundant_clone".to_string(),
-            was: 1,
-            now: 4,
-        };
-        let finding = finding_for(&change, "findings");
+        let finding = finding_for(&Change::grew("clippy::redundant_clone", 1, 4), "findings");
         assert_eq!(finding.file, "");
         assert_eq!(finding.item.as_deref(), Some("clippy::redundant_clone"));
     }
@@ -2899,12 +2876,7 @@ mod tests {
     #[test]
     fn a_key_that_is_a_bare_path_is_carried_as_the_file() {
         for key in ["src/a.rs", "docs/design.md", "a.rs"] {
-            let change = crate::run::baseline::Change::Grew {
-                key: key.to_string(),
-                was: 1,
-                now: 2,
-            };
-            let finding = finding_for(&change, "line(s)");
+            let finding = finding_for(&Change::grew(key, 1, 2), "line(s)");
             assert_eq!(finding.file, key, "{key}");
             assert_eq!(finding.item, None, "{key}");
         }
@@ -2923,10 +2895,8 @@ mod tests {
     #[test]
     fn a_gate_asked_to_run_inside_another_gate_refuses_rather_than_forking() {
         let report = run_one(&ratchet_gate(), &at_depth(MAX_DEPTH));
-        assert_eq!(report.verdict, Verdict::CannotRun);
-        assert_eq!(report.exit_code, 2);
         assert_eq!(
-            report.cannot_run_reason.as_deref(),
+            refusal(&report),
             Some("refusing to recurse: chock is already two gates deep")
         );
     }

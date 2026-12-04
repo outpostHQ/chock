@@ -3,23 +3,23 @@
 use crate::gates::outpost::Tested;
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::Finding;
+use crate::run::verdicts::OUTPOST;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
 /// Counts definitions whose callers reach past the directory that owns them, and directories
 /// that hold more than one concern.
-pub const GATE: Gate = Gate {
-    name: "boundaries",
-    about: "a definition whose callers are spread past the directory that owns it, and a directory \
-            holding more than one concern; needs `outpost`",
-    group: Group::OptIn,
-    builds: false,
-    reads: Some(crate::run::verdicts::OUTPOST),
-    kind: Kind::AnnotatedRatchet {
+pub const GATE: Gate = Gate::new(
+    "boundaries",
+    Group::OptIn,
+    Kind::AnnotatedRatchet {
         measure,
         keys: Keys::Items,
         unit: "file(s) off one concern, tree-wide",
     },
-};
+    "a definition whose callers are spread past the directory that owns it, and a directory \
+     holding more than one concern; needs `outpost`",
+)
+.reading(OUTPOST);
 
 /// The two tree-wide totals, the sites behind a total past its record, and the modularity caveat.
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
@@ -145,26 +145,23 @@ mod tests {
         format!(r#"{{"file":"{directory}","measured":{measured}}}"#)
     }
 
+    /// The rows are tree-wide, so a directory that re-clustered does not move them and names no
+    /// row of its own; a tree with every concept in one place records both rows at zero.
     #[test]
     fn the_tree_records_the_count_of_files_outside_the_concern_of_their_directory() {
-        let found = graded(&checked(&rows(&total(35), &total(0))), &under_tests).unwrap();
-        assert_eq!(found.get(FOREIGN), Some(35));
-    }
-
-    #[test]
-    fn a_directory_that_re_clustered_does_not_move_the_tree_wide_count() {
-        let before = graded(&checked(&rows(&total(33), &total(0))), &under_tests).unwrap();
-        let after = graded(&checked(&rows(&total(33), &total(0))), &under_tests).unwrap();
-        assert_eq!(before.get(FOREIGN), Some(33));
-        assert_eq!(after.get(FOREIGN), before.get(FOREIGN));
-        assert_eq!(after.get("src#mixed"), None);
-    }
-
-    #[test]
-    fn a_tree_with_every_concept_in_one_place_records_both_rows_at_zero() {
-        let found = graded(&checked(&rows(&total(0), &total(0))), &under_tests).unwrap();
-        assert_eq!(found.get(FOREIGN), Some(0));
-        assert_eq!(found.get(SCATTERED), Some(0));
+        for (foreign, scattered) in [(35, 0), (33, 0), (0, 0)] {
+            let found = graded(
+                &checked(&rows(&total(foreign), &total(scattered))),
+                &under_tests,
+            );
+            let found = found.unwrap();
+            let held = (
+                found.get(FOREIGN),
+                found.get(SCATTERED),
+                found.get("src#mixed"),
+            );
+            assert_eq!(held, (Some(foreign), Some(scattered), None));
+        }
     }
 
     #[test]
@@ -184,7 +181,7 @@ mod tests {
     /// The contract: what Outpost cannot place counts, unless its directory holds only tests.
     #[test]
     fn what_outpost_cannot_place_counts_outside_test_directories() {
-        let of = |foreign: &str, found: &str, scattered: &str| {
+        let judged = |foreign: &str, found: &str, scattered: &str| {
             let placed = format!(
                 r#"{{"measure":"{FOREIGN}","verdict":"passed","measured":4,"findings":[]}},
                    {{"measure":"{SCATTERED}","verdict":"passed","measured":0,"findings":[]}},{}"#,
@@ -193,7 +190,7 @@ mod tests {
             graded(&checked(&placed), &under_tests)
         };
         let dirs = [at("src/win", 3), at("tests", 2), at("tests/common", 1)].join(",");
-        let found = of(&total(6), &dirs, &total(5)).unwrap();
+        let found = judged(&total(6), &dirs, &total(5)).unwrap();
         assert_eq!(
             crate::testdir::rows(&found),
             [
@@ -203,34 +200,39 @@ mod tests {
                 (UNPLACED[1], 5)
             ]
         );
-        let only_tests = of(&total(2), &at("tests", 2), &total(0)).unwrap();
+        let only_tests = judged(&total(2), &at("tests", 2), &total(0)).unwrap();
         assert_eq!(only_tests.get(UNPLACED[0]), None);
         assert_eq!(only_tests.get(UNPLACED[1]), None);
         for (foreign, scattered) in [(String::new(), total(0)), (total(0), String::new())] {
-            let why = of(&foreign, "", &scattered).unwrap_err();
+            let why = judged(&foreign, "", &scattered).unwrap_err();
             assert!(why.contains("no total"), "{why}");
         }
     }
 
+    /// A measure reported with no total, a side or a measure Outpost no longer reports, and a
+    /// measure that could not run each stop the gate.
     #[test]
-    fn a_side_outpost_does_not_report_stops_the_gate() {
-        let only = format!(
+    fn a_measure_reported_with_no_total_stops_the_gate() {
+        let placed_only = format!(
             r#"{{"measure":"{FOREIGN}","verdict":"passed","measured":4,"findings":[]}},
                {{"measure":"{SCATTERED}","verdict":"passed","measured":0,"findings":[]}}"#
         );
-        let why = graded(&checked(&only), &under_tests).unwrap_err();
-        assert!(why.contains(UNPLACED[0]), "{why}");
-    }
-
-    #[test]
-    fn a_measure_reported_with_no_total_stops_the_gate() {
-        for (mixed, scattered, missing) in [
-            (String::new(), total(0), FOREIGN),
-            (total(0), String::new(), SCATTERED),
-        ] {
-            let why = graded(&checked(&rows(&mixed, &scattered)), &under_tests).unwrap_err();
-            assert!(why.contains("no total"), "{why}");
-            assert!(why.contains(missing), "{why}");
+        let only_one =
+            format!(r#"{{"measure":"{FOREIGN}","verdict":"passed","measured":0,"findings":[]}}"#);
+        let refused = format!(
+            r#"{{"measure":"{FOREIGN}","verdict":"cannot_run","cannot_run_reason":"no graph","findings":[]}},
+               {{"measure":"{SCATTERED}","verdict":"passed","findings":[]}}"#
+        );
+        let cases: [(String, &[&str]); 5] = [
+            (rows("", &total(0)), &["no total", FOREIGN]),
+            (rows(&total(0), ""), &["no total", SCATTERED]),
+            (placed_only, &[UNPLACED[0]]),
+            (only_one, &[]),
+            (refused, &[]),
+        ];
+        for (reported, said) in cases {
+            let why = graded(&checked(&reported), &under_tests).unwrap_err();
+            assert!(said.iter().all(|part| why.contains(part)), "{why}");
         }
     }
 
@@ -256,21 +258,5 @@ mod tests {
             .collect();
         assert_eq!(said, [(Some("modularity"), true)]);
         assert_eq!(caveat(&checked(&rows(&total(15), &total(1)))), Vec::new());
-    }
-
-    #[test]
-    fn a_measure_outpost_no_longer_reports_stops_the_gate() {
-        let only_one =
-            format!(r#"{{"measure":"{FOREIGN}","verdict":"passed","measured":0,"findings":[]}}"#);
-        assert!(graded(&checked(&only_one), &under_tests).is_err());
-    }
-
-    #[test]
-    fn a_measure_that_could_not_run_stops_the_gate() {
-        let refused = format!(
-            r#"{{"measure":"{FOREIGN}","verdict":"cannot_run","cannot_run_reason":"no graph","findings":[]}},
-               {{"measure":"{SCATTERED}","verdict":"passed","findings":[]}}"#
-        );
-        assert!(graded(&checked(&refused), &under_tests).is_err());
     }
 }

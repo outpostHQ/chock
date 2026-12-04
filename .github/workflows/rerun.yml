@@ -1,0 +1,38 @@
+name: rerun
+
+# When each job that failed in a first attempt says GitHub could not place it on a runner, which
+# says nothing of the code, the failed jobs run once more; any other failure waits for a person.
+on:
+  workflow_run:
+    workflows: [ci, corpus]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  unplaced:
+    name: Run again the jobs GitHub could not place
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run the failed jobs again if GitHub placed none of them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          failed=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/attempts/1/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
+          [ -n "$failed" ] || { echo "no job failed"; exit 0; }
+          for job in $failed; do
+            said=$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')
+            case "$said" in
+              *"was not acquired by Runner"*) echo "job $job: GitHub could not place it" ;;
+              *) echo "job $job failed on its own; a person reads it"; exit 0 ;;
+            esac
+          done
+          gh api -X POST "repos/$REPO/actions/runs/$RUN/rerun-failed-jobs"

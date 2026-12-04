@@ -8,27 +8,28 @@ use syn::{Expr, ExprLit, Lit, Token};
 /// A value built at run time rather than written down: a concatenation with a non-literal operand,
 /// or a `format!` at least one of whose fields is not a literal.
 pub(super) fn dynamic(expr: &Expr) -> bool {
-    match bare(expr) {
-        Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Add(_)) => {
-            [&*binary.left, &*binary.right]
-                .into_iter()
-                .any(interpolated)
-        }
-        Expr::Macro(call) => format_dynamic(&call.mac),
-        _ => false,
+    let expr = bare(expr);
+    if let Some(sides) = sides(expr) {
+        return sides.into_iter().any(interpolated);
     }
+    let Expr::Macro(call) = expr else {
+        return false;
+    };
+    format_dynamic(&call.mac)
+}
+
+/// The two sides of a `+`, the one operator that joins text.
+fn sides(expr: &Expr) -> Option<[&Expr; 2]> {
+    let Expr::Binary(binary) = expr else {
+        return None;
+    };
+    matches!(binary.op, syn::BinOp::Add(_)).then(|| [&*binary.left, &*binary.right])
 }
 
 pub(super) fn interpolated(expr: &Expr) -> bool {
-    match bare(expr) {
-        Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Add(_)) => {
-            [&*binary.left, &*binary.right]
-                .into_iter()
-                .any(interpolated)
-        }
-        Expr::Lit(_) => false,
-        _ => true,
-    }
+    let expr = bare(expr);
+    let joined = |sides: [&Expr; 2]| sides.into_iter().any(interpolated);
+    sides(expr).map_or(!matches!(expr, Expr::Lit(_)), joined)
 }
 
 /// A `format!` whose text names a field no literal argument fills. An inline capture such as
@@ -49,12 +50,15 @@ pub(super) fn format_dynamic(mac: &syn::Macro) -> bool {
         return false;
     }
     let (positional, named) = sorted(args);
-    let mut next = 0;
+    let mut next = 0_usize;
     fields.iter().any(|field| {
         let field = field.split(':').next().unwrap_or_default();
         if field.is_empty() {
-            next += 1;
-            return !positional.get(next - 1).copied().unwrap_or(true);
+            next = next.saturating_add(1);
+            return !positional
+                .get(next.saturating_sub(1))
+                .copied()
+                .unwrap_or(true);
         }
         match field.parse::<usize>() {
             Ok(index) => !positional.get(index).copied().unwrap_or(true),
@@ -112,11 +116,12 @@ pub(super) fn fields(layout: &str) -> Vec<String> {
 }
 
 pub(super) fn bare(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Paren(paren) => bare(&paren.expr),
-        Expr::Reference(reference) => bare(&reference.expr),
-        other => other,
+    if let Expr::Paren(syn::ExprParen { expr: inner, .. })
+    | Expr::Reference(syn::ExprReference { expr: inner, .. }) = expr
+    {
+        return bare(inner);
     }
+    expr
 }
 
 pub(super) fn only(args: &Punctuated<Expr, Token![,]>) -> Option<&Expr> {
@@ -124,13 +129,7 @@ pub(super) fn only(args: &Punctuated<Expr, Token![,]>) -> Option<&Expr> {
 }
 
 pub(super) fn text(expr: &Expr) -> Option<String> {
-    match bare(expr) {
-        Expr::Lit(ExprLit {
-            lit: Lit::Str(value),
-            ..
-        }) => Some(value.value()),
-        _ => None,
-    }
+    crate::gates::cargo::modcheck::literal(bare(expr))
 }
 
 pub(super) fn is_true(expr: &Expr) -> bool {
@@ -180,10 +179,10 @@ mod tests {
     }
 
     fn call_args(src: &str) -> Punctuated<Expr, Token![,]> {
-        match expr(src) {
-            Expr::Call(call) => call.args,
-            _ => panic!("{src} is not a call"),
-        }
+        let Expr::Call(call) = expr(src) else {
+            panic!("{src} is not a call");
+        };
+        call.args
     }
 
     #[test]
@@ -198,9 +197,11 @@ mod tests {
 
     #[test]
     fn a_macro_that_is_not_a_readable_format_is_not_dynamic() {
-        let mac = |src: &str| match expr(src) {
-            Expr::Macro(held) => held.mac,
-            _ => panic!("{src} is not a macro"),
+        let mac = |src: &str| {
+            let Expr::Macro(held) = expr(src) else {
+                panic!("{src} is not a macro");
+            };
+            held.mac
         };
         assert!(!format_dynamic(&mac(r#"println!("ls {user}")"#)));
         assert!(!format_dynamic(&mac("format!(+)")));

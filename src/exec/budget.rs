@@ -54,12 +54,13 @@ pub fn total_from_meminfo(meminfo: &str) -> Option<u64> {
 
 /// The kB on the `meminfo` line that starts with `key`, in MB.
 fn meminfo_mb(meminfo: &str, key: &str) -> Option<u64> {
-    meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix(key))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|kb| kb.parse::<u64>().ok())
-        .map(|kb| kb / 1024)
+    let kb = after(meminfo, key)?.split_whitespace().next()?;
+    kb.parse::<u64>().ok().map(|kb| kb / 1024)
+}
+
+/// The rest of the first line of `text` that starts with `prefix`.
+fn after<'t>(text: &'t str, prefix: &str) -> Option<&'t str> {
+    text.lines().find_map(|line| line.strip_prefix(prefix))
 }
 
 /// A cgroup v2 container's headroom in MB: its limit less what is charged, but for the file cache
@@ -68,10 +69,7 @@ fn meminfo_mb(meminfo: &str, key: &str) -> Option<u64> {
 pub fn available_from_cgroup(limit: &str, current: &str, stat: &str) -> Option<u64> {
     let limit: u64 = limit.trim().parse().ok()?;
     let current: u64 = current.trim().parse().ok().unwrap_or(0);
-    let cache = (stat
-        .lines()
-        .find_map(|line| line.strip_prefix("inactive_file ")))
-    .and_then(|bytes| bytes.trim().parse::<u64>().ok());
+    let cache = after(stat, "inactive_file ").and_then(|bytes| bytes.trim().parse::<u64>().ok());
     Some(limit.saturating_sub(current.saturating_sub(cache.unwrap_or(0))) / (1024 * 1024))
 }
 
@@ -79,7 +77,7 @@ pub fn available_from_cgroup(limit: &str, current: &str, stat: &str) -> Option<u
 /// `/proc/self/cgroup` says. A limit on any of them binds, as on the scope a job runner makes.
 #[must_use]
 pub fn cgroup_dirs(own: &str) -> Vec<String> {
-    let own = own.lines().find_map(|line| line.strip_prefix("0::"));
+    let own = after(own, "0::");
     let mut at = own.unwrap_or("/").trim().trim_end_matches('/');
     let mut dirs = vec![format!("/sys/fs/cgroup{at}")];
     while let Some((up, _)) = at.rsplit_once('/') {
@@ -123,7 +121,7 @@ pub fn available_from_vm_stat(text: &str) -> Option<u64> {
         .split_whitespace()
         .next()?;
     let pages = |name: &str| {
-        let count = text.lines().find_map(|line| line.strip_prefix(name))?;
+        let count = after(text, name)?;
         count.trim().trim_end_matches('.').parse::<u64>().ok()
     };
     let bytes = pages("Pages free:")?
@@ -416,11 +414,14 @@ fn asked_memory() -> Option<u64> {
 /// The memory free for new work in MB: the host's, or the tightest cgroup's that holds this
 /// process, whichever is less. Where no file holds the host's, `ASK` prints it.
 fn free_mb() -> Option<u64> {
-    let host = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| available_from_meminfo(&text))
-        .or_else(|| asked_mb(ASK));
+    let host = proc_meminfo(available_from_meminfo).or_else(|| asked_mb(ASK));
     tightest(host, cgroups(available_from_cgroup))
+}
+
+/// What `read` makes of `/proc/meminfo`, on a system that has it.
+fn proc_meminfo(read: fn(&str) -> Option<u64>) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    read(&text)
 }
 
 /// The memory a run may plan for in MB: what is free, held to `MEMORY` when it is set. The first
@@ -433,9 +434,7 @@ pub fn available_mb() -> Option<u64> {
 
 /// All the memory this process may use in MB: the machine's, or a cgroup's limit when less.
 fn total_mb() -> Option<u64> {
-    let host = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| total_from_meminfo(&text));
+    let host = proc_meminfo(total_from_meminfo);
     tightest(
         host,
         cgroups(|limit, _, _| available_from_cgroup(limit, "", "")),
@@ -507,41 +506,31 @@ fn stopped(
 mod tests {
     use super::*;
 
+    /// Cores bind while memory is to spare, and memory past them. An interpreter or a test counts its
+    /// own memory, a machine with almost none still runs one job, and a number somebody asked wins.
     #[test]
     fn a_machine_with_memory_to_spare_is_held_to_its_cores() {
-        assert_eq!(jobs(8, PER_JOB_MB, || 64 * 1024, None), 8);
-    }
-
-    #[test]
-    fn a_machine_with_more_cores_than_memory_is_held_to_its_memory() {
-        assert_eq!(jobs(96, PER_JOB_MB, || 16 * 1024, None), 8);
-        assert_eq!(jobs(96, PER_JOB_MB, || 4 * 1024, None), 2);
-    }
-
-    #[test]
-    fn an_interpreter_counts_its_own_memory_and_not_a_build_jobs() {
-        assert_eq!(jobs(3, PER_JOB_MB, || 3 * 1024, None), 1);
-        assert_eq!(jobs(3, PER_INTERPRETER_MB, || 3 * 1024, None), 3);
+        let cases = [
+            (8, PER_JOB_MB, 64 * 1024, None, 8),
+            (96, PER_JOB_MB, 16 * 1024, None, 8),
+            (96, PER_JOB_MB, 4 * 1024, None, 2),
+            (3, PER_JOB_MB, 3 * 1024, None, 1),
+            (3, PER_INTERPRETER_MB, 3 * 1024, None, 3),
+            (3, PER_TEST_MB, 3 * 1024, None, 3),
+            (96, PER_JOB_MB, 0, None, 1),
+            (0, PER_JOB_MB, 64 * 1024, None, 1),
+            (2, PER_JOB_MB, 1024, Some(32), 32),
+            (96, PER_JOB_MB, 999_999, Some(1), 1),
+        ];
+        for (cpus, per_job, free, asked, want) in cases {
+            assert_eq!(
+                jobs(cpus, per_job, || free, asked),
+                want,
+                "{cpus} cores, {free} MB"
+            );
+        }
         assert!(interpreters() >= 1);
-    }
-
-    #[test]
-    fn a_test_counts_its_own_memory_and_not_a_build_jobs() {
-        assert_eq!(jobs(3, PER_JOB_MB, || 3 * 1024, None), 1);
-        assert_eq!(jobs(3, PER_TEST_MB, || 3 * 1024, None), 3);
         assert!(tests() >= 1);
-    }
-
-    #[test]
-    fn a_machine_with_almost_no_memory_still_runs_one_job() {
-        assert_eq!(jobs(96, PER_JOB_MB, || 0, None), 1);
-        assert_eq!(jobs(0, PER_JOB_MB, || 64 * 1024, None), 1);
-    }
-
-    #[test]
-    fn a_number_somebody_asked_for_is_used_whatever_the_machine_looks_like() {
-        assert_eq!(jobs(2, PER_JOB_MB, || 1024, Some(32)), 32);
-        assert_eq!(jobs(96, PER_JOB_MB, || 999_999, Some(1)), 1);
     }
 
     #[test]
@@ -747,7 +736,7 @@ mod tests {
         assert_eq!(limit(Some(10), None), Limit::Asked(10));
         assert_eq!(limit(None, Some("true")), Limit::Unset);
         assert_eq!(limit(None, None), Limit::Stall);
-        for no in [
+        for off in [
             None,
             Some(""),
             Some(" "),
@@ -755,7 +744,7 @@ mod tests {
             Some("false"),
             Some("FALSE"),
         ] {
-            assert!(!on_ci(no), "{no:?}");
+            assert!(!on_ci(off), "{off:?}");
         }
         for yes in [Some("true"), Some("1"), Some("yes")] {
             assert!(on_ci(yes), "{yes:?}");
@@ -771,7 +760,7 @@ mod tests {
     #[test]
     fn a_spawn_that_sets_a_lower_job_cap_keeps_it_and_a_higher_one_is_lowered() {
         // Other tests hold lanes at once, so a share is checked against the machine's cap.
-        let jobs = |env: &[(&str, &str)]| caps(env)[0].1.parse::<usize>().unwrap();
+        let jobs = |env: &[(&str, &str)]| caps(env).first().unwrap().1.parse::<usize>().unwrap();
         assert_eq!(jobs(&[(CARGO_JOBS, "1")]), 1);
         assert!((1..=machine()).contains(&jobs(&[(CARGO_JOBS, "99999")])));
         let (key, driver) = driver_jobs();
@@ -835,23 +824,23 @@ mod tests {
         assert_eq!(tightest(None, None), None);
     }
 
+    /// Only the tools that move gigabytes are asked to yield, named by path too, and only on a
+    /// machine that can lower a priority.
     #[test]
     fn only_the_tools_that_move_gigabytes_are_asked_to_yield() {
-        assert_eq!(courtesy("cargo", Priority::Lowerable), &COURTESY);
-        assert_eq!(courtesy("outpost", Priority::Lowerable), &COURTESY);
-        assert_eq!(courtesy("git", Priority::Lowerable), Vec::<&str>::new());
-        // Named by path, it is still the same tool.
-        assert_eq!(courtesy("/usr/bin/cargo", Priority::Lowerable), &COURTESY);
-        assert_eq!(
-            courtesy("/usr/bin/git", Priority::Lowerable),
-            Vec::<&str>::new()
-        );
-    }
-
-    #[test]
-    fn a_machine_that_cannot_lower_a_priority_still_runs_the_tool() {
-        assert_eq!(courtesy("cargo", Priority::Fixed), Vec::<&str>::new());
-        assert_eq!(courtesy("git", Priority::Fixed), Vec::<&str>::new());
+        let none: &[&str] = &[];
+        let cases = [
+            ("cargo", Priority::Lowerable, &COURTESY[..]),
+            ("outpost", Priority::Lowerable, &COURTESY),
+            ("git", Priority::Lowerable, none),
+            ("/usr/bin/cargo", Priority::Lowerable, &COURTESY),
+            ("/usr/bin/git", Priority::Lowerable, none),
+            ("cargo", Priority::Fixed, none),
+            ("git", Priority::Fixed, none),
+        ];
+        for (program, priority, want) in cases {
+            assert_eq!(courtesy(program, priority), want, "{program} {priority:?}");
+        }
     }
 
     #[test]

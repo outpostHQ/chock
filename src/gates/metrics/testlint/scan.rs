@@ -53,13 +53,6 @@ pub(crate) enum Built {
     OnlyForTests,
 }
 
-impl Built {
-    /// Whether all of `file` is test code: built only for tests, or a test file by its path.
-    fn holds_all_of(self, file: &str) -> bool {
-        self == Self::OnlyForTests || is_test_code(file)
-    }
-}
-
 /// A file that does not lex compiles nowhere, so it holds no test.
 pub(crate) fn scan_source(file: &str, raw: &str) -> FileScan {
     scan_code(file, raw, Built::ByItsPath)
@@ -70,9 +63,10 @@ pub(crate) fn scan_code(file: &str, raw: &str, built: Built) -> FileScan {
     let lexed = Lexed::new(raw).unwrap_or_default();
     let (items, functions) = (lexed.items(), lexed.functions());
     let test = |item: &Item| {
-        let own = |f: &&(usize, Range<usize>)| f.1.start == lexed.pair[item.end];
+        let close = lexed.pair.get(item.end)?;
+        let own = |f: &&(usize, Range<usize>)| f.1.start == *close;
         let (name, body) = functions.iter().find(own)?;
-        let lines = lexed.line[item.first]..=lexed.line[item.end];
+        let lines = *lexed.line.get(item.first)?..=*lexed.line.get(item.end)?;
         marks_a_test(&lexed, item.first..item.head).then(|| TestItem {
             line: *lines.start(),
             name: lexed.ident(*name).to_string(),
@@ -114,7 +108,7 @@ pub(crate) fn gated_for_tests(lexed: &Lexed, attrs: Range<usize>) -> bool {
 /// The functions of the test code: each one of a test file or of a file built only for tests,
 /// and in any other file each one under a `#[cfg(test)]`.
 fn helpers_in(file: &str, lexed: &Lexed, items: &[Item], built: Built) -> Vec<Helper> {
-    let whole = built.holds_all_of(file);
+    let whole = built == Built::OnlyForTests || is_test_code(file);
     let gated = |item: &&Item| gated_for_tests(lexed, item.first..item.head);
     let span = |item: &Item| item.first..=item.end;
     let spans: Vec<_> = items.iter().filter(gated).map(span).collect();
@@ -129,7 +123,7 @@ pub(crate) fn attr_name(inside: &[Tok]) -> &str {
     let words = inside.iter().map_while(|t| match t {
         Tok::Ident(s) => Some(s.as_str()),
         Tok::Punct(':', _) => Some(""),
-        _ => None,
+        Tok::Punct(..) | Tok::Literal(_) | Tok::Open(_) | Tok::Close(_) => None,
     });
     words.filter(|w| !w.is_empty()).last().unwrap_or_default()
 }
@@ -143,7 +137,7 @@ fn marks_a_test(lexed: &Lexed, attrs: Range<usize>) -> bool {
 
 /// The waivers written on the given lines.
 fn waivers_in(raw: &str, lines: RangeInclusive<usize>) -> Vec<Waiver> {
-    let numbered = raw.lines().enumerate().map(|(n, text)| (n + 1, text));
+    let numbered = (1..).zip(raw.lines());
     let waiver = |(line, text): (usize, &str)| {
         let (rule, rest) = text.split_once("test-lint: allow(")?.1.split_once(')')?;
         let reason = rest.trim_start_matches([' ', '\t', '—', '–', '-', ':']);
@@ -172,17 +166,18 @@ mod tests {
             fn it_holds() {\n    check();\n} // test-lint: allow(no-assertion) — it asserts\n\
             fn next() {}";
         let scan = scan_source("src/thing.rs", src);
-        let test = &scan.tests[0];
+        let test = scan.tests.first().unwrap();
         let block = Lexed::new("{ check(); }").unwrap_or_default().toks;
-        assert_eq!(scan.lexed.toks[test.body.clone()], block);
+        assert_eq!(scan.lexed.toks.get(test.body.clone()).unwrap(), block);
         assert_eq!((test.name.as_str(), test.line), ("it_holds", 5));
-        assert_eq!(test.waivers[0].rule, "no-assertion");
+        assert_eq!(test.waivers.first().unwrap().rule, "no-assertion");
     }
 
     /// Whether the body of the first test holds the identifier `word` as code.
     fn body_has(scan: &FileScan, word: &str) -> bool {
-        let body = scan.tests[0].body.clone();
-        scan.lexed.toks[body].contains(&Tok::Ident(word.to_string()))
+        let body = scan.tests.first().unwrap().body.clone();
+        let toks = scan.lexed.toks.get(body).unwrap();
+        toks.contains(&Tok::Ident(word.to_string()))
     }
 
     #[test]
@@ -203,7 +198,7 @@ mod tests {
         };
         assert_eq!(scan.tests, [expected]);
         let reason = Tok::Literal("\"needs a bucket\"".to_string());
-        assert!(scan.lexed.toks[6..16].contains(&reason));
+        assert!(scan.lexed.toks.get(6..16).unwrap().contains(&reason));
         assert!(body_has(&scan, "run"));
     }
 
@@ -213,7 +208,8 @@ mod tests {
             let found = scan_source(file, src).helpers;
             found.into_iter().map(|helper| helper.name).collect()
         };
-        let src = "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn says() {}\n    #[test]\n    fn t() {}\n}\n#[cfg(not(test))]\nmod live { fn real() {} }\n#[cfg(all(test, not(windows)))]\nfn gated() {}\n#[cfg_attr(test, allow(dead_code))]\nfn attributed() {}\n#[doc = \"test\"]\nfn described() {}\ntrait T { fn declared(); }\n";
+        let src = "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn says() {}\n    #[test]\n    fn t() {}\n}\n#[cfg(not(test))]\nmod live { fn real() {} }\n#[cfg(all(test, not(windows)))]\nfn gated() {}\n#[cfg_attr(test, allow(dead_code))]\nfn attributed() {}\n#[doc = \"test\"]\nfn described() {}\n\
+                   trait T { fn declared(); }\n";
         for file in ["src/thing.rs", "src/tests_of.rs", "src/testsuite/a.rs"] {
             assert_eq!(helpers(file, src), ["says", "t", "gated"], "{file}");
         }
@@ -280,8 +276,9 @@ mod tests {
     fn a_return_type_is_not_mistaken_for_the_body() {
         let src = "#[tokio::test]\nasync fn t() -> Result<(), E> { assert!(true); Ok(()) }\n";
         let scan = scan_source("a.rs", src);
-        assert_eq!(scan.tests[0].name, "t");
-        assert!(scan.lexed.opens(scan.tests[0].body.start, '{'));
+        let test = scan.tests.first().unwrap();
+        assert_eq!(test.name, "t");
+        assert!(scan.lexed.opens(test.body.start, '{'));
         assert!(body_has(&scan, "assert"));
     }
 
@@ -325,15 +322,19 @@ mod tests {
             waiver("no-assertion", "compile-time check only", 3),
             waiver("bare", "", 5),
         ];
-        assert_eq!(scan_source("a.rs", src).tests[0].waivers, expected);
+        let test = scan_source("a.rs", src).tests.into_iter().next().unwrap();
+        assert_eq!(test.waivers, expected);
     }
 
     #[test]
     fn a_waiver_s_reason_starts_after_any_dash_colon_or_space() {
-        let reason = |text: &str| waivers_in(text, 1..=1)[0].reason.clone();
+        let reason = |text: &str| waivers_in(text, 1..=1).first().unwrap().reason.clone();
         assert_eq!(reason("// test-lint: allow( x ): \t– - why so  "), "why so");
         assert_eq!(
-            waivers_in("// test-lint: allow( x ) why", 1..=1)[0].rule,
+            waivers_in("// test-lint: allow( x ) why", 1..=1)
+                .first()
+                .unwrap()
+                .rule,
             "x"
         );
         assert_eq!(waivers_in("// test-lint: allow(x", 1..=1), []);

@@ -6,7 +6,7 @@ use super::interpolation::{dynamic, is_true, only, text};
 use super::testonly::test_gate;
 use super::{
     COMMAND_NEW, CRATE_LEVEL, DISABLED_TLS, DYNAMIC_SHELL, Delivery, Imports, LEAST_REASON,
-    Reading, SHELLS, Seen, TLS_BUILDERS, UNREASONED, named, reasoned, shipped, stack,
+    Reading, SHELLS, Seen, TLS_BUILDERS, UNREASONED, named, reasoned, said, shipped, stack,
 };
 use crate::project::release::{LINT_REASONS, Release};
 use crate::run::report::Finding;
@@ -47,7 +47,10 @@ impl<'a> Scan<'a> {
             path,
             src,
             starts: std::iter::once(0)
-                .chain(src.match_indices('\n').map(|(index, _)| index + 1))
+                .chain(
+                    src.match_indices('\n')
+                        .map(|(index, _)| index.saturating_add(1)),
+                )
                 .collect(),
             imports,
             attrs: Vec::new(),
@@ -70,6 +73,14 @@ impl<'a> Scan<'a> {
         found.extend(stacked(self.path, self.src, &self.attrs));
         Finding::sort_by_place(&mut found);
         found
+    }
+
+    /// Runs `visit` with the item counted as a test while `attrs` gate it to tests.
+    fn within(&mut self, attrs: &[Attribute], visit: impl FnOnce(&mut Self)) {
+        let gated = usize::from(test_gate(attrs, self.test_only));
+        self.tests = self.tests.saturating_add(gated);
+        visit(self);
+        self.tests = self.tests.saturating_sub(gated);
     }
 
     /// Reports an inner `#![allow(...)]` at a crate root, which covers the whole crate. In a module
@@ -190,25 +201,20 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let gated = test_gate(&node.attrs, self.test_only);
-        self.tests += usize::from(gated);
-        self.blanket(&node.attrs, &format!("the whole module `{}`", node.ident));
-        syn::visit::visit_item_mod(self, node);
-        self.tests -= usize::from(gated);
+        self.within(&node.attrs, |scan| {
+            scan.blanket(&node.attrs, &format!("the whole module `{}`", node.ident));
+            syn::visit::visit_item_mod(scan, node);
+        });
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        let gated = test_gate(&node.attrs, self.test_only);
-        self.tests += usize::from(gated);
-        syn::visit::visit_item_fn(self, node);
-        self.tests -= usize::from(gated);
+        self.within(&node.attrs, |scan| syn::visit::visit_item_fn(scan, node));
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        let gated = test_gate(&node.attrs, self.test_only);
-        self.tests += usize::from(gated);
-        syn::visit::visit_impl_item_fn(self, node);
-        self.tests -= usize::from(gated);
+        self.within(&node.attrs, |scan| {
+            syn::visit::visit_impl_item_fn(scan, node);
+        });
     }
 
     fn visit_attribute(&mut self, node: &'ast Attribute) {
@@ -238,18 +244,15 @@ pub(super) fn unreasoned(
             if below.is_some() && commented(src, seen) {
                 return None;
             }
-            let bang = if seen.inner { "!" } else { "" };
-            let lints = reading.lints.join(", ");
-            let mut message =
-                format!("#{bang}[allow({lints})] switches a lint off with no stated reason");
+            let mut what = "switches a lint off with no stated reason".to_string();
             if let Some(promise) = below {
                 let _ = write!(
-                    message,
+                    what,
                     "; rust-version {promise} cannot build `reason = \"…\"`, so write the reason in a \
                      `//` comment on the line above"
                 );
             }
-            Some(Finding::at(path, &message).line(seen.line).item(UNREASONED))
+            Some(said(path, seen, &reading.lints.join(", "), &what, UNREASONED))
         })
         .collect()
 }
@@ -278,22 +281,9 @@ fn stacked(path: &str, src: &str, attrs: &[Seen]) -> Vec<Finding> {
 
 /// Groups of attributes separated only by whitespace and comments: those on the same item.
 pub(super) fn runs<'a>(src: &str, attrs: &'a [Seen]) -> Vec<&'a [Seen]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for index in 1..attrs.len() {
-        let joined = src
-            .get(attrs[index - 1].to..attrs[index].from)
-            .is_some_and(only_trivia);
-        if joined {
-            continue;
-        }
-        out.push(&attrs[start..index]);
-        start = index;
-    }
-    if start < attrs.len() {
-        out.push(&attrs[start..]);
-    }
-    out
+    let joined =
+        |before: &Seen, after: &Seen| src.get(before.to..after.from).is_some_and(only_trivia);
+    attrs.chunk_by(joined).collect()
 }
 
 /// Whether the text is only whitespace and comments. A doc comment is an attribute, so it is never
@@ -325,12 +315,12 @@ fn past_block(mut rest: &str) -> Option<&str> {
         let close = rest.find("*/")?;
         match rest.find("/*") {
             Some(open) if open < close => {
-                depth += 1;
-                rest = rest.get(open + 2..)?;
+                depth = depth.saturating_add(1);
+                rest = rest.get(open..)?.strip_prefix("/*")?;
             }
             _ => {
-                depth -= 1;
-                rest = rest.get(close + 2..)?;
+                depth = depth.saturating_sub(1);
+                rest = rest.get(close..)?.strip_prefix("*/")?;
             }
         }
     }
@@ -375,7 +365,7 @@ fn suppressed_lints(attr: &Attribute) -> Vec<String> {
     reading
         .filter_map(|inner| match inner {
             Meta::List(inner) if switches_off(&inner.path) => Some(lint_names(&inner)),
-            _ => None,
+            Meta::Path(_) | Meta::List(_) | Meta::NameValue(_) => None,
         })
         .flatten()
         .collect()
@@ -473,10 +463,8 @@ fn offset(src: &str, starts: &[usize], at: LineColumn) -> usize {
     };
     let to = starts.get(at.line).copied().unwrap_or(src.len());
     let line = src.get(from..to).unwrap_or_default();
-    from + line
-        .char_indices()
-        .nth(at.column)
-        .map_or(line.len(), |(index, _)| index)
+    let within = line.char_indices().nth(at.column);
+    usize::saturating_add(from, within.map_or(line.len(), |(index, _)| index))
 }
 
 /// Whether `<tool>: ignore[<rule>] <why>` on the line or the one above waives the rule. Any tool's

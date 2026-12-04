@@ -42,7 +42,8 @@ impl Kept {
                      the escape stays"
                 ));
             }
-            *kept.0.entry((path, text.trim().to_string())).or_default() += 1;
+            let count = kept.0.entry((path, text.trim().to_string())).or_default();
+            *count = count.saturating_add(1);
         }
         Ok(kept)
     }
@@ -51,7 +52,7 @@ impl Kept {
     pub(super) fn take(&mut self, path: &str, line: &str) -> bool {
         match self.0.get_mut(&(path.to_string(), line.trim().to_string())) {
             Some(left) if *left > 0 => {
-                *left -= 1;
+                *left = left.saturating_sub(1);
                 true
             }
             _ => false,

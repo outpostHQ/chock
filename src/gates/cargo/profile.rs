@@ -11,6 +11,7 @@ use crate::gates::source::NEVER_SHIPPED;
 use crate::project;
 use crate::project::release::{self, Release};
 use crate::run::report::Finding;
+use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 mod floor;
@@ -18,16 +19,15 @@ mod floor;
 pub use floor::Floor;
 
 /// Holds the release profile, the cargo config and each lint table to the rules of this module.
-pub const GATE: Gate = Gate {
-    name: "profile",
-    about: "the release profile takes the wins that cost only compile time, nothing in the \
-            manifest or the cargo config silences a check for the whole build, and each lint \
-            table meets the lint floor",
-    group: Group::Quality,
-    builds: false,
-    reads: Some(crate::run::verdicts::Reads::tree_and(&["cargo"]).versioned("profile-v1")),
-    kind: Kind::Binary(check),
-};
+pub const GATE: Gate = Gate::new(
+    "profile",
+    Group::Quality,
+    Kind::Binary(check),
+    "the release profile takes the wins that cost only compile time, nothing in the \
+     manifest or the cargo config silences a check for the whole build, and each lint \
+     table meets the lint floor",
+)
+.reading(Reads::cargo("profile-v1"));
 
 const MANIFEST: &str = "Cargo.toml";
 
@@ -268,7 +268,9 @@ fn linked_whole(doc: &Doc) -> bool {
 fn is_full_debug(value: &Value) -> bool {
     match value {
         Value::Text(name) => name == "full",
-        other => matches!(other, Value::Bool(true) | Value::Int(2)),
+        Value::Bool(full) => *full,
+        Value::Int(level) => *level == 2,
+        Value::List(_) | Value::Table(_) | Value::Other => false,
     }
 }
 
@@ -441,7 +443,7 @@ fn arguments(value: &Value) -> Vec<String> {
     match value {
         Value::List(items) => items.clone(),
         Value::Text(joined) => joined.split_whitespace().map(str::to_string).collect(),
-        _ => Vec::new(),
+        Value::Bool(_) | Value::Int(_) | Value::Table(_) | Value::Other => Vec::new(),
     }
 }
 
@@ -452,15 +454,14 @@ const NO_OVERFLOW: &str = "-C overflow-checks=off";
 /// The check-silencing flags, each in one canonical spelling. A flag may span one or two arguments.
 fn neutralizing(arguments: &[String]) -> Vec<&'static str> {
     let mut matched = Vec::new();
-    let mut index = 0;
-    while index < arguments.len() {
-        let argument = arguments.get(index).map_or("", String::as_str);
-        let next = arguments.get(index + 1).map_or("", String::as_str);
+    let mut rest = arguments;
+    while let Some((argument, after)) = rest.split_first() {
+        let next = after.first().map_or("", String::as_str);
         let (flag, consumed) = neutralized(argument, next);
         if let Some(flag) = flag {
             matched.push(flag);
         }
-        index += consumed;
+        rest = rest.get(consumed..).unwrap_or_default();
     }
     matched
 }
@@ -638,7 +639,8 @@ fn insert(doc: &mut Doc, path: &str, value: Value, line: u32) {
                 insert(doc, &under(path, &key), inner, at);
             }
         }
-        leaf => {
+        leaf
+        @ (Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::List(_) | Value::Other) => {
             doc.keys.insert(path.to_string(), (leaf, line));
         }
     }
@@ -691,9 +693,9 @@ impl Toml<'_> {
 
     fn bump(&mut self) {
         if let Some(byte) = self.peek() {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
             if byte == b'\n' {
-                self.line += 1;
+                self.line = self.line.saturating_add(1);
             }
         }
     }
@@ -725,15 +727,15 @@ impl Toml<'_> {
         while let Some(byte) = self.peek() {
             match byte {
                 b' ' | b'\t' | b'\r' | b'\n' => self.bump(),
-                b'#' => self.skip_comment(),
+                // A comment runs to the end of its line and holds no newline to count.
+                b'#' => {
+                    let rest = self.text.get(self.at..).unwrap_or_default();
+                    self.at = self
+                        .at
+                        .saturating_add(rest.find('\n').unwrap_or(rest.len()));
+                }
                 _ => return,
             }
-        }
-    }
-
-    fn skip_comment(&mut self) {
-        while !matches!(self.peek(), None | Some(b'\n')) {
-            self.bump();
         }
     }
 
@@ -875,46 +877,55 @@ impl Toml<'_> {
     /// A list of strings, or `Other` for an array holding anything else; the only lists this gate
     /// reads are flags.
     fn array(&mut self) -> Result<Value, String> {
-        self.bump();
         let mut items = Vec::new();
         let mut plain = true;
-        loop {
-            self.skip_gap();
-            match self.peek() {
-                None => return Err(self.fault("an array with no closing bracket")),
-                Some(b']') => {
-                    self.bump();
-                    return Ok(if plain {
-                        Value::List(items)
-                    } else {
-                        Value::Other
-                    });
-                }
-                Some(b',') => self.bump(),
-                Some(_) => match self.value()? {
-                    Value::Text(text) => items.push(text),
-                    _ => plain = false,
-                },
+        self.each(b']', "an array with no closing bracket", |me| {
+            match me.value()? {
+                Value::Text(text) => items.push(text),
+                Value::Bool(_)
+                | Value::Int(_)
+                | Value::List(_)
+                | Value::Table(_)
+                | Value::Other => plain = false,
             }
-        }
+            Ok(())
+        })?;
+        Ok(if plain {
+            Value::List(items)
+        } else {
+            Value::Other
+        })
     }
 
     fn inline(&mut self) -> Result<Value, String> {
-        self.bump();
         let mut entries = Vec::new();
+        self.each(b'}', "an inline table with no closing brace", |me| {
+            let (key, value, line) = me.entry()?;
+            entries.extend(key.map(|key| (key, value, line)));
+            Ok(())
+        })?;
+        Ok(Value::Table(entries))
+    }
+
+    /// Reads each comma-separated item up to `close`, from the byte that opens them; `unclosed`
+    /// names what the text ends inside.
+    fn each(
+        &mut self,
+        close: u8,
+        unclosed: &str,
+        mut item: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.bump();
         loop {
             self.skip_gap();
             match self.peek() {
-                None => return Err(self.fault("an inline table with no closing brace")),
-                Some(b'}') => {
+                None => return Err(self.fault(unclosed)),
+                Some(next) if next == close => {
                     self.bump();
-                    return Ok(Value::Table(entries));
+                    return Ok(());
                 }
                 Some(b',') => self.bump(),
-                Some(_) => {
-                    let (key, value, line) = self.entry()?;
-                    entries.extend(key.map(|key| (key, value, line)));
-                }
+                Some(_) => item(self)?,
             }
         }
     }
@@ -1042,33 +1053,42 @@ mod tests {
         sources
     }
 
-    fn failures(sources: &Sources) -> Vec<String> {
-        review(sources)
-            .unwrap()
-            .failures
-            .iter()
-            .map(Finding::render)
-            .collect()
+    pub(super) fn failures(sources: &Sources) -> Vec<String> {
+        Finding::rendered(&review(sources).unwrap().failures)
+    }
+
+    /// The first failure of `sources`, rendered.
+    fn failure(sources: &Sources) -> String {
+        failures(sources).into_iter().next().unwrap()
     }
 
     fn advised(sources: &Sources) -> Vec<String> {
-        review(sources)
-            .unwrap()
-            .notes
+        Finding::rendered(&review(sources).unwrap().notes)
+    }
+
+    /// The setting each failure and each of `also` names, without the `advisory, ` label.
+    pub(super) fn named(failures: &[Finding], also: &[Finding]) -> Vec<String> {
+        let items = failures
             .iter()
-            .map(Finding::render)
+            .chain(also)
+            .filter_map(|finding| finding.item.as_deref());
+        items
+            .map(|item| item.trim_start_matches("advisory, ").to_string())
             .collect()
     }
 
-    /// Every setting the review named, failed or advised, without the `advisory, ` label.
+    /// Adds two members that take their lints from the workspace table.
+    pub(super) fn inheriting(sources: &mut Sources) {
+        for member in ["crates/one/Cargo.toml", "crates/two/Cargo.toml"] {
+            let lints = "[lints]\nworkspace = true\n".to_string();
+            sources.members.insert(member.to_string(), lints);
+        }
+    }
+
+    /// Every setting the review named, failed or advised.
     fn settings(sources: &Sources) -> Vec<String> {
         let read = review(sources).unwrap();
-        read.failures
-            .iter()
-            .chain(read.notes.iter())
-            .filter_map(|finding| finding.item.clone())
-            .map(|item| item.trim_start_matches("advisory, ").to_string())
-            .collect()
+        named(&read.failures, &read.notes)
     }
 
     #[test]
@@ -1164,7 +1184,7 @@ mod tests {
     fn a_free_win_finding_points_at_the_line_that_declined_it() {
         let manifest = "[profile.release]\nstrip = false\nlto = true\ncodegen-units = 1\n";
         assert_eq!(
-            advised(&from(manifest))[0],
+            advised(&from(manifest)).first().unwrap(),
             "Cargo.toml:2: advisory, profile.release.strip: release builds keep their symbol \
              table, which the binary does not need to run: `strip = true` drops it"
         );
@@ -1175,7 +1195,7 @@ mod tests {
         let manifest =
             "[package]\nname = \"demo\"\n\n[profile.release]\nstrip = true\nlto = true\n";
         assert_eq!(
-            advised(&from(manifest))[0],
+            advised(&from(manifest)).first().unwrap(),
             "Cargo.toml:4: advisory, profile.release.codegen-units: release builds are split \
              across 16 codegen units, which hides optimisations from each other: \
              `codegen-units = 1` restores them"
@@ -1313,7 +1333,7 @@ mod tests {
         let review = review(&from(&manifest)).unwrap();
         assert!(review.failures.is_empty(), "{:?}", review.failures);
         assert_eq!(
-            review.notes[0].render(),
+            review.notes.first().unwrap().render(),
             "Cargo.toml:6: advisory, profile.release.panic: `panic = \"abort\"` removes \
              unwinding: a panic can no longer be caught and destructors stop running"
         );
@@ -1324,11 +1344,8 @@ mod tests {
         let manifest = format!("{FREE}opt-level = \"z\"\n");
         let review = review(&from(&manifest)).unwrap();
         assert!(review.failures.is_empty(), "{:?}", review.failures);
-        assert!(
-            review.notes[0].render().contains("optimises for size"),
-            "{:?}",
-            review.notes
-        );
+        let note = review.notes.first().unwrap().render();
+        assert!(note.contains("optimises for size"), "{:?}", review.notes);
     }
 
     #[test]
@@ -1381,7 +1398,7 @@ mod tests {
         let manifest = "[profile.dev]\ndebug = 2\n";
         let review = review(&from(manifest)).unwrap();
         assert_eq!(
-            review.dev.iter().map(Finding::render).collect::<Vec<_>>(),
+            Finding::rendered(&review.dev),
             [
                 "Cargo.toml:2: advisory, profile.dev.debug: dev builds carry full debug \
                  information: `debug = \"line-tables-only\"` keeps panic line numbers and compiles \
@@ -1398,7 +1415,7 @@ mod tests {
     fn a_lint_table_allowing_a_whole_clippy_group_is_reported() {
         let sources = with_lints("[lints.clippy]\nall = \"allow\"\n");
         assert_eq!(
-            failures(&sources)[0],
+            failure(&sources),
             "Cargo.toml:2: clippy::all: the whole \"all\" group is allowed, which switches off \
              every lint inside it for this crate"
         );
@@ -1461,14 +1478,9 @@ mod tests {
         let mut sources = from(&format!(
             "{FREE}\n[workspace.lints.clippy]\nall = \"allow\"\n"
         ));
-        for member in ["crates/one/Cargo.toml", "crates/two/Cargo.toml"] {
-            sources.members.insert(
-                member.to_string(),
-                "[lints]\nworkspace = true\n".to_string(),
-            );
-        }
+        inheriting(&mut sources);
         assert_eq!(settings(&sources), ["clippy::all"]);
-        assert_eq!(failures(&sources)[0].split(':').next(), Some("Cargo.toml"));
+        assert_eq!(failure(&sources).split(':').next(), Some("Cargo.toml"));
     }
 
     #[test]
@@ -1487,7 +1499,7 @@ mod tests {
             "[lints.clippy]\nall = \"allow\"\n".to_string(),
         );
         assert_eq!(
-            failures(&sources)[0].split(':').next(),
+            failure(&sources).split(':').next(),
             Some("crates/one/Cargo.toml")
         );
     }
@@ -1505,7 +1517,7 @@ mod tests {
         );
         assert_eq!(settings(&sources), ["clippy::all"]);
         assert_eq!(
-            failures(&sources)[0].split(':').next(),
+            failure(&sources).split(':').next(),
             Some("crates/two/Cargo.toml")
         );
     }
@@ -1514,38 +1526,27 @@ mod tests {
     fn rustflags_capping_every_lint_are_reported() {
         let sources = with_config("[build]\nrustflags = [\"--cap-lints\", \"allow\"]\n");
         assert_eq!(
-            failures(&sources)[0],
+            failure(&sources),
             ".cargo/config.toml:2: build.rustflags: \"--cap-lints allow\" switches a check off \
              for every build"
         );
     }
 
+    /// Each spelling of a flag that allows every warning or turns overflow checks off.
     #[test]
-    fn rustflags_allowing_every_warning_are_reported_in_either_spelling() {
-        for flags in [
-            "[\"-A\", \"warnings\"]",
-            "\"-Awarnings\"",
-            "\"--allow=warnings\"",
+    fn rustflags_allowing_every_warning_or_unchecked_overflow_are_reported_however_spelled() {
+        let (warnings, overflow) = ("\"-A warnings\"", "\"-C overflow-checks=off\"");
+        for (flags, said) in [
+            ("[\"-A\", \"warnings\"]", warnings),
+            ("\"-Awarnings\"", warnings),
+            ("\"--allow=warnings\"", warnings),
+            ("[\"-C\", \"overflow-checks=off\"]", overflow),
+            ("[\"-Coverflow-checks=no\"]", overflow),
+            ("[\"--codegen=overflow-checks=0\"]", overflow),
         ] {
             let sources = with_config(&format!("[build]\nrustflags = {flags}\n"));
             assert!(
-                failures(&sources)[0].contains("\"-A warnings\""),
-                "{flags}: {:?}",
-                failures(&sources)
-            );
-        }
-    }
-
-    #[test]
-    fn rustflags_turning_overflow_checks_off_are_reported_however_they_are_spelled() {
-        for flags in [
-            "[\"-C\", \"overflow-checks=off\"]",
-            "[\"-Coverflow-checks=no\"]",
-            "[\"--codegen=overflow-checks=0\"]",
-        ] {
-            let sources = with_config(&format!("[build]\nrustflags = {flags}\n"));
-            assert!(
-                failures(&sources)[0].contains("\"-C overflow-checks=off\""),
+                failure(&sources).contains(said),
                 "{flags}: {:?}",
                 failures(&sources)
             );
@@ -1577,7 +1578,7 @@ mod tests {
     fn rustflags_written_as_one_string_are_split_into_arguments() {
         let sources = with_config("[build]\nrustflags = \"-D dead_code --cap-lints allow\"\n");
         assert!(
-            failures(&sources)[0].contains("\"--cap-lints allow\""),
+            failure(&sources).contains("\"--cap-lints allow\""),
             "{:?}",
             failures(&sources)
         );
