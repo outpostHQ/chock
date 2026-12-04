@@ -1,7 +1,7 @@
 //! Lints suppressed without a reason, and two security shapes. The source is parsed, so an `allow`
 //! inside a string or a comment does not count.
 
-mod interpolation;
+pub(crate) mod interpolation;
 pub mod shipped;
 pub(crate) mod targets;
 mod testonly;
@@ -163,16 +163,13 @@ fn declared(src: &str, shown: &str, crates: &[String]) -> Vec<String> {
 /// The directory a `mod x;` in this file looks in. An integration test, example, bench or `src/bin`
 /// file is a crate root, so its modules sit beside it.
 fn modules_beside(shown: &str, crates: &[String]) -> String {
-    let rooted = crates
-        .iter()
-        .filter_map(|dir| project::under(shown, dir))
-        .any(|rest| {
-            let parts: Vec<&str> = rest.split('/').collect();
-            matches!(
-                parts.as_slice(),
-                ["build.rs"] | ["tests" | "examples" | "benches", _] | ["src", "bin", _]
-            )
-        });
+    let rooted = in_a_crate(shown, crates, |rest| {
+        let parts: Vec<&str> = rest.split('/').collect();
+        matches!(
+            parts.as_slice(),
+            ["build.rs"] | ["tests" | "examples" | "benches", _] | ["src", "bin", _]
+        )
+    });
     match (rooted, shown.rsplit_once('/')) {
         (true, Some((dir, _))) => dir.to_string(),
         (true, None) => String::new(),
@@ -423,11 +420,8 @@ fn sources(ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let (kept, dirs, _) = crate::gates::metrics::prodlines::rust_sources(
         ctx,
         &|name| !project::SKIPPED.contains(&name),
-        &|name, path| {
-            (name == "Cargo.toml" || Path::new(name).extension().is_some_and(|ext| ext == "rs"))
-                && !project::is_compile_fail_fixture(path)
-        },
-        &compiled,
+        &|name, path| project::is_manifest_or_rust(name) && !project::is_compile_fail_fixture(path),
+        &|shown, crates| in_a_crate(shown, crates, is_target),
     )?;
     Ok((kept, dirs))
 }
@@ -441,11 +435,12 @@ fn reasoned(text: &str, want: &str) -> bool {
 /// Short enough to allow a terse reason, long enough that a stray word is not one.
 const LEAST_REASON: usize = 8;
 
-fn compiled(shown: &str, crates: &[String]) -> bool {
+/// Whether `holds` is true of the path from some crate's directory to this file.
+fn in_a_crate(shown: &str, crates: &[String], holds: impl Fn(&str) -> bool) -> bool {
     crates
         .iter()
         .filter_map(|dir| project::under(shown, dir))
-        .any(is_target)
+        .any(holds)
 }
 
 /// Whether this gate skips one file: cargo does not compile it, or it sits in a fixture crate.
@@ -459,7 +454,7 @@ pub(crate) fn unread(root: &Path, shown: &str) -> bool {
         .map(|dir| dir.to_string_lossy().replace('\\', "/"))
         .collect();
     let fixtures = project::fixture_crates(&crates);
-    (!compiled(shown, &crates) && !targets::declared_by_a_target(root, shown, &crates))
+    (!in_a_crate(shown, &crates, is_target) && !targets::declared_by_a_target(root, shown, &crates))
         || crate::gates::metrics::prodlines::under_any(shown, &fixtures)
 }
 
@@ -906,6 +901,11 @@ mod tests {
     fn a_multi_byte_character_above_an_attribute_moves_no_offset_below_it() {
         let src = "const S: &str = \"—— ——\";\n#[allow(a)]\n#[allow(b)]\nfn f() {}\n";
         assert_eq!(only_rule(STACKED, src), [stacked(2)]);
+    }
+
+    /// Whether cargo compiles the file, judged from the crates' directories alone.
+    fn compiled(shown: &str, crates: &[String]) -> bool {
+        in_a_crate(shown, crates, is_target)
     }
 
     #[test]

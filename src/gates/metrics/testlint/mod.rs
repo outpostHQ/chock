@@ -313,13 +313,13 @@ fn ambiguous_names(scans: &[FileScan]) -> Vec<Finding> {
     let mut found = Vec::new();
     for (path, tests) in &by_path {
         let count = tests.len();
-        for (file, t) in tests.iter().filter(|(_, t)| !waived(t, AMBIGUOUS)) {
+        for (file, item) in tests.iter().filter(|(_, t)| !waived(t, AMBIGUOUS)) {
             let others = tests.iter().filter(|(at, _)| at != file);
             let place = |(at, other): &(&str, &TestItem)| {
                 Place::at("same name", at, line_number(other.line))
             };
             let detail = format!("`{path}` is the failure line of {count} tests in this tree");
-            let mut twin = finding(file, t.line, AMBIGUOUS, &detail);
+            let mut twin = finding(file, item.line, AMBIGUOUS, &detail);
             twin.places = others.take(TWINS_SHOWN).map(place).collect();
             found.extend((!twin.places.is_empty()).then_some(twin));
         }

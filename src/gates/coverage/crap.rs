@@ -646,13 +646,9 @@ mod tests {
     fn judged(json: &str, exit: Exit, root: &Path, record: &[Scored]) -> Result<Outcome, String> {
         let whole = super::judged(json, exit, root, record, None);
         let cut = super::judged(json, exit, root, record, Some(&Reach::default()));
-        if cut == whole {
-            whole
-        } else {
-            Err(format!(
-                "a reach that names no member changed {whole:?} to {cut:?}"
-            ))
-        }
+        let changed = (cut != whole)
+            .then(|| format!("a reach that names no member changed {whole:?} to {cut:?}"));
+        changed.map_or(whole, Err)
     }
 
     fn ran(code: Option<i32>, stdout: &str) -> exec::Output {

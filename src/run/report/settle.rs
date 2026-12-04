@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{GateReport, remember};
+use super::{GateReport, Run, remember};
 use crate::run::baseline::{Baseline, Series};
 
 /// What a run leaves in the record file: each gate's first record, and each lower number.
@@ -99,19 +99,7 @@ impl Settled {
     }
 
     /// Writes the record where this run changed it, and says what it did. At a commit the file
-    /// goes into the commit, unless it holds a change nobody staged.
-    pub(super) fn written(
-        self,
-        root: &std::path::Path,
-        chock_version: &str,
-        gating: Gating,
-        measured: &[String],
-    ) -> String {
-        let index = crate::project::vcs::commit_index(root);
-        self.written_into(root, chock_version, gating, measured, index.as_deref())
-    }
-
-    /// `written`, staging into `index`, the one the commit's hook was given.
+    /// goes into `index`, the hook's own, unless it holds a change nobody staged.
     pub(super) fn written_into(
         mut self,
         root: &std::path::Path,
@@ -210,20 +198,19 @@ pub fn locked_in(held: &Baseline, reports: &[GateReport], gating: Gating) -> Opt
 
 /// What a finished run leaves behind: its record for `chock explain`, and each first record and
 /// each gain written into the baseline for the change to commit. CI writes neither.
+pub fn settle(root: &std::path::Path, held: &Baseline, run: &Run, gating: Gating) {
+    remember_or_say(root, &run.gates, &run.chock);
+    say(settles(root, held, &run.gates, &run.chock, gating));
+}
+
+/// Tells the user each line on stderr.
 #[expect(
     clippy::print_stderr,
-    reason = "the run tells the user on stderr what it recorded"
+    reason = "the run tells the user on stderr what it did"
 )]
-pub fn settle(
-    root: &std::path::Path,
-    held: &Baseline,
-    reports: &[GateReport],
-    chock_version: &str,
-    gating: Gating,
-) {
-    remember_or_say(root, reports, chock_version);
-    for said in settles(root, held, reports, chock_version, gating) {
-        eprintln!("chock: {said}");
+fn say(lines: impl IntoIterator<Item = String>) {
+    for line in lines {
+        eprintln!("chock: {line}");
     }
 }
 
@@ -258,7 +245,14 @@ pub(super) fn settles(
             .filter(|report| report.measured.is_some())
             .map(|report| report.gate.clone())
             .collect();
-        said.push(settled.written(root, chock_version, committing, &measured));
+        let index = crate::project::vcs::commit_index(root);
+        said.push(settled.written_into(
+            root,
+            chock_version,
+            committing,
+            &measured,
+            index.as_deref(),
+        ));
     } else if gating == Gating::Commit && crate::project::vcs::unstaged(root, file) {
         // A commit its message refused leaves the record it wrote unstaged; a retry writes none.
         said.push(format!(
@@ -352,16 +346,11 @@ pub(super) fn forgotten(
 
 /// `remember`, saying so on stderr when the record could not be written: `chock explain` then
 /// answers from an older run, and a reader has to be told which.
-#[expect(
-    clippy::print_stderr,
-    reason = "the run tells the user on stderr that it kept no record"
-)]
 pub fn remember_or_say(root: &std::path::Path, reports: &[GateReport], chock_version: &str) {
-    if let Err(error) = remember(root, reports, chock_version) {
-        eprintln!(
-            "chock: this run was not recorded, so `chock explain` shows an older one: {error}"
-        );
-    }
+    let failed = remember(root, reports, chock_version).err();
+    say(failed.map(|error| {
+        format!("this run was not recorded, so `chock explain` shows an older one: {error}")
+    }));
 }
 
 /// Each report with the time it was taken, so an old pass does not read as a fresh one.

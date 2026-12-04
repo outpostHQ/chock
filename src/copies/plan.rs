@@ -72,12 +72,9 @@ pub(crate) struct Value {
     pub(crate) own: bool,
 }
 
-/// Lines that only one place has, or that the two have in its place.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Block {
-    pub(crate) left: Range,
-    pub(crate) right: Range,
-}
+/// Lines that only one place has, or that the two have in its place: the first place's, then the
+/// other's.
+pub(crate) type Block = (Range, Range);
 
 /// What two places have in common, and what they do not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,19 +249,19 @@ fn block(
 ) -> Option<Block> {
     let lines = |side: &Side<'_>, span: Span| (!span.is_empty()).then(|| side.lines(&span));
     let (left, right) = (lines(left, from.0..until.0), lines(right, from.1..until.1));
-    (left.is_some() || right.is_some()).then_some(Block { left, right })
+    (left.is_some() || right.is_some()).then_some((left, right))
 }
 
 /// The blocks, with those that share a line as one block.
 fn joined(blocks: impl Iterator<Item = Block>) -> Vec<Block> {
     let mut found: Vec<Block> = Vec::new();
-    for block in blocks {
+    for (left, right) in blocks {
         match found.last_mut() {
-            Some(last) if meet(last.left, block.left) || meet(last.right, block.right) => {
-                last.left = over(last.left, block.left);
-                last.right = over(last.right, block.right);
+            Some((first, other)) if meet(*first, left) || meet(*other, right) => {
+                *first = over(*first, left);
+                *other = over(*other, right);
             }
-            _ => found.push(block),
+            _ => found.push((left, right)),
         }
     }
     found
@@ -358,7 +355,7 @@ impl Match {
             value.lines = (value.lines.1, value.lines.0);
         }
         for block in &mut self.blocks {
-            std::mem::swap(&mut block.left, &mut block.right);
+            *block = (block.1, block.0);
         }
         self
     }
@@ -506,7 +503,7 @@ mod tests {
                 (found.likeness, found.plan()),
                 (Some(Likeness::Edited), plan.to_string())
             );
-            assert_eq!(found.blocks, [Block { left, right }], "{older}");
+            assert_eq!(found.blocks, [(left, right)], "{older}");
         }
     }
 
@@ -572,8 +569,7 @@ mod tests {
     fn of_two_alignments_that_weigh_the_same_the_order_of_the_places_picks_one() {
         let (ups, downs) = ("+ + + + +\n- - - - -\n", "- - - - -\n+ + + + +\n");
         let found = compared(ups, downs);
-        let only = |left, right| Block { left, right };
-        let blocks = [only(None, Some((1, 1))), only(Some((2, 2)), None)];
+        let blocks: [Block; 2] = [(None, Some((1, 1))), (Some((2, 2)), None)];
         assert_eq!(
             found.blocks, blocks,
             "the lines of `+` stand for each other"
@@ -676,26 +672,23 @@ mod tests {
 
     #[test]
     fn blocks_that_share_a_line_are_one() {
-        let block = |left, right| Block { left, right };
         let found = joined(
             [
-                block(Some((1, 2)), None),
-                block(Some((2, 3)), Some((9, 9))),
-                block(Some((4, 4)), Some((9, 12))),
-                block(None, Some((12, 12))),
-                block(None, Some((13, 14))),
-                block(Some((6, 6)), None),
+                (Some((1, 2)), None),
+                (Some((2, 3)), Some((9, 9))),
+                (Some((4, 4)), Some((9, 12))),
+                (None, Some((12, 12))),
+                (None, Some((13, 14))),
+                (Some((6, 6)), None),
             ]
             .into_iter(),
         );
-        assert_eq!(
-            found,
-            [
-                block(Some((1, 4)), Some((9, 12))),
-                block(None, Some((13, 14))),
-                block(Some((6, 6)), None)
-            ]
-        );
+        let merged: [Block; 3] = [
+            (Some((1, 4)), Some((9, 12))),
+            (None, Some((13, 14))),
+            (Some((6, 6)), None),
+        ];
+        assert_eq!(found, merged);
         assert_eq!(over(Some((1, 9)), Some((2, 3))), Some((1, 9)));
         assert_eq!(over(None, Some((2, 3))), Some((2, 3)));
         assert_eq!(over(Some((2, 3)), None), Some((2, 3)));
@@ -728,16 +721,7 @@ mod tests {
         let longer = file(&format!("{COPY}log.write(now(), 7);\n"));
         let first = sides.first().unwrap();
         let plan = Plan::of(&[first.clone(), first.clone(), whole(&longer)]).unwrap();
-        assert_eq!(
-            plan.blocks,
-            [(
-                2,
-                Block {
-                    left: None,
-                    right: Some((6, 6))
-                }
-            )]
-        );
+        assert_eq!(plan.blocks, [(2, (None, Some((6, 6))))]);
         let line = said(plan.parameters.len(), plan.blocks.len());
         assert_eq!(line, "keep the common part; 1 block differs");
         assert_eq!(

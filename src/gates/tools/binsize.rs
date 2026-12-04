@@ -230,18 +230,13 @@ pub(super) fn shipped_binaries(
     metadata: &str,
     not_shipped: &[String],
 ) -> Result<Vec<String>, String> {
-    let (root, all) = binary_members(metadata)?;
-    let selected: Vec<&Package> = all
-        .iter()
-        .filter(|package| receives(&root, package, not_shipped))
-        .collect();
-    instrument_names(&all, &selected)
+    let (_, all) = binary_members(metadata)?;
+    shipped(metadata, not_shipped).and_then(|selected| instrument_names(&all, &selected))
 }
 
-fn instrument_names(all: &[Package], selected: &[&Package]) -> Result<Vec<String>, String> {
+fn instrument_names(all: &[Package], selected: &[Package]) -> Result<Vec<String>, String> {
     let mut named = selected
         .iter()
-        .copied()
         .flat_map(|package| package.targets.iter().map(move |target| (package, target)))
         .map(|(package, target)| instrument_name(all, package, target))
         .collect::<Result<Vec<_>, _>>()?;
@@ -309,14 +304,10 @@ fn all_built(series: &Series, package: &Package) -> Result<(), String> {
         .filter(|target| series.get(&target.name).is_none())
         .map(|target| target.name.as_str())
         .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "the release build of {} produced no executable for: {}",
-        package.name,
-        missing.join(", ")
-    ))
+    crate::gates::none_missing(&missing, |names| {
+        let package = &package.name;
+        format!("the release build of {package} produced no executable for: {names}")
+    })
 }
 
 fn record_size(
@@ -346,12 +337,15 @@ mod tests {
     use super::*;
     use crate::gates::testing::said;
 
-    fn package_names(metadata: &str, excluded: &[String]) -> Vec<String> {
-        shipped(metadata, excluded)
-            .unwrap()
-            .into_iter()
-            .map(|package| package.name)
-            .collect()
+    /// Asserts the binaries a workspace ships, and the packages that build them, when `excluded`
+    /// is not shipped.
+    fn ships(metadata: &str, excluded: &[&str], (binaries, packages): (&[&str], &[&str])) {
+        let excluded: Vec<String> = crate::testdir::owned(excluded);
+        let built = shipped_binaries(metadata, &excluded).unwrap();
+        assert_eq!(built, binaries, "{excluded:?}");
+        let members = shipped(metadata, &excluded).unwrap().into_iter();
+        let names: Vec<String> = members.map(|package| package.name).collect();
+        assert_eq!(names, packages, "{excluded:?}");
     }
 
     fn package(name: &str, bins: &[&str]) -> Package {
@@ -396,14 +390,13 @@ mod tests {
              "targets": [{"name": "fuzz_one", "kind": ["bin"]}, {"name": "fuzz_two", "kind": ["bin"]}]},
             {"id": "bench 1.0.0", "name": "bench", "manifest_path": "/w/crates/bench/Cargo.toml",
              "publish": [], "targets": [{"name": "load_test", "kind": ["bin"]}]}]}"#;
-        assert_eq!(
-            shipped_binaries(fuzzy, &[]).unwrap(),
-            ["app", "fuzz_one", "fuzz_two", "load_test"]
+        let all = ["app", "fuzz_one", "fuzz_two", "load_test"];
+        ships(fuzzy, &[], (&all, &["app", "bench", "fuzz"]));
+        ships(
+            fuzzy,
+            &["crates/fuzz", "crates/bench"],
+            (&["app"], &["app"]),
         );
-        assert_eq!(package_names(fuzzy, &[]), ["app", "bench", "fuzz"]);
-        let excluded = ["crates/fuzz".to_string(), "crates/bench".to_string()];
-        assert_eq!(shipped_binaries(fuzzy, &excluded).unwrap(), ["app"]);
-        assert_eq!(package_names(fuzzy, &excluded), ["app"]);
     }
 
     #[test]
@@ -411,10 +404,7 @@ mod tests {
         let private = r#"{"workspace_root": "/w", "workspace_members": ["app 1.0.0"],
           "packages": [{"id": "app 1.0.0", "name": "app", "manifest_path": "/w/Cargo.toml",
             "publish": ["our-registry"], "targets": [{"name": "app", "kind": ["bin"]}]}]}"#;
-        assert_eq!(
-            shipped_binaries(private, &[]).unwrap(),
-            vec!["app".to_string()]
-        );
+        ships(private, &[], (&["app"], &["app"]));
     }
 
     #[test]
@@ -458,24 +448,13 @@ mod tests {
         r#"h": "/w/other/Cargo.toml", "targets": [{"name": "other", "kind": ["bin"]}]}]}"#,
     );
 
-    #[test]
-    fn every_workspace_member_that_builds_a_binary_is_sized_on_its_own() {
-        assert_eq!(
-            package_names(WORKSPACE, &[]),
-            vec!["cli".to_string(), "fuzz".to_string()]
-        );
-    }
-
-    /// Library targets are left out, and so is a member the project says nobody receives: it is
-    /// not built or sized, and a workspace of libraries sizes nothing rather than failing.
+    /// Each member that builds a binary is sized alone. A library target or a member nobody
+    /// receives is not built or sized, and a workspace of libraries sizes nothing, not a failure.
     #[test]
     fn every_bin_target_a_shipped_member_builds_is_named_for_the_instrument() {
-        let conformance = ["conformance/**".to_string()];
-        let both = ["conformance/**".to_string(), "crates/cli".to_string()];
-        assert_eq!(shipped_binaries(WORKSPACE, &[]).unwrap(), ["cli", "fuzz"]);
-        assert_eq!(shipped_binaries(WORKSPACE, &conformance).unwrap(), ["cli"]);
-        assert_eq!(package_names(WORKSPACE, &conformance), ["cli"]);
-        assert_eq!(package_names(WORKSPACE, &both), [""; 0]);
+        ships(WORKSPACE, &[], (&["cli", "fuzz"], &["cli", "fuzz"]));
+        ships(WORKSPACE, &["conformance/**"], (&["cli"], &["cli"]));
+        ships(WORKSPACE, &["conformance/**", "crates/cli"], (&[], &[]));
     }
 
     /// Each executable is keyed by its target name, not by the file cargo wrote.
@@ -487,10 +466,13 @@ mod tests {
         ]
         .join("\n");
         let owner = package("cli", &["outpost-cli", "outpost-server"]);
-        let series = sizes(&two, &owner, &|path| match path {
-            "/t/release/outpost-cli" => Some(1_000),
-            "/t/release/outpost-server" => Some(2_000),
-            _ => None,
+        let built = [
+            ("/t/release/outpost-cli", 1_000),
+            ("/t/release/outpost-server", 2_000),
+        ];
+        let series = sizes(&two, &owner, &|path| {
+            let found = built.iter().find(|(at, _)| *at == path);
+            found.map(|(_, size)| *size)
         })
         .unwrap();
         assert_eq!(series.get("outpost-cli"), Some(1_000));
@@ -550,46 +532,31 @@ mod tests {
         }
     }
 
+    /// Every shipped package's binaries land in one series, and a package whose build failed
+    /// stops the gate rather than sizing the rest.
     #[test]
     fn every_shipped_packages_binaries_land_in_one_series() {
-        let all = union_of(
-            &[
-                package("cli", &["cli"]),
-                package("helper", &["helper", "helper-aux"]),
-            ],
-            &|package| match package.name.as_str() {
-                "cli" => Ok(Series::of(&[("cli", 4096)])),
-                _ => Ok(Series::of(&[("helper", 8192), ("helper-aux", 512)])),
-            },
-        )
-        .unwrap();
+        let sized = |package: &Package| match package.name.as_str() {
+            "cli" => Ok(Series::of(&[("cli", 4096)])),
+            "helper" => Ok(Series::of(&[("helper", 8192), ("helper-aux", 512)])),
+            _ => Err(format!("the release build of {} failed", package.name)),
+        };
+        let helper = package("helper", &["helper", "helper-aux"]);
+        let all = union_of(&[package("cli", &["cli"]), helper], &sized).unwrap();
         assert_eq!(all.get("cli"), Some(4096));
         assert_eq!(all.get("helper"), Some(8192));
         assert_eq!(all.get("helper-aux"), Some(512));
-    }
-
-    #[test]
-    fn a_package_whose_build_failed_stops_the_gate_rather_than_sizing_the_rest() {
-        assert_eq!(
-            union_of(
-                &[package("cli", &["cli"]), package("helper", &["helper"])],
-                &|package| {
-                    match package.name.as_str() {
-                        "cli" => Ok(Series::of(&[("cli", 4096)])),
-                        _ => Err(format!("the release build of {} failed", package.name)),
-                    }
-                }
-            )
-            .unwrap_err(),
-            "the release build of helper failed"
+        let broken = union_of(
+            &[package("cli", &["cli"]), package("broken", &["broken"])],
+            &sized,
         );
+        assert_eq!(broken.unwrap_err(), "the release build of broken failed");
     }
 
     #[test]
     fn a_binary_may_grow_by_a_percent_or_a_quarter_mebibyte_before_it_trips() {
-        let keys = match GATE.kind {
-            Kind::Ratchet { keys, .. } => keys,
-            Kind::Binary(_) | Kind::Debt { .. } | Kind::AnnotatedRatchet { .. } => Keys::Items,
+        let Kind::Ratchet { keys, .. } = GATE.kind else {
+            panic!("binsize is a ratchet")
         };
         let was = Series::of(&[("tool", 3_105_936)]);
         assert_eq!(

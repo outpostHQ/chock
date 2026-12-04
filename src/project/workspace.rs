@@ -114,17 +114,16 @@ pub struct Dependency {
     pub uses_default_features: bool,
 }
 
-/// One target of a package, such as its library or a test.
+/// One target of a package, such as its library or a test. A key cargo leaves out is empty.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct Target {
     /// The target's name, such as the binary's or the test file's.
-    #[serde(default)]
     pub name: String,
     /// What it builds, such as `lib`, `bin`, `test` or `custom-build`.
-    #[serde(default)]
     pub kind: Vec<String>,
     /// The features it needs before cargo builds it.
-    #[serde(default, rename = "required-features")]
+    #[serde(rename = "required-features")]
     pub required_features: Vec<String>,
     /// cargo omits `doc` for a target rustdoc documents, which is every one not opted out.
     #[serde(default = "documented")]

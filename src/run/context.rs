@@ -370,38 +370,51 @@ pub fn default_runner() -> Runner {
 /// Custom commands are complete argv; only commands chock owns receive Cargo feature flags.
 #[must_use]
 pub fn runner_for(config: Option<&crate::project::config::Config>) -> Runner {
-    let own =
-        config.and_then(|set| own_command(set, set.runner.as_ref(), set.runner_tools.as_ref()));
-    if let Some((argv, tools)) = own {
-        return Runner { argv, tools };
-    }
-    let mut runner = default_runner();
-    runner
-        .argv
-        .extend(config.map_or_default(Config::cargo_features));
-    // nextest's own `--profile` is a nextest profile; cargo's is spelled `--cargo-profile` there.
-    let build = config.map(Config::cargo_build);
-    runner
-        .argv
-        .extend(build.unwrap_or_default().into_iter().map(|flag| {
-            if flag == "--profile" {
-                "--cargo-profile".to_string()
-            } else {
-                flag
+    let own = own_command(config, |set| {
+        [set.runner.as_ref(), set.runner_tools.as_ref()]
+    });
+    own.map_or_else(
+        || {
+            // nextest's own `--profile` is a nextest profile; cargo's is `--cargo-profile` there.
+            let build = config.map_or_default(Config::cargo_build).into_iter();
+            let flags = build.map(|flag| {
+                if flag == "--profile" {
+                    "--cargo-profile".to_string()
+                } else {
+                    flag
+                }
+            });
+            let chock = default_runner();
+            Runner {
+                argv: chocks(config, chock.argv, flags.collect()),
+                ..chock
             }
-        }));
-    runner.argv = under_wrapper(config, runner.argv);
-    runner
+        },
+        |(argv, tools)| Runner { argv, tools },
+    )
 }
 
-/// The project's own command after its wrapper, and the tools it names, where it names a command.
+/// The command and tools the project names in the fields `pick` reads, after its wrapper.
 fn own_command(
-    set: &Config,
-    argv: Option<&Vec<String>>,
-    tools: Option<&Vec<String>>,
+    config: Option<&Config>,
+    pick: fn(&Config) -> [Option<&Vec<String>>; 2],
 ) -> Option<(Vec<String>, Vec<String>)> {
-    let tools = tools.cloned().unwrap_or_default();
-    Some((under_wrapper(Some(set), argv?.clone()), tools))
+    config.and_then(|set| {
+        let [argv, tools] = pick(set);
+        Some((
+            under_wrapper(config, argv?.clone()),
+            tools.cloned().unwrap_or_default(),
+        ))
+    })
+}
+
+/// chock's own `argv`, then the project's Cargo feature flags and `more`, after its wrapper.
+fn chocks(config: Option<&Config>, argv: Vec<String>, more: Vec<String>) -> Vec<String> {
+    let features = config.map_or_default(Config::cargo_features);
+    under_wrapper(
+        config,
+        argv.into_iter().chain(features).chain(more).collect(),
+    )
 }
 
 /// `argv` after the project's `test_wrapper`, which then runs it.
@@ -417,8 +430,9 @@ fn under_wrapper(config: Option<&Config>, argv: Vec<String>) -> Vec<String> {
 /// The coverage command the config names, or chock's own when it names none.
 #[must_use]
 pub fn coverage_for(config: Option<&crate::project::config::Config>) -> Coverage {
-    let own =
-        config.and_then(|set| own_command(set, set.coverage.as_ref(), set.coverage_tools.as_ref()));
+    let own = own_command(config, |set| {
+        [set.coverage.as_ref(), set.coverage_tools.as_ref()]
+    });
     if let Some((argv, tools)) = own {
         return Coverage {
             tools,
@@ -426,9 +440,6 @@ pub fn coverage_for(config: Option<&crate::project::config::Config>) -> Coverage
         };
     }
     let mut coverage = default_coverage();
-    coverage
-        .argv
-        .extend(config.map_or_default(Config::cargo_features));
     // `cargo llvm-cov nextest` documents no way to be told either, so it would cover the host.
     if config.is_some_and(|set| !set.cargo_build().is_empty()) {
         coverage.report = std::sync::Arc::new(std::sync::OnceLock::from(Err(
@@ -437,7 +448,7 @@ pub fn coverage_for(config: Option<&crate::project::config::Config>) -> Coverage
                 .to_string(),
         )));
     }
-    coverage.argv = under_wrapper(config, coverage.argv);
+    coverage.argv = chocks(config, std::mem::take(&mut coverage.argv), Vec::new());
     coverage
 }
 
@@ -563,12 +574,7 @@ mod tests {
 
     #[test]
     fn the_leaks_a_project_accepted_reach_the_history_gate() {
-        let fixture = Accepted {
-            commit: "a389111".to_string(),
-            path: "tests/fixtures/assertion.jwt".to_string(),
-            rule: "jwt".to_string(),
-            reason: "signed by the throwaway key beside it".to_string(),
-        };
+        let fixture = Accepted::fixture();
         let config = Config {
             history: Some(History {
                 accepted: vec![fixture.clone()],
@@ -619,6 +625,99 @@ mod tests {
         );
     }
 
+    /// The suite's command and the coverage command for `config`, in that order.
+    fn argvs(config: Option<&Config>) -> [Vec<String>; 2] {
+        [runner_for(config).argv, coverage_for(config).argv]
+    }
+
+    /// chock's own two commands, each with `more` after its argv.
+    fn chock_and(more: &[&str]) -> [Vec<String>; 2] {
+        [default_runner().argv, default_coverage().argv].map(|mut argv| {
+            argv.extend(more.iter().map(|arg| (*arg).to_string()));
+            argv
+        })
+    }
+
+    /// A project that names no command gets chock's; one that names its own gets it, even an empty
+    /// one, since falling back would run chock's and report the answer as the project's own.
+    #[test]
+    fn a_command_the_project_names_is_carried_through_and_none_gets_the_default() {
+        let own = |argv: &[&str]| {
+            argv.iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>()
+        };
+        let runner = |argv: &[&str]| Config {
+            runner: Some(own(argv)),
+            ..Config::of(["test"])
+        };
+        let tap = ["bin/test-rust", "--tap"];
+        let lcov = ["bin/coverage", "--lcov", "{lcov}"];
+        let coverage = Config::of(["coverage"]).with_coverage(lcov);
+        let cases = [
+            ("no config", None, chock_and(&[])),
+            ("no runner", Some(Config::of(["test"])), chock_and(&[])),
+            (
+                "its own runner",
+                Some(runner(&tap)),
+                [own(&tap), default_coverage().argv],
+            ),
+            (
+                "an empty runner",
+                Some(runner(&[])),
+                [Vec::new(), default_coverage().argv],
+            ),
+            (
+                "its own coverage",
+                Some(coverage),
+                [default_runner().argv, own(&lcov)],
+            ),
+        ];
+        for (case, config, both) in cases {
+            assert_eq!(argvs(config.as_ref()), both, "{case}");
+        }
+        assert_eq!(runner_for(None), default_runner());
+    }
+
+    #[test]
+    fn a_target_and_profile_reach_the_runner_in_its_own_spelling_and_default_coverage_refuses() {
+        let config = Config::targeting(["test", "coverage"], "wasm32-wasip1", "dist");
+        let [runner, _] = chock_and(&["--target", "wasm32-wasip1", "--cargo-profile", "dist"]);
+        assert_eq!(runner_for(Some(&config)).argv, runner);
+        let refused = coverage_for(Some(&config));
+        let why = refused
+            .report
+            .get()
+            .and_then(|report| report.as_ref().err());
+        assert_eq!(
+            why.map(String::as_str),
+            Some(
+                "the default coverage command cannot be told the configured target or profile; \
+                 name the command that writes the report in `coverage`"
+            )
+        );
+        let named = config.with_coverage(["bin/coverage-rust", "{lcov}"]);
+        assert!(coverage_for(Some(&named)).report.get().is_none());
+    }
+
+    #[test]
+    fn default_compiler_commands_receive_features_without_rewriting_custom_commands() {
+        let config = Config {
+            no_default_features: Some(true),
+            ..Config::featuring(["test", "coverage"], &["testkit"])
+        };
+        let flags = ["--no-default-features", "--features", "testkit"];
+        assert_eq!(argvs(Some(&config)), chock_and(&flags));
+        let custom = config.own_commands();
+        let own = [vec!["bin/test-rust"], vec!["bin/coverage-rust", "{lcov}"]];
+        assert_eq!(argvs(Some(&custom)), own);
+        let none = Config {
+            coverage: Some(Vec::new()),
+            ..custom
+        };
+        assert_eq!(coverage_for(Some(&none)).argv, Vec::<String>::new());
+    }
+
     /// A wrapper goes before chock's own commands and before a project's own.
     #[test]
     fn a_test_wrapper_runs_the_suite_and_the_coverage_command() {
@@ -628,22 +727,15 @@ mod tests {
             ..Config::of(["test"])
         };
         let after = |argv: Vec<String>| [wrapper.to_vec(), argv].concat();
+        assert_eq!(argvs(Some(&configured)), chock_and(&[]).map(after));
+        let own = argvs(Some(&configured.clone().own_commands()));
+        let suite = vec!["scripts/with-db", "--", "bin/test-rust"];
         assert_eq!(
-            runner_for(Some(&configured)).argv,
-            after(default_runner().argv)
-        );
-        assert_eq!(
-            coverage_for(Some(&configured)).argv,
-            after(default_coverage().argv)
-        );
-        let own = configured.clone().own_commands();
-        assert_eq!(
-            runner_for(Some(&own)).argv,
-            ["scripts/with-db", "--", "bin/test-rust"]
-        );
-        assert_eq!(
-            coverage_for(Some(&own)).argv,
-            ["scripts/with-db", "--", "bin/coverage-rust", LCOV]
+            own,
+            [
+                suite,
+                vec!["scripts/with-db", "--", "bin/coverage-rust", LCOV]
+            ]
         );
         let ctx = Ctx::from_config(Some(&configured));
         assert_eq!(

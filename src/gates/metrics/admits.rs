@@ -104,16 +104,12 @@ fn unkept(
 
 /// The text of one file, or `None` for a Rust file that is not UTF-8, which holds no proof.
 fn read(path: &Path, shown: &str) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e)
-            if Path::new(shown).extension().is_some_and(|ext| ext == "rs")
-                && e.kind() == std::io::ErrorKind::InvalidData =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(format!("{shown}: {e}")),
+    if Path::new(shown).extension().is_some_and(|ext| ext == "rs") {
+        return crate::gates::source::readable(path, shown);
     }
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| format!("{shown}: {e}"))
 }
 
 /// The steps of one file with their lines: the escapes of a Rust file, the assumptions of a TLA+

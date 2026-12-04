@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-use syn::{Attribute, Ident, ImplItem, Item, ItemImpl, Meta, TraitItem, Type, Visibility};
+use syn::{Attribute, Ident, Item, ItemImpl, Meta, Type, Visibility};
 
 /// Lines a part must hold, and lines the file must keep without it, before a move is worth a file.
 pub const PART: usize = 100;
@@ -26,7 +26,6 @@ pub const GATE: Gate = Gate::new(
     Group::Quality,
     Kind::AnnotatedRatchet {
         measure,
-
         keys: Keys::Items,
         unit: "movable parts",
     },
@@ -140,7 +139,7 @@ pub(crate) fn words_by_file(ctx: &Ctx) -> Result<Words, String> {
         &ctx.listing,
         &ctx.root,
         &|name| !project::SKIPPED.contains(&name) && !name.starts_with('.'),
-        &|name, _| Path::new(name).extension().is_some_and(|ext| ext == "rs"),
+        &project::rust_source,
     )?;
     Ok(paths
         .into_iter()
@@ -319,15 +318,31 @@ struct Seen<'a> {
 
 fn seen(item: &Item) -> Seen<'_> {
     match item {
-        Item::Const(it) => named(&it.attrs, &it.ident, &it.vis),
-        Item::Enum(it) => named(&it.attrs, &it.ident, &it.vis),
         Item::Fn(it) => named(&it.attrs, &it.sig.ident, &it.vis),
-        Item::Static(it) => named(&it.attrs, &it.ident, &it.vis),
-        Item::Struct(it) => named(&it.attrs, &it.ident, &it.vis),
-        Item::Trait(it) => named(&it.attrs, &it.ident, &it.vis),
-        Item::TraitAlias(it) => named(&it.attrs, &it.ident, &it.vis),
-        Item::Type(it) => named(&it.attrs, &it.ident, &it.vis),
-        Item::Union(it) => named(&it.attrs, &it.ident, &it.vis),
+        Item::Const(syn::ItemConst {
+            attrs, ident, vis, ..
+        })
+        | Item::Enum(syn::ItemEnum {
+            attrs, ident, vis, ..
+        })
+        | Item::Static(syn::ItemStatic {
+            attrs, ident, vis, ..
+        })
+        | Item::Struct(syn::ItemStruct {
+            attrs, ident, vis, ..
+        })
+        | Item::Trait(syn::ItemTrait {
+            attrs, ident, vis, ..
+        })
+        | Item::TraitAlias(syn::ItemTraitAlias {
+            attrs, ident, vis, ..
+        })
+        | Item::Type(syn::ItemType {
+            attrs, ident, vis, ..
+        })
+        | Item::Union(syn::ItemUnion {
+            attrs, ident, vis, ..
+        }) => named(attrs, ident, vis),
         Item::Mod(it) => pinned(&it.attrs, Some(&it.ident)),
         Item::Macro(it) => pinned(&it.attrs, it.ident.as_ref()),
         Item::Impl(it) => pinned(&it.attrs, None),
@@ -362,7 +377,7 @@ fn node(item: &Item, seen: &Seen<'_>) -> Node {
     uses.visit_item(item);
     let mut names: Vec<String> = seen.name.iter().map(ToString::to_string).collect();
     if let Item::Trait(it) = item {
-        names.extend(it.items.iter().filter_map(trait_method));
+        Methods(&mut names).visit_item_trait(it);
     }
     let spans = if matches!(item, Item::Use(_)) {
         Vec::new()
@@ -378,18 +393,15 @@ fn node(item: &Item, seen: &Seen<'_>) -> Node {
     }
 }
 
-fn trait_method(member: &TraitItem) -> Option<String> {
-    let TraitItem::Fn(it) = member else {
-        return None;
-    };
-    Some(it.sig.ident.to_string())
-}
+/// Adds the name of each function a trait or an `impl` declares, but not of one nested in a body.
+struct Methods<'a>(&'a mut Vec<String>);
 
-fn impl_method(member: &ImplItem) -> Option<String> {
-    let ImplItem::Fn(it) = member else {
-        return None;
-    };
-    Some(it.sig.ident.to_string())
+impl<'ast> Visit<'ast> for Methods<'_> {
+    fn visit_signature(&mut self, node: &'ast syn::Signature) {
+        self.0.push(node.ident.to_string());
+    }
+
+    fn visit_block(&mut self, _: &'ast syn::Block) {}
 }
 
 /// Joins an `impl` to the local type it is for; an `impl` for any other type stays where it is.
@@ -419,8 +431,7 @@ fn attach(nodes: &mut Vec<Node>, types: &[usize], block: &ItemImpl) {
         node.uses.extend(std::mem::take(&mut uses.0));
         node.spans.push(span_of(block));
         if block.trait_.is_none() {
-            node.names
-                .extend(block.items.iter().filter_map(impl_method));
+            Methods(&mut node.names).visit_item_impl(block);
         }
     });
 }
@@ -473,12 +484,22 @@ impl Names {
 
 /// Each word of macro or attribute input: every name, and every word of a string.
 pub(crate) fn token_words(tokens: TokenStream, out: &mut dyn FnMut(String)) {
+    leaves(tokens, &mut |leaf| {
+        if let TokenTree::Literal(literal) = leaf {
+            words_of(&literal.to_string()).for_each(&mut *out);
+        } else {
+            out(leaf.to_string());
+        }
+    });
+}
+
+/// Each name and literal of `tokens`, inside groups too; punctuation is passed over.
+pub(crate) fn leaves(tokens: TokenStream, out: &mut dyn FnMut(TokenTree)) {
     for token in tokens {
-        match token {
-            TokenTree::Group(group) => token_words(group.stream(), out),
-            TokenTree::Ident(ident) => out(ident.to_string()),
-            TokenTree::Literal(literal) => words_of(&literal.to_string()).for_each(&mut *out),
-            TokenTree::Punct(_) => {}
+        if let TokenTree::Group(group) = &token {
+            leaves(group.stream(), out);
+        } else if !matches!(token, TokenTree::Punct(_)) {
+            out(token);
         }
     }
 }
@@ -546,10 +567,7 @@ fn postorder(edges: &[Vec<usize>], root: usize) -> Vec<usize> {
 /// node must be reachable from `root`, which dominates itself.
 fn dominators(edges: &[Vec<usize>], root: usize) -> Vec<usize> {
     let order = postorder(edges, root);
-    let mut rank = vec![0; edges.len()];
-    for (at, &node) in order.iter().enumerate() {
-        rank.get_mut(node).into_iter().for_each(|it| *it = at);
-    }
+    let rank = ranks(&order, edges.len());
     let preds = predecessors(edges);
     let mut idom = vec![usize::MAX; edges.len()];
     idom.get_mut(root).into_iter().for_each(|it| *it = root);
@@ -584,6 +602,15 @@ fn predecessors(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
         }
     }
     preds
+}
+
+/// The place of each index in `order`, which holds each of `0..len` once.
+pub(crate) fn ranks(order: &[usize], len: usize) -> Vec<usize> {
+    let mut rank = vec![0; len];
+    for (at, &index) in order.iter().enumerate() {
+        rank.get_mut(index).into_iter().for_each(|slot| *slot = at);
+    }
+    rank
 }
 
 /// The nearest node that dominates both, found by walking up from the one ranked lower.
@@ -704,13 +731,15 @@ mod tests {
         }
     }
 
+    /// Each item that alone uses a hundred lines owns a part, unless a module below names an item
+    /// of the part: that item stays in the file.
     #[test]
-    fn each_item_that_alone_uses_a_hundred_lines_owns_a_part() {
-        let found = parted(&two_parts(""));
-        assert_eq!(
-            found,
-            [part("a", 5, 24, 3, 120), part("b", 125, 184, 2, 120)]
-        );
+    fn each_item_that_alone_uses_a_hundred_lines_owns_a_part_a_module_below_does_not_name() {
+        let (a, b) = (part("a", 5, 24, 3, 120), part("b", 125, 184, 2, 120));
+        for (below, expected) in [("", vec![a.clone(), b]), ("b1", vec![a])] {
+            let found = parts(&two_parts(""), None, &|word| word == below);
+            assert_eq!(found, expected, "named below: {below:?}");
+        }
     }
 
     #[test]
@@ -724,12 +753,6 @@ mod tests {
         let tests = "#[cfg(test)]\nmod tests {\n    fn t() {\n        super::a2();\n    }\n}\n";
         assert_eq!(owners(&two_parts(tests)), ["b"]);
         assert_eq!(owners(&format!("{tests}{}", two_parts(""))), ["b"]);
-    }
-
-    #[test]
-    fn an_item_a_module_below_names_stays_in_the_file() {
-        let found = parts(&two_parts(""), None, &|word| word == "b1");
-        assert_eq!(found, [part("a", 5, 24, 3, 120)]);
     }
 
     #[test]
@@ -1008,10 +1031,9 @@ mod tests {
                 ("src/flat.rs", flat.as_str()),
             ],
         );
-        let mut read = measure(&root).unwrap();
-        assert_eq!(read.series.get("src/big.rs"), Some(1));
+        let read = measure(&root).unwrap();
         assert_eq!(read.series.get("src/flat.rs"), None);
-        let told = read.details.remove("src/big.rs").unwrap();
+        let told = crate::gates::testing::detail(&read, "src/big.rs", 1);
         assert_eq!(told.places.first().unwrap().item.as_deref(), Some("a"));
         assert!(told.fix.unwrap().ends_with("to `src/big/a.rs`"));
     }

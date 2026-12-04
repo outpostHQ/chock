@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::setup::init::{Error, held_or_empty, install_file, unwritable};
+use crate::setup::init::{Error, held_or_empty, install_file, save, unwritable};
 
 /// Adds chock's hook to `.claude/settings.json`, merged into any settings already there.
 /// # Errors
@@ -27,7 +27,7 @@ pub fn install_editor_hook(root: &Path) -> Result<String, Error> {
         Hook::Merged(merged) => merged,
     };
     fs::create_dir_all(&dir).map_err(|e| unwritable(&dir, &e))?;
-    crate::project::document::write(&path, &merged).map_err(|e| unwritable(&path, &e))?;
+    save(&path, &merged)?;
     Ok("  editor    .claude/settings.json runs chock on every edit\n  note      an editor session \
         already open may not fire it until it reloads\n"
         .to_string())
@@ -122,7 +122,7 @@ fn refreshed(root: &Path) -> Result<String, Error> {
     if held == AGENT_CONTRACT || !is_chocks || path.is_symlink() {
         return Ok(install_file(root, AGENT_FILE, AGENT_CONTRACT)?.to_string());
     }
-    crate::project::document::write(&path, AGENT_CONTRACT).map_err(|e| unwritable(&path, &e))?;
+    save(&path, AGENT_CONTRACT)?;
     Ok(format!("  updated   {AGENT_FILE} to this version of chock"))
 }
 
@@ -142,7 +142,7 @@ pub fn write_agent_contract(root: &Path) -> Result<String, Error> {
         }
         let parted = if held.ends_with('\n') { "" } else { "\n" };
         let grown = format!("{held}{parted}\n{}\n", pointer());
-        crate::project::document::write(&path, &grown).map_err(|e| unwritable(&path, &e))?;
+        save(&path, &grown)?;
         pointed.push(name);
     }
     if !pointed.is_empty() {

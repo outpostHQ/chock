@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::{Asker, Tier, VERSION};
+use super::{Asker, Tier};
 use crate::gates::coverage::crap;
 use crate::project::config::Config;
 use crate::project::vcs;
@@ -134,7 +134,7 @@ impl Asker {
 #[expect(clippy::print_stderr, reason = "the hook tells the user on stderr")]
 pub(super) fn settled(ctx: &Ctx, result: &Run, asker: Asker, config: Option<&Config>) {
     let gating = asker.gating();
-    run::report::settle(&ctx.root, &ctx.baseline, &result.gates, VERSION, gating);
+    run::report::settle(&ctx.root, &ctx.baseline, result, gating);
     let passed = gating == Gating::Commit && result.verdict().code() == 0;
     if let Some(said) = passed.then(|| carry(ctx, config)).flatten() {
         eprintln!("chock: {said}");

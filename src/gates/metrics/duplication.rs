@@ -9,14 +9,15 @@ use crate::run::baseline::Series;
 use crate::run::report::{Detail, Finding, Place};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
+use form::shape;
 use proc_macro2::{TokenStream, TokenTree};
-use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
-use std::mem::discriminant;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-use syn::{Attribute, Block, Meta, Path, Signature};
+use syn::{Attribute, Meta, Path};
+
+mod form;
 
 /// The `duplication` gate: function bodies that copy one another, exactly or nearly.
 pub const GATE: Gate = Gate::new(
@@ -154,9 +155,7 @@ struct Runs<'a> {
 
 impl<'ast> Visit<'ast> for Runs<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if !gated_to_a_harness(&node.attrs) {
-            syn::visit::visit_item_mod(self, node);
-        }
+        prodlines::visit_mod_unless(self, node, &gated_to_a_harness);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -323,19 +322,8 @@ fn named(pairs: &[(&str, &str)]) -> String {
 fn leaves(function: &Function, sources: &BTreeMap<String, String>) -> Option<Vec<String>> {
     let text = sources.get(&function.file)?.get(function.bytes.clone())?;
     let mut out = Vec::new();
-    flatten(text.parse().ok()?, &mut out);
+    super::splits::leaves(text.parse().ok()?, &mut |leaf| out.push(leaf.to_string()));
     Some(out)
-}
-
-fn flatten(tokens: TokenStream, out: &mut Vec<String>) {
-    for token in tokens {
-        match token {
-            TokenTree::Group(group) => flatten(group.stream(), out),
-            TokenTree::Ident(ident) => out.push(ident.to_string()),
-            TokenTree::Literal(literal) => out.push(literal.to_string()),
-            TokenTree::Punct(_) => {}
-        }
-    }
 }
 
 /// Each distinct pair of names or values where two bodies of one form differ, in order of first
@@ -538,183 +526,6 @@ fn names_test(tokens: &TokenStream) -> bool {
     })
 }
 
-/// The canonical form of one function, signature included.
-#[must_use]
-pub fn shape(sig: &Signature, body: &Block) -> Shape {
-    let mut form = Form::default();
-    form.open(numbered("fn", 0));
-    form.visit_signature(sig);
-    form.visit_block(body);
-    let digest = form.close();
-    form.nodes.sort_unstable();
-    Shape {
-        digest,
-        nodes: form.nodes,
-        statements: body.stmts.len(),
-    }
-}
-
-/// The canonical form under construction: the hash of the node open now, those of the nodes it
-/// sits in, and the finished ones.
-#[derive(Debug, Default)]
-struct Form {
-    top: u64,
-    above: Vec<u64>,
-    nodes: Vec<u64>,
-    names: HashMap<String, u64>,
-}
-
-impl Form {
-    fn open(&mut self, tag: u64) {
-        self.above
-            .push(std::mem::replace(&mut self.top, mix(SEED, tag)));
-    }
-
-    /// Closes the open node: it joins the multiset, and folds into its parent so that a node's
-    /// hash covers everything below it.
-    fn close(&mut self) -> u64 {
-        let hash = std::mem::replace(&mut self.top, self.above.pop().unwrap_or(SEED));
-        self.nodes.push(hash);
-        self.top = mix(self.top, hash);
-        hash
-    }
-
-    fn walk(&mut self, tag: u64, into: impl FnOnce(&mut Self)) {
-        self.open(tag);
-        into(self);
-        self.close();
-    }
-
-    fn leaf(&mut self, tag: u64) {
-        self.walk(tag, |_| {});
-    }
-
-    /// Folds a value, such as a `mut` keyword, into the open node without adding a node.
-    fn note(&mut self, value: u64) {
-        self.top = mix(self.top, value);
-    }
-
-    /// An identifier becomes the position it was first seen at, so renaming a function and all its
-    /// locals changes nothing, while `a + a` stays apart from `a + b`.
-    fn placeholder(&mut self, name: &str) -> u64 {
-        let next = u64::try_from(self.names.len()).unwrap_or(u64::MAX);
-        *self.names.entry(name.to_string()).or_insert(next)
-    }
-}
-
-/// The visits of node kinds the form labels: a `walk` is one step with its children inside, and a
-/// `leaf` is labelled by its kind alone.
-macro_rules! labelled {
-    ($($visit:ident($node:ident, $family:literal) => $how:ident),* $(,)?) => {
-        $(
-            fn $visit(&mut self, node: &'ast syn::$node) {
-                labelled!(@$how self, $visit, label($family, node), node);
-            }
-        )*
-    };
-    (@walk $form:ident, $visit:ident, $label:expr, $node:ident) => {
-        $form.walk($label, |form| syn::visit::$visit(form, $node))
-    };
-    (@leaf $form:ident, $visit:ident, $label:expr, $node:ident) => {
-        $form.leaf($label)
-    };
-}
-
-impl<'ast> Visit<'ast> for Form {
-    // A leaf keeps its kind and loses its text: a literal keeps its type and loses its value.
-    labelled!(
-        visit_expr(Expr, "expr") => walk,
-        visit_stmt(Stmt, "stmt") => walk,
-        visit_pat(Pat, "pat") => walk,
-        visit_type(Type, "type") => walk,
-        visit_item(Item, "item") => walk,
-        visit_member(Member, "member") => walk,
-        visit_bin_op(BinOp, "binop") => leaf,
-        visit_un_op(UnOp, "unop") => leaf,
-        visit_range_limits(RangeLimits, "range") => leaf,
-        visit_lit(Lit, "lit") => leaf,
-    );
-
-    /// A tuple field is a position, not a literal: `.0` and `.1` name different fields.
-    fn visit_index(&mut self, node: &'ast syn::Index) {
-        self.leaf(numbered("index", u64::from(node.index)));
-    }
-
-    fn visit_ident(&mut self, node: &'ast proc_macro2::Ident) {
-        let seen = self.placeholder(&node.to_string());
-        self.leaf(numbered("name", seen));
-    }
-
-    fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
-        let seen = self.placeholder(&node.ident.to_string());
-        self.leaf(numbered("lifetime", seen));
-    }
-
-    /// Attributes are ignored, so copies differing only by `#[inline]` still match.
-    fn visit_attribute(&mut self, _node: &'ast Attribute) {}
-
-    /// A macro is opaque below its name, which is kept verbatim.
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        self.leaf(hash_text(
-            label("macro", &node.delimiter),
-            &path_text(&node.path),
-        ));
-    }
-
-    // `&mut` is not `&`, in an expression or in a type, and neither is a node of its own.
-    crate::gates::rules::visit_each!(
-        [
-            visit_expr_reference(ExprReference),
-            visit_type_reference(TypeReference)
-        ],
-        |me, node, walk| {
-            me.note(flags(&[node.mutability.is_some()]));
-            walk(me, node);
-        }
-    );
-
-    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-        self.note(flags(&[node.by_ref.is_some(), node.mutability.is_some()]));
-        syn::visit::visit_pat_ident(self, node);
-    }
-
-    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.note(flags(&[
-            node.constness.is_some(),
-            node.asyncness.is_some(),
-            node.capture.is_some(),
-        ]));
-        syn::visit::visit_expr_closure(self, node);
-    }
-
-    fn visit_signature(&mut self, node: &'ast Signature) {
-        self.note(flags(&[
-            node.constness.is_some(),
-            node.asyncness.is_some(),
-            matches!(node.safety, syn::Safety::Unsafe(_)),
-            matches!(node.safety, syn::Safety::Safe(_)),
-            node.variadic.is_some(),
-        ]));
-        syn::visit::visit_signature(self, node);
-    }
-}
-
-/// Keyword modifiers packed into one number, behind a leading bit so lists of different lengths
-/// never collide.
-fn flags(present: &[bool]) -> u64 {
-    present
-        .iter()
-        .fold(1, |bits, set| (bits << 1) | u64::from(*set))
-}
-
-/// A node's label: which syn enum it came from, and which variant of it. The variant is read as a
-/// discriminant rather than matched, because `syn::Expr` is `#[non_exhaustive]` and grows.
-fn label<T>(family: &str, node: &T) -> u64 {
-    let mut hasher = Fnv(hash_text(SEED, family));
-    discriminant(node).hash(&mut hasher);
-    hasher.finish()
-}
-
 /// A label carrying a number rather than a variant: a tuple index, or where a name was first seen.
 fn numbered(family: &str, value: u64) -> u64 {
     mix(hash_text(SEED, family), value)
@@ -723,21 +534,6 @@ fn numbered(family: &str, value: u64) -> u64 {
 fn hash_text(state: u64, text: &str) -> u64 {
     text.bytes()
         .fold(state, |state, byte| mix(state, u64::from(byte)))
-}
-
-/// A `Hasher` so that a syn discriminant and a raw number mix through the same function.
-struct Fnv(u64);
-
-impl Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.0 = bytes
-            .iter()
-            .fold(self.0, |state, byte| mix(state, u64::from(*byte)));
-    }
 }
 
 /// A path as written, its segments joined by `::`.
@@ -763,9 +559,8 @@ const fn mix(state: u64, value: u64) -> u64 {
 mod tests {
 
     use super::*;
-    use crate::gates::testing::borrowed;
+    use crate::gates::testing::{borrowed, candidate};
     use crate::run::baseline::Keys;
-    use crate::run::report::Grade;
     use crate::testdir::tree;
 
     fn found(source: &str) -> Vec<Function> {
@@ -903,19 +698,7 @@ mod tests {
             Series::new(),
             "a small function is never a family"
         );
-        let shown = |finding: Finding| {
-            assert_eq!(finding.grade, Grade::Candidate);
-            let places: Vec<String> = finding.places.iter().map(Place::render).collect();
-            format!(
-                "{}:{} {}: {}; {}",
-                finding.file,
-                finding.line.unwrap_or_default(),
-                finding.item.unwrap_or_default(),
-                finding.message,
-                places.join(", ")
-            )
-        };
-        read.findings.into_iter().map(shown).collect()
+        read.findings.iter().map(candidate).collect()
     }
 
     #[test]

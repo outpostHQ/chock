@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::setup::init::{Error, install_file, unwritable};
+use crate::setup::init::{Error, install_file, save};
 
 /// One `key = value`: its name, its first line with the comment lines above it, and the line after
 /// its last.
@@ -203,13 +203,13 @@ pub(crate) fn install(root: &Path, name: &str, shipped: &str) -> Result<String, 
     let kept = || format!("  kept      {name} is a symlink, so chock leaves it");
     let brought = || -> Result<String, Error> {
         let Ok(held) = fs::read_to_string(&path) else {
-            return Ok(install_file(root, name, shipped)?.to_string());
+            return install_file(root, name, shipped).map(|written| written.to_string());
         };
         let (grown, added) = merged(&held, shipped);
         if added.is_empty() {
             return Ok(format!("  unchanged {name}"));
         }
-        crate::project::document::write(&path, &grown).map_err(|e| unwritable(&path, &e))?;
+        save(&path, &grown)?;
         Ok(format!(
             "  merged    {name} — added {}; every line of yours stays",
             added.join(", ")
@@ -372,10 +372,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_is_left_as_it_is() {
-        let dir = crate::testdir::make("merge-link");
+        let files = [("elsewhere.toml", "[licenses]\n")];
+        let dir = crate::testdir::linked("merge-link", &files, &[("elsewhere.toml", "deny.toml")]);
         let target = dir.join("elsewhere.toml");
-        fs::write(&target, "[licenses]\n").unwrap();
-        std::os::unix::fs::symlink(&target, dir.join("deny.toml")).unwrap();
         let line = install(&dir, "deny.toml", SHIPPED).unwrap();
         assert_eq!(
             line,

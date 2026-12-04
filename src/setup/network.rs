@@ -96,26 +96,46 @@ mod tests {
         (done, waited.into_inner(), runs.into_inner())
     }
 
+    /// A run that passes, fails for another reason or cannot start is started once; one the network
+    /// fails is tried again after each pause, until it passes or cannot start.
     #[test]
-    fn a_run_that_passes_or_fails_for_another_reason_is_started_once() {
+    fn a_run_is_tried_again_only_while_the_network_fails_it() {
         let passed = output(0, "");
-        assert_eq!(tried(&[Ok(passed.clone())]), (Ok(passed), vec![], 1));
         let refused = output(
             1,
             "error: toolchain 'nightly-1900-01-01' is not installable\n",
         );
-        assert_eq!(tried(&[Ok(refused.clone())]), (Ok(refused), vec![], 1));
-    }
-
-    #[test]
-    fn a_run_the_network_fails_is_tried_again_after_each_pause_until_it_passes() {
-        let passed = output(0, "");
-        let answers = [
-            Ok(output(1, TIMED_OUT)),
-            Ok(output(1, TIMED_OUT)),
-            Ok(passed.clone()),
+        let missing = ExecError::of("rustup", Stage::Spawn, "not found");
+        let timed_out = || Ok(output(1, TIMED_OUT));
+        let late = vec![timed_out(), timed_out(), Ok(passed.clone())];
+        let cases = [
+            (
+                "passes",
+                vec![Ok(passed.clone())],
+                Ok(passed.clone()),
+                vec![],
+                1,
+            ),
+            ("refused", vec![Ok(refused.clone())], Ok(refused), vec![], 1),
+            ("passes late", late, Ok(passed), vec![10, 30], 3),
+            (
+                "absent",
+                vec![Err(missing.clone())],
+                Err(missing.clone()),
+                vec![],
+                1,
+            ),
+            (
+                "absent late",
+                vec![timed_out(), Err(missing.clone())],
+                Err(missing),
+                vec![10],
+                2,
+            ),
         ];
-        assert_eq!(tried(&answers), (Ok(passed), vec![10, 30], 3));
+        for (case, answers, done, waited, runs) in cases {
+            assert_eq!(tried(&answers), (done, waited, runs), "{case}");
+        }
     }
 
     #[test]
@@ -145,21 +165,5 @@ mod tests {
             failed.to_string(),
             format!("could not reach the network for rustup: {}", failed.reason)
         );
-    }
-
-    #[test]
-    fn a_run_that_cannot_start_is_not_tried_again() {
-        let missing = ExecError {
-            program: "rustup".to_string(),
-            stage: Stage::Spawn,
-            reason: "not found".to_string(),
-            printed: None,
-        };
-        assert_eq!(
-            tried(&[Err(missing.clone())]),
-            (Err(missing.clone()), vec![], 1)
-        );
-        let answers = [Ok(output(1, TIMED_OUT)), Err(missing.clone())];
-        assert_eq!(tried(&answers), (Err(missing), vec![10], 2));
     }
 }

@@ -234,14 +234,8 @@ impl Drop for Limit {
 /// The arguments, with the limit written where nextest reads a tool's own settings.
 fn limited(ctx: &Ctx, asked: &[String]) -> Result<(Limit, Vec<String>), String> {
     let failed = |error: std::io::Error| format!("cannot write miri's per-test limit: {error}");
-    let parent = ctx.root.join("target/test-scratch");
-    crate::project::document::rooted(&parent).map_err(failed)?;
-    std::fs::create_dir_all(&parent).map_err(failed)?;
-    let path = parent.join(format!(
-        "miri-limit-{}-{}.toml",
-        std::process::id(),
-        crate::project::document::stamp()
-    ));
+    let path = crate::project::document::scratch_path(&ctx.root, "miri-limit", ".toml");
+    let path = path.map_err(failed)?;
     // A new file only, so a path already there, or a link planted there, is never written through.
     let mut file = std::fs::File::create_new(&path).map_err(failed)?;
     let limit = Limit(path);
@@ -436,6 +430,7 @@ mod tests {
     use crate::gates::testing::{FIXTURE, said};
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_target_reaches_the_interpreter_and_a_profile_is_refused() {
         let mut ctx = Ctx::at(Path::new("/w"));
         ctx.features = vec!["--all-features".to_string()];
@@ -689,6 +684,15 @@ mod tests {
         asked.get(index).unwrap().rchunks(2).next().unwrap()
     }
 
+    /// The filter of a nextest run over both tests.
+    const BOTH: &str = "(binary_id(=chock) & (test(=a) | test(=b)))";
+
+    /// nextest ran once more, after the list and the group, over the tests `filter` names.
+    fn reran(asked: &[Vec<String>], filter: &str) {
+        assert_eq!(verbs(asked), ["list", "-p", "run"]);
+        assert_eq!(tail(asked, 2), ["-E", filter]);
+    }
+
     #[test]
     fn groups_that_pass_are_the_whole_run_and_nextest_never_starts() {
         let (outcome, asked) = suite_with(
@@ -708,22 +712,27 @@ mod tests {
             let (outcome, asked) =
                 suite_with(&said(0, LISTED, ""), group.as_ref(), &said(100, "", fail));
             assert_eq!(failed(outcome), [format!("chock a: {FAILED}")]);
-            assert_eq!(verbs(&asked), ["list", "-p", "run"]);
-            let filter = "(binary_id(=chock) & (test(=a) | test(=b)))";
-            assert_eq!(tail(&asked, 2), ["-E", filter]);
+            reran(&asked, BOTH);
         }
     }
 
-    /// nextest ran a stopped group again and waited a second deadline for the same test.
+    /// nextest ran a stopped group again and waited a second deadline for the same test; a group
+    /// stopped in its only test leaves nextest nothing to run.
     #[test]
     fn a_group_chock_stopped_names_its_test_and_nextest_runs_only_the_rest() {
-        let hung = stopped(exec::Stage::Hung, IN_B);
-        let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(hung), &Ok(&said(0, "", "")));
-        // The rest passed, and one test never ended.
-        assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")]);
-        assert_eq!(verbs(&asked), ["list", "-p", "run"]);
+        let one = LISTED.replace("\"a\": {\"ignored\": false,", "\"a\": {\"ignored\": true,");
         let rest = "(binary_id(=chock) & (test(=a)))";
-        assert_eq!(tail(&asked, 2), ["-E", rest]);
+        for (listed, left) in [(LISTED, Some(rest)), (one.as_str(), None)] {
+            let hung = stopped(exec::Stage::Hung, IN_B);
+            let (outcome, asked) =
+                suite_as(&said(0, listed, ""), &Err(hung), &Ok(&said(0, "", "")));
+            // The rest passed, and one test never ended.
+            assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")], "{left:?}");
+            match left {
+                Some(filter) => reran(&asked, filter),
+                None => assert_eq!(verbs(&asked), ["list", "-p"]),
+            }
+        }
     }
 
     /// nextest's run of a failed group that hangs, or that miri never ran, says why as a first run
@@ -740,21 +749,11 @@ mod tests {
     }
 
     #[test]
-    fn a_group_stopped_in_its_only_test_names_it_and_nextest_never_starts() {
-        let one = LISTED.replace("\"a\": {\"ignored\": false,", "\"a\": {\"ignored\": true,");
-        let hung = stopped(exec::Stage::Hung, IN_B);
-        let (outcome, asked) = suite_as(&said(0, &one, ""), &Err(hung), &Ok(&said(0, "", "")));
-        assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")]);
-        assert_eq!(verbs(&asked), ["list", "-p"]);
-    }
-
-    #[test]
     fn a_group_that_ended_some_other_way_runs_whole_under_nextest() {
         let lost = stopped(exec::Stage::Wait, IN_B);
         let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(lost), &Ok(&said(0, "", "")));
         assert!(outcome.unwrap().passed, "nextest ran both, and both passed");
-        let whole = "(binary_id(=chock) & (test(=a) | test(=b)))";
-        assert_eq!(tail(&asked, 2), ["-E", whole]);
+        reran(&asked, BOTH);
     }
 
     #[test]

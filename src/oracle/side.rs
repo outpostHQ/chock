@@ -37,10 +37,16 @@ const INHERITED: [&str; 4] = ["PATH", "SystemRoot", "PATHEXT", "ComSpec"];
 /// The token that stands for a side's own directory.
 pub(super) const DIR: &str = "<DIR>";
 
+/// One scenario of a plan: what both builds run.
+#[derive(Clone, Copy)]
+pub(super) struct Case<'a> {
+    pub(super) plan: &'a Plan,
+    pub(super) scenario: &'a Scenario,
+}
+
 /// One build in its own directories: `work` holds the fixture, `home` and `tmp` start empty.
 pub(super) struct Side<'a> {
-    plan: &'a Plan,
-    scenario: &'a Scenario,
+    case: Case<'a>,
     binary: &'a Path,
     base: PathBuf,
     own: Vec<Rule>,
@@ -53,17 +59,12 @@ fn printed(path: &Path) -> String {
 }
 
 impl<'a> Side<'a> {
-    pub(super) fn made(
-        plan: &'a Plan,
-        scenario: &'a Scenario,
-        binary: &'a Path,
-        base: PathBuf,
-    ) -> Result<Self, String> {
+    pub(super) fn made(case: Case<'a>, binary: &'a Path, base: PathBuf) -> Result<Self, String> {
         for dir in ["work", "home", "tmp"] {
             let made = std::fs::create_dir_all(base.join(dir));
             made.map_err(|e| format!("cannot make {}: {e}", base.display()))?;
         }
-        if let Some(fixture) = &plan.fixture {
+        if let Some(fixture) = &case.plan.fixture {
             copied(fixture, &base.join("work"))?;
         }
         let resolved = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
@@ -72,8 +73,7 @@ impl<'a> Side<'a> {
             literal(printed(&base), DIR),
         ];
         Ok(Self {
-            plan,
-            scenario,
+            case,
             binary,
             base,
             own,
@@ -95,7 +95,7 @@ impl<'a> Side<'a> {
         for name in ["TMPDIR", "TEMP", "TMP"] {
             command.env(name, self.base.join("tmp"));
         }
-        command.envs(FIXED).envs(&self.scenario.env);
+        command.envs(FIXED).envs(&self.case.scenario.env);
         command
     }
 
@@ -103,7 +103,7 @@ impl<'a> Side<'a> {
     /// is an error, since nothing was compared.
     fn answer(&self, args: &[String], stdin: &str) -> Result<Answer, String> {
         let name = self.binary.to_string_lossy();
-        match fixed::run(&mut self.command(args), &name, stdin, self.plan.limit) {
+        match fixed::run(&mut self.command(args), &name, stdin, self.case.plan.limit) {
             Ok(out) if out.truncated => Err(format!(
                 "`{}` wrote more than chock keeps of one stream",
                 args.join(" ")
@@ -112,8 +112,8 @@ impl<'a> Side<'a> {
                 exit: out
                     .code
                     .map_or_else(|| "signal".to_string(), |code| code.to_string()),
-                stdout: self.plan.normal(&out.stdout, &self.own),
-                stderr: self.plan.normal(&out.stderr, &self.own),
+                stdout: self.case.plan.normal(&out.stdout, &self.own),
+                stderr: self.case.plan.normal(&out.stderr, &self.own),
             }),
             Err(stopped) if stopped.hung() => Ok(Answer {
                 exit: TIMEOUT.to_string(),
@@ -125,10 +125,11 @@ impl<'a> Side<'a> {
 
     pub(super) fn ran(&self) -> Result<Ran, String> {
         let mut ran = Ran::default();
-        for args in &self.scenario.steps {
-            ran.steps.push(self.answer(args, &self.scenario.stdin)?);
+        for args in &self.case.scenario.steps {
+            ran.steps
+                .push(self.answer(args, &self.case.scenario.stdin)?);
         }
-        for args in &self.plan.probes {
+        for args in &self.case.plan.probes {
             ran.probes.push(self.answer(args, "")?);
         }
         let work = self.base.join("work");

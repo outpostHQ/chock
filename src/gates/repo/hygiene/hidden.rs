@@ -12,18 +12,13 @@ const FLAG: char = '\u{1F3F4}';
 
 /// The first hidden character of each line, as a finding at that line.
 pub(super) fn found(path: &str, text: &str) -> Vec<Finding> {
-    (1..)
-        .zip(text.lines())
-        .filter_map(|(number, line)| {
-            let (column, what) = first(line)?;
-            let message = format!(
-                "holds {what} at column {column}, which no reader sees: delete it, or write it \
-                 as an escape"
-            );
-            let line = u32::try_from(number).unwrap_or(u32::MAX);
-            Some(Finding::at(path, &message).line(line).item(RULE))
-        })
-        .collect()
+    super::each_line(path, text, RULE, |line| {
+        let (column, what) = first(line)?;
+        Some(format!(
+            "holds {what} at column {column}, which no reader sees: delete it, or write it as \
+             an escape"
+        ))
+    })
 }
 
 /// The 1-based column, in characters, and the kind of the first hidden character in a line.
@@ -69,13 +64,7 @@ mod tests {
 
     /// Each finding as its line and what it names, up to the column.
     fn kinds(text: &str) -> Vec<String> {
-        found("README.md", text)
-            .iter()
-            .map(|finding| {
-                let named = finding.message.split(", which").next().unwrap_or_default();
-                format!("{}: {named}", finding.line.unwrap_or(0))
-            })
-            .collect()
+        crate::gates::testing::lines_said(&found("README.md", text), ", which")
     }
 
     #[test]

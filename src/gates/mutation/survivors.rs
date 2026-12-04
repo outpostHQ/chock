@@ -56,6 +56,21 @@ pub struct Survivor {
     pub what: String,
 }
 
+#[cfg(test)]
+impl Survivor {
+    /// A survivor of `operator` at `line` of src/a.rs, which `what` describes.
+    pub(super) fn in_a(operator: &str, line: u32, what: &str) -> Self {
+        let (operator, what) = (operator.to_string(), what.to_string());
+        let file = "src/a.rs".to_string();
+        Self {
+            operator,
+            file,
+            line,
+            what,
+        }
+    }
+}
+
 /// A span of a file from the workspace root: its first place and the place just past it, each a
 /// line and a column in characters, counted from 1.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -135,12 +150,7 @@ mod tests {
     use super::*;
 
     fn survivor(operator: &str, line: u32) -> Survivor {
-        Survivor {
-            operator: operator.to_string(),
-            file: "src/a.rs".to_string(),
-            line,
-            what: "does a thing".to_string(),
-        }
+        Survivor::in_a(operator, line, "does a thing")
     }
 
     #[test]

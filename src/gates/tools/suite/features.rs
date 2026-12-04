@@ -217,15 +217,12 @@ mod tests {
 
     #[test]
     fn each_package_is_named_and_a_run_of_some_may_find_no_test() {
-        let unread = || Err("read the members".to_string());
         let asked = words("--workspace --no-tests=fail --locked");
-        let two = ["a".to_string(), "b".to_string()];
+        let two = vec!["a".to_string(), "b".to_string()];
         let named = words("--package a --package b --no-tests=pass --locked");
-        assert_eq!(options(&asked, &two, unread), Ok(named));
-        assert_eq!(
-            options(&asked, &[], unread),
-            Ok(asked.clone()),
-            "the whole suite"
-        );
+        for (packages, want) in [(two, named), (Vec::new(), asked.clone())] {
+            let read = options(&asked, &packages, || Err("read the members".to_string()));
+            assert_eq!(read, Ok(want), "{packages:?}");
+        }
     }
 }

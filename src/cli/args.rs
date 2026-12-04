@@ -646,17 +646,25 @@ mod tests {
             two,
             "several packages"
         );
-        let alone = usage(
-            "`--package` and `--filter` narrow the `test` gate alone, so name `test` and no \
-             other gate",
-        );
-        assert_eq!(parse(&["run", "--filter=a"]), alone);
-        assert_eq!(parse(&["run", "test", "lint", "--package=a"]), alone);
-        let twice = parse(&["run", "test", "--filter=a", "--filter=b"]);
-        assert_eq!(twice, usage("`--filter` is given twice"));
-        let empty = usage("`--package` names nothing");
-        assert_eq!(parse(&["run", "test", "--package="]), empty);
-        assert_eq!(parse(&["run", "test", "--package"]), empty);
+        let alone = "`--package` and `--filter` narrow the `test` gate alone, so name `test` and \
+                     no other gate";
+        refused(&[
+            (&["run", "--filter=a"], alone),
+            (&["run", "test", "lint", "--package=a"], alone),
+            (
+                &["run", "test", "--filter=a", "--filter=b"],
+                "`--filter` is given twice",
+            ),
+            (&["run", "test", "--package="], "`--package` names nothing"),
+            (&["run", "test", "--package"], "`--package` names nothing"),
+        ]);
+    }
+
+    /// Asserts that each command line is refused with its usage line.
+    fn refused(cases: &[(&[&str], &str)]) {
+        for (argv, said) in cases {
+            assert_eq!(parse(argv), usage(said), "{argv:?}");
+        }
     }
 
     #[test]
@@ -673,12 +681,13 @@ mod tests {
         );
         assert_eq!(narrowed, expected);
         let alone =
-            usage("`--mutate` narrows the `mutest` gate alone, so name `mutest` and no other gate");
-        assert_eq!(parse(&["run", "--mutate=src/a.rs"]), alone);
-        assert_eq!(parse(&["run", "test", "--mutate=src/a.rs"]), alone);
-        let none = usage("`--mutate` names nothing");
-        assert_eq!(parse(&["run", "mutest", "--mutate=,"]), none);
-        assert_eq!(parse(&["run", "mutest", "--mutate="]), none);
+            "`--mutate` narrows the `mutest` gate alone, so name `mutest` and no other gate";
+        refused(&[
+            (&["run", "--mutate=src/a.rs"], alone),
+            (&["run", "test", "--mutate=src/a.rs"], alone),
+            (&["run", "mutest", "--mutate=,"], "`--mutate` names nothing"),
+            (&["run", "mutest", "--mutate="], "`--mutate` names nothing"),
+        ]);
     }
 
     #[test]

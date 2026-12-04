@@ -830,12 +830,10 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_path_used_past_its_seam_is_reported_as_the_file_is_written() {
         let dir = crate::testdir::make("edited-seams");
-        let seam = crate::project::config::Seam {
-            path: Some("iroh".to_string()),
-            only: vec!["src/net/**".to_string()],
-            why: "one module talks to the network".to_string(),
-            ..crate::project::config::Seam::default()
-        };
+        let seam: crate::project::config::Seam = serde_json::from_str(
+            r#"{"path":"iroh","only":["src/net/**"],"why":"one module talks to the network"}"#,
+        )
+        .unwrap();
         configured(&dir, &["seams"], |config| {
             config.seams = Some(vec![seam.clone()]);
         });
@@ -949,6 +947,12 @@ mod tests {
         );
     }
 
+    /// Sets the time `path` last changed, so a test need not wait for the clock.
+    fn stamp(path: &std::path::Path, at: std::time::SystemTime) {
+        let file = std::fs::File::options().write(true).open(path);
+        file.unwrap().set_modified(at).unwrap();
+    }
+
     /// A file changed at the very time of the wiring is no edit after it; one changed later is.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
@@ -961,15 +965,10 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        let set = |at: std::time::SystemTime| {
-            let file = std::fs::File::options()
-                .write(true)
-                .open(root.join("src/a.rs"));
-            file.unwrap().set_modified(at).unwrap();
-        };
-        set(wired);
+        let edited = root.join("src/a.rs");
+        stamp(&edited, wired);
         assert!(awaiting_edit(&root));
-        set(wired + std::time::Duration::from_secs(60));
+        stamp(&edited, wired + std::time::Duration::from_secs(60));
         assert!(!awaiting_edit(&root), "an edit came after the wiring");
         note_firing(&root);
         note_wiring(&root).unwrap();
@@ -994,12 +993,7 @@ mod tests {
         let path = dir.join(HEARTBEAT);
         let long_ago =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
+        stamp(&path, long_ago);
         assert!(since_firing(&dir).unwrap() > std::time::Duration::from_hours(1));
 
         note_firing(&dir);

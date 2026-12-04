@@ -187,10 +187,7 @@ mod tests {
         let tracked = || vec!["bin/run.sh".to_string(), "src/lib.rs".to_string()];
         let json = r#"{"comments":[{"file":"bin/run.sh","line":1,"level":"info","code":2086,"message":"Double quote."}]}"#;
         let asked = std::cell::RefCell::new(Vec::new());
-        let fake = |args: &[&str]| {
-            asked.borrow_mut().push(args.join(" "));
-            Ok(exec::Output::of(Some(1), json, ""))
-        };
+        let fake = crate::gates::testing::recorded(&asked, exec::Output::of(Some(1), json, ""));
         let found = checked(&root, tracked(), &fake).unwrap();
         let expected = Finding::at("bin/run.sh", "info: Double quote.")
             .item("SC2086")

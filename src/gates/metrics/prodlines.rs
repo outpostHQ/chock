@@ -207,6 +207,17 @@ pub fn is_test_gated(attrs: &[Attribute]) -> bool {
     attrs.iter().any(is_test_gate)
 }
 
+/// Walks into a module unless `gated` holds for its attributes, as it does for a test module's.
+pub(crate) fn visit_mod_unless<'ast, V: Visit<'ast> + ?Sized>(
+    visitor: &mut V,
+    node: &'ast ItemMod,
+    gated: &dyn Fn(&[Attribute]) -> bool,
+) {
+    if !gated(&node.attrs) {
+        syn::visit::visit_item_mod(visitor, node);
+    }
+}
+
 /// Whether a `cfg` turns its item on for tests: `#[cfg(test)]`, or `test` inside any `all`/`any`.
 pub(crate) fn is_test_gate(attr: &Attribute) -> bool {
     let Meta::List(list) = &attr.meta else {
@@ -576,7 +587,6 @@ pub(crate) fn under_any<D: AsRef<str>>(path: &str, dirs: impl IntoIterator<Item 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::report::Place;
     use crate::testdir::tree;
 
     #[test]
@@ -601,28 +611,18 @@ mod tests {
         count(src).unwrap_or_else(|e| panic!("{src:?} did not parse: {e}"))
     }
 
+    /// `tallied` counts every hit under its key, keeps the first as the line and every later one,
+    /// however many, as a place.
     #[test]
-    fn tallied_keeps_the_first_hit_as_the_line_and_the_rest_as_places() {
-        let read = vec![("a.rs".to_string(), vec![("x", 1u32), ("x", 2u32)])];
-        let (series, details) = tallied(read, "hit");
-        assert_eq!(series.get("a.rs#x"), Some(2));
-        let detail = details.get("a.rs#x").unwrap();
-        assert_eq!(detail.line, Some(1));
-        assert_eq!(detail.places, vec![Place::at("hit", "a.rs", 2)]);
-    }
-
-    #[test]
-    fn tallied_keeps_every_hit_past_the_first_as_a_place_however_many() {
-        let places = 21_u32;
-        let count = places + 1;
-        let hits: Vec<(&str, u32)> = (0..count).map(|line| ("x", line)).collect();
-        let read = vec![("a.rs".to_string(), hits)];
-        let (_, details) = tallied(read, "hit");
-        let detail = details.get("a.rs#x").unwrap();
-        let expected: Vec<Place> = (1..=places)
-            .map(|line| Place::at("hit", "a.rs", line))
-            .collect();
-        assert_eq!(detail.places, expected);
+    fn tallied_keeps_the_first_hit_as_the_line_and_every_later_one_as_a_place() {
+        for lines in [vec![1_u32, 2], (1..23).collect()] {
+            let hits: Vec<(&str, u32)> = lines.iter().map(|&line| ("x", line)).collect();
+            let (series, details) = tallied(vec![("a.rs".to_string(), hits)], "hit");
+            let count = u64::try_from(lines.len()).unwrap();
+            assert_eq!(series.get("a.rs#x"), Some(count), "{lines:?}");
+            let case = format!("{lines:?}");
+            crate::gates::testing::assert_hits(details.get("a.rs#x"), "a.rs", &lines, &case);
+        }
     }
 
     #[test]
@@ -674,6 +674,9 @@ mod tests {
         let parse = |src: &str| syn::parse_file(src).map(|_| ()).map_err(|e| e.to_string());
         let read = for_each_source(&crate::run::Ctx::at(&root), &parse).unwrap();
         assert_eq!(read, [("src/lib.rs".to_string(), ())]);
+        std::fs::write(root.join("src/broken.rs"), "fn f( {\n").unwrap();
+        let err = for_each_source(&crate::run::Ctx::at(&root), &parse).unwrap_err();
+        assert!(err.starts_with("src/broken.rs: "), "{err}");
     }
 
     #[test]

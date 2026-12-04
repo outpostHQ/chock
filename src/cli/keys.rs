@@ -66,7 +66,7 @@ pub(super) fn written(
             .filter(|gate| !super::record_one(gate, ctx, into, asked.keep));
         return Ok(failed.map(|gate| gate.name).collect());
     };
-    keys_written(chosen, ctx, into, keys)
+    keys_written(chosen, ctx, into, keys).map(|()| Vec::new())
 }
 
 /// The gates this command recorded whole, without `--lower` or `--keys`: their record is this
@@ -89,7 +89,7 @@ fn keys_written(
     ctx: &run::Ctx,
     into: &mut Baseline,
     keys: &[&str],
-) -> Result<Vec<&'static str>, ExitCode> {
+) -> Result<(), ExitCode> {
     let mut known = std::collections::BTreeSet::new();
     let mut refused = Vec::new();
     for gate in chosen {
@@ -126,7 +126,7 @@ fn keys_written(
         )));
     }
     if refused.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     eprintln!("chock: `--keys` never raises a key, so it wrote nothing; these went up:");
     for it in &refused {
@@ -259,7 +259,7 @@ mod tests {
         was.set("A.lean#sorry", 1);
         held.record(gate.name, unit_of(gate), was);
         let wrote = keys_written(&[gate], &ctx, &mut held, &["B.lean#sorry", "A.lean#sorry"]);
-        assert_eq!(wrote, Ok(Vec::new()));
+        assert_eq!(wrote, Ok(()));
         let now = [("B.lean#sorry".to_string(), 1)];
         assert_eq!(held.gate(gate.name).0.into_iter().collect::<Vec<_>>(), now);
         let unknown = keys_written(&[gate], &ctx, &mut held, &["C.lean#sorry"]);

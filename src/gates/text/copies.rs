@@ -107,7 +107,7 @@ mod tests {
         let read = measured_tree("gate-copies", &files);
         let counts = crate::testdir::rows(&read.series);
         assert_eq!(counts, [("src/a.rs", 4), ("src/b.rs", 8)]);
-        let detail = read.details.get("src/b.rs").unwrap();
+        let detail = crate::gates::testing::detail(&read, "src/b.rs", 8);
         assert_eq!(detail.line, Some(2));
         assert_eq!(detail.fix.as_deref(), Some(FIX));
         let places: Vec<String> = detail.places.iter().map(said).collect();

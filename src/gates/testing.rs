@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use crate::exec;
-use crate::run::report::Finding;
-use crate::run::{Ctx, Inspection};
+use crate::run::report::{Detail, Finding, Grade, Place};
+use crate::run::{Ctx, Inspection, Measurement};
 
 /// The manifest of a one-package crate that is its own workspace, so cargo never climbs to chock's.
 pub(crate) const FIXTURE: &str =
@@ -50,11 +50,103 @@ pub(crate) fn said(code: i32, stdout: &str, stderr: &str) -> exec::Output {
     exec::Output::of(Some(code), stdout, stderr)
 }
 
+/// The detail a measurement gives for `key`, once its count there is checked to be `count`.
+#[track_caller]
+pub(crate) fn detail(read: &Measurement, key: &str, count: u64) -> Detail {
+    assert_eq!(read.series.get(key), Some(count), "{key}");
+    read.details.get(key).cloned().unwrap_or_default()
+}
+
+/// Checks that a detail keeps the first of `lines` as its line and each later one as a place in `file`.
+#[track_caller]
+pub(crate) fn assert_hits(detail: Option<&Detail>, file: &str, lines: &[u32], case: &str) {
+    let detail = detail.cloned().unwrap_or_default();
+    let places: Vec<Place> = (lines.iter().skip(1))
+        .map(|&line| Place::at("hit", file, line))
+        .collect();
+    assert_eq!(detail.line, lines.first().copied(), "{case}");
+    assert_eq!(detail.places, places, "{case}");
+}
+
+/// A candidate finding as `file:line item: message; places`, once it is checked to be one.
+#[track_caller]
+pub(crate) fn candidate(finding: &Finding) -> String {
+    assert_eq!(finding.grade, Grade::Candidate);
+    let places: Vec<String> = finding.places.iter().map(Place::render).collect();
+    let (line, item) = (finding.line.unwrap_or_default(), finding.item.as_deref());
+    let item = item.unwrap_or_default();
+    format!(
+        "{}:{line} {item}: {}; {}",
+        finding.file,
+        finding.message,
+        places.join(", ")
+    )
+}
+
 /// The debt an inspection found, each finding rendered, where nothing blocks.
 pub(crate) fn debt(inspected: Result<Inspection, String>) -> Vec<String> {
     let inspection = inspected.unwrap();
     assert_eq!(Finding::rendered(&inspection.blockers), [""; 0]);
     Finding::rendered(&inspection.debt)
+}
+
+/// What `inspect` finds in a scratch tree `name` of `files`; it must run.
+pub(crate) fn inspected(
+    name: &str,
+    inspect: fn(&Ctx) -> Result<Inspection, String>,
+    files: Files<'_>,
+) -> Inspection {
+    inspect(&crate::testdir::Held::tree(name, files)).unwrap()
+}
+
+/// Asserts that `inspect` finds nothing in a scratch tree of each of `trees`.
+pub(crate) fn each_clean(
+    name: &str,
+    inspect: fn(&Ctx) -> Result<Inspection, String>,
+    trees: &[Files<'_>],
+) {
+    for files in trees {
+        let found = inspected(name, inspect, files);
+        assert_eq!(found, Inspection::default(), "{files:?}");
+    }
+}
+
+/// Asserts that the first of `found` is at `file` and names `item`.
+pub(crate) fn first_at(found: &[Finding], file: &str, item: &str) {
+    let first = found.first().unwrap();
+    assert_eq!(
+        (first.file.as_str(), first.item.as_deref()),
+        (file, Some(item))
+    );
+}
+
+/// Asserts that `read` refuses what a tool printed past what chock keeps.
+pub(crate) fn refuses_cut_off<T: std::fmt::Debug>(
+    stdout: &str,
+    read: impl FnOnce(&exec::Output) -> Result<T, String>,
+) {
+    let err = read(&ran(stdout, Some(1)).cut_off()).unwrap_err();
+    assert!(err.contains("more than chock keeps"), "{err}");
+}
+
+/// A tool that answers each call with `answer`, and writes the words of each call into `calls`.
+pub(crate) fn recorded(
+    calls: &std::cell::RefCell<Vec<String>>,
+    answer: exec::Output,
+) -> impl Fn(&[&str]) -> Result<exec::Output, String> + '_ {
+    move |args: &[&str]| {
+        calls.borrow_mut().push(args.join(" "));
+        Ok(answer.clone())
+    }
+}
+
+/// Each finding as its line and the part of its message before `cut`.
+pub(crate) fn lines_said(found: &[Finding], cut: &str) -> Vec<String> {
+    let said = |finding: &Finding| {
+        let before = finding.message.split(cut).next().unwrap_or_default();
+        format!("{}: {before}", finding.line.unwrap_or_default())
+    };
+    found.iter().map(said).collect()
 }
 
 /// Why `inspect` stops once `file` of the tree no longer reads as text.

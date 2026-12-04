@@ -298,8 +298,11 @@ fn idle(rows: Vec<Row>, pins: &[Pin], enabled: &dyn Fn(&str) -> bool) -> Vec<Row
 #[must_use]
 pub fn unpinned_in(config: &Held, pins: &[Pin], downloads: &[Download]) -> Vec<Row> {
     match config {
-        Ok(Some(config)) => unpinned(&|gate| config.is_on(gate), pins, downloads),
-        Ok(None) => Vec::new(),
+        Ok(config) => unpinned(
+            &|gate| config.iter().any(|held| held.is_on(gate)),
+            pins,
+            downloads,
+        ),
         Err(why) => vec![Row {
             command: crate::project::config::FILE.to_string(),
             status: Status::unreadable(format!("cannot tell which gates need a pin: {why}")),
@@ -916,6 +919,10 @@ mod tests {
         Ok(crate::exec::Output::of(Some(0), text, ""))
     }
 
+    fn commands(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|row| row.command.as_str()).collect()
+    }
+
     fn declared(command: Option<&str>) -> crate::project::vcs::GitHook {
         crate::project::vcs::GitHook {
             name: "chock-pre-commit".to_string(),
@@ -967,8 +974,10 @@ mod tests {
     fn a_gate_that_keeps_a_verdict_needs_a_pin_for_each_tool_no_toolchain_ships() {
         let on = |gate: &str| matches!(gate, "miri" | "crap" | "bsize" | "coverage");
         let rows = unpinned(&on, &[], &[]);
-        let named: Vec<&str> = rows.iter().map(|row| row.command.as_str()).collect();
-        assert_eq!(named, ["cargo-bsize", "cargo-crap", "cargo-nextest"]);
+        assert_eq!(
+            commands(&rows),
+            ["cargo-bsize", "cargo-crap", "cargo-nextest"]
+        );
     }
 
     /// A manual gate is the project's choice, so its row passes; naming it keeps it in sight.
@@ -981,8 +990,7 @@ mod tests {
         config.place("bsize", Stage::Push, Placed::From(Stage::Manual));
         config.place("typos", Stage::Commit, Placed::At(vec![Stage::Commit]));
         let rows = manual_in(&Ok(Some(config)));
-        let named: Vec<&str> = rows.iter().map(|row| row.command.as_str()).collect();
-        assert_eq!(named, ["binsize"]);
+        assert_eq!(commands(&rows), ["binsize"]);
         assert!(!rows.first().unwrap().is_failure());
         assert_eq!(manual_in(&Ok(None)), Vec::new());
     }
@@ -1222,24 +1230,26 @@ mod tests {
     #[test]
     fn a_toolchain_pin_matches_its_date_and_not_an_unrelated_installed_nightly() {
         let pins = crate::setup::pins::additional("MUTEST_NIGHTLY=nightly-2026-09-26").unwrap();
-        let good = additional(
-            &pins,
-            &listing("nightly-2026-09-26-x86_64-unknown-linux-gnu (default)\n"),
-        );
-        assert_eq!(
-            good.first().unwrap().status,
-            Status::available("pinned toolchain nightly-2026-09-26 is installed".to_string())
-        );
-        assert_eq!(verdict(&good), Verdict::Pass);
-        for text in [
-            "nightly-2026-09-25-x86_64-unknown-linux-gnu\n",
-            "no installed toolchains\n",
+        let fetch = "rustup toolchain install nightly-2026-09-26";
+        for (text, want, said) in [
+            (
+                "nightly-2026-09-26-x86_64-unknown-linux-gnu (default)\n",
+                Verdict::Pass,
+                "pinned toolchain nightly-2026-09-26 is installed",
+            ),
+            (
+                "nightly-2026-09-25-x86_64-unknown-linux-gnu\n",
+                Verdict::Tripped,
+                fetch,
+            ),
+            ("no installed toolchains\n", Verdict::Tripped, fetch),
         ] {
-            let missing = additional(&pins, &listing(text));
-            assert_eq!(verdict(&missing), Verdict::Tripped);
-            assert!(
-                describe(&missing.first().unwrap().status)
-                    .contains("rustup toolchain install nightly-2026-09-26")
+            let rows = additional(&pins, &listing(text));
+            let first = describe(&rows.first().unwrap().status);
+            assert_eq!(
+                (verdict(&rows), first.contains(said)),
+                (want, true),
+                "{text}: {first}"
             );
         }
     }
@@ -1746,10 +1756,7 @@ mod tests {
     fn rows_follow_the_order_the_pin_file_wrote() {
         let pins = [pin("b", "1.0.0"), pin("a", "1.0.0"), pin("c", "1.0.0")];
         let rows = check(&pins, &|_| Some("1.0.0".to_string()));
-        assert_eq!(
-            rows.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(),
-            ["b", "a", "c"]
-        );
+        assert_eq!(commands(&rows), ["b", "a", "c"]);
     }
 
     /// Only a match, or a tool nobody can fetch, passes. A green report names the file it matched

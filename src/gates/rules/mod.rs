@@ -263,10 +263,11 @@ macro_rules! visit_each {
             |$me, $node, $walk| $body
         );
     };
-    ([$($visit:ident($kind:ident)),+ $(,)?], |$me:ident, $node:ident, $walk:pat_param| $body:expr $(,)?) => {
+    ([$($visit:ident($kind:ident) $(as $with:pat_param = $arg:expr)?),+ $(,)?], |$me:ident, $node:ident, $walk:pat_param| $body:expr $(,)?) => {
         $(
             fn $visit(&mut self, $node: &'ast syn::$kind) {
                 let ($me, $walk) = (self, syn::visit::$visit::<Self>);
+                $(let $with = $arg;)?
                 $body
             }
         )+

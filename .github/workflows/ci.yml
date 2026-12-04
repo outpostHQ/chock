@@ -212,6 +212,15 @@ jobs:
         shell: pwsh
         run: Get-CimInstance Win32_Process | Format-Table ProcessId, ParentProcessId, Name, CommandLine -Wrap | Out-String -Width 300
 
+      # A gate's report names the file that holds a failed test's output; the log does not.
+      - name: Keep the gates' own output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-output-${{ matrix.system }}
+          path: target/test-scratch/chock/*.txt
+          if-no-files-found: ignore
+
   # `miri` and `mutest` take most of a run, so their jobs run beside the one above, not after it.
   # The crate's files split 4 ways per OS, each part on its own runner, as Miri's suite is.
   mutest:

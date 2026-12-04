@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use syn::visit::Visit;
 
-use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust, under_any};
+use crate::gates::metrics::prodlines::{
+    for_each_source, is_test_gated, keyed, parse_rust, under_any, visit_mod_unless,
+};
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
@@ -57,6 +59,7 @@ fn sites(src: &str) -> Result<BTreeMap<&'static str, u64>, String> {
         sites: BTreeMap::new(),
     };
     count.visit_file(&file);
+    count.sites.retain(|_, sites| *sites > 0);
     Ok(count.sites)
 }
 
@@ -66,52 +69,32 @@ struct Count {
 }
 
 impl Count {
-    fn note(&mut self, shape: &'static str) {
+    /// Counts a site of `shape` where `found` holds, then walks into the node.
+    fn note<'a, N>(&mut self, site: (&'static str, bool), node: &'a N, walk: fn(&mut Self, &'a N)) {
+        let (shape, found) = site;
         let count = self.sites.entry(shape).or_default();
-        *count = count.saturating_add(1);
+        *count = count.saturating_add(u64::from(found));
+        walk(self, node);
     }
 }
 
 impl<'ast> Visit<'ast> for Count {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if crate::gates::metrics::prodlines::is_test_gated(&node.attrs) {
-            return;
-        }
-        syn::visit::visit_item_mod(self, node);
+        visit_mod_unless(self, node, &is_test_gated);
     }
 
-    fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
-        self.note("block");
-        syn::visit::visit_expr_unsafe(self, node);
-    }
-
-    fn visit_signature(&mut self, node: &'ast syn::Signature) {
-        if matches!(node.safety, syn::Safety::Unsafe(_)) {
-            self.note("fn");
-        }
-        syn::visit::visit_signature(self, node);
-    }
-
-    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        if node.unsafety.is_some() {
-            self.note("trait");
-        }
-        syn::visit::visit_item_trait(self, node);
-    }
-
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if node.unsafety.is_some() {
-            self.note("impl");
-        }
-        syn::visit::visit_item_impl(self, node);
-    }
-
-    fn visit_item_foreign_mod(&mut self, node: &'ast syn::ItemForeignMod) {
-        if node.unsafety.is_none() {
-            self.note("extern");
-        }
-        syn::visit::visit_item_foreign_mod(self, node);
-    }
+    crate::gates::rules::visit_each!(
+        [
+            visit_expr_unsafe(ExprUnsafe) as site = ("block", true),
+            visit_signature(Signature) as site =
+                ("fn", matches!(node.safety, syn::Safety::Unsafe(_))),
+            visit_item_trait(ItemTrait) as site = ("trait", node.unsafety.is_some()),
+            visit_item_impl(ItemImpl) as site = ("impl", node.unsafety.is_some()),
+            // An `extern` block not marked `unsafe` is unsafe all the same.
+            visit_item_foreign_mod(ItemForeignMod) as site = ("extern", node.unsafety.is_none()),
+        ],
+        |me, node, walk| me.note(site, node, walk)
+    );
 }
 
 #[cfg(test)]

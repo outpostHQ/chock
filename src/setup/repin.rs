@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::project;
-use crate::setup::init::{Error, Written, held_or_empty, install_file, unwritable};
+use crate::setup::init::{Error, Written, held_or_empty, install_file, save};
 use crate::setup::pins;
 
 /// What `init --local` did to the pin file.
@@ -46,7 +46,7 @@ pub(super) fn install_pins(root: &Path, ours: &str) -> Result<Pinned, Error> {
     if moved.text == held {
         return Ok(Pinned::File(Written::Unchanged(project::PIN_FILE.into())));
     }
-    crate::project::document::write(&path, &moved.text).map_err(|e| unwritable(&path, &e))?;
+    save(&path, &moved.text)?;
     Ok(Pinned::Updated(moved.changes))
 }
 
@@ -58,13 +58,18 @@ mod tests {
 
     const OURS: &str = include_str!("../../tool-versions.env");
 
+    /// What `install_pins` makes of a pin file in `dir` that holds `held`.
+    fn repinned(dir: &Path, held: &str) -> Pinned {
+        fs::write(dir.join(project::PIN_FILE), held).unwrap();
+        install_pins(dir, OURS).unwrap()
+    }
+
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn chocks_own_pin_file_is_left_as_it_is_with_no_copy_beside_it() {
         let dir = crate::testdir::make("init-repin-own");
-        fs::write(dir.join(project::PIN_FILE), OURS).unwrap();
         let unchanged = Pinned::File(Written::Unchanged(project::PIN_FILE.into()));
-        assert_eq!(install_pins(&dir, OURS).unwrap(), unchanged);
+        assert_eq!(repinned(&dir, OURS), unchanged);
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -75,14 +80,9 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_pin_file_an_older_chock_wrote_takes_this_chocks_pins_and_drops_its_chock_pin() {
+        let held = "CARGO_SORT_VERSION=0.1.0\nOWN_REV=abc\nCHOCK_VERSION=0.0.1\n";
         let dir = crate::testdir::make("init-repin");
-        let path = dir.join(project::PIN_FILE);
-        fs::write(
-            &path,
-            "CARGO_SORT_VERSION=0.1.0\nOWN_REV=abc\nCHOCK_VERSION=0.0.1\n",
-        )
-        .unwrap();
-        let said = install_pins(&dir, OURS).unwrap().to_string();
+        let said = repinned(&dir, held).to_string();
         assert!(
             said.starts_with("  updated   tool-versions.env to this chock's pins"),
             "{said}"
@@ -94,7 +94,7 @@ mod tests {
             )),
             "{said}"
         );
-        let text = fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(dir.join(project::PIN_FILE)).unwrap();
         let sort = OURS
             .lines()
             .find(|line| line.starts_with("CARGO_SORT_VERSION="))
@@ -120,13 +120,9 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_pin_file_sharing_no_pin_with_chocks_gets_a_copy_beside_it() {
         let dir = crate::testdir::make("init-repin-kept");
-        fs::write(dir.join(project::PIN_FILE), "OWN_VERSION=1\n").unwrap();
-        assert_eq!(
-            install_pins(&dir, OURS).unwrap(),
-            Pinned::File(Written::Conflict {
-                name: project::PIN_FILE.into(),
-                kept: format!("{}.chock", project::PIN_FILE)
-            })
-        );
+        let kept = format!("{}.chock", project::PIN_FILE);
+        let name = project::PIN_FILE.into();
+        let conflict = Pinned::File(Written::Conflict { name, kept });
+        assert_eq!(repinned(&dir, "OWN_VERSION=1\n"), conflict);
     }
 }

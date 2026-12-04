@@ -14,21 +14,16 @@ pub(super) const LINK: &str = "git_link";
 /// Each `.gitmodules` line with a control character, which git can drop so a path names another
 /// place (CVE-2025-48384), or a value that begins with `-`, an option to git (CVE-2017-1000117).
 pub(super) fn modules(path: &str, text: &str) -> Vec<Finding> {
-    // `lines` takes off the one carriage return of each Windows line end.
-    (1..)
-        .zip(text.lines())
-        .filter_map(|(number, line)| {
-            let fault = if line.chars().any(|c| c.is_control() && c != '\t') {
-                "holds a control character, which git can drop and so read another path: delete it"
-            } else if value(line).is_some_and(|value| value.starts_with('-')) {
-                "holds a value that begins with `-`, which git reads as an option: rename it"
-            } else {
-                return None;
-            };
-            let line = u32::try_from(number).unwrap_or(u32::MAX);
-            Some(Finding::at(path, fault).line(line).item(MODULES))
-        })
-        .collect()
+    super::each_line(path, text, MODULES, |line| {
+        let fault = if line.chars().any(|c| c.is_control() && c != '\t') {
+            "holds a control character, which git can drop and so read another path: delete it"
+        } else if value(line).is_some_and(|value| value.starts_with('-')) {
+            "holds a value that begins with `-`, which git reads as an option: rename it"
+        } else {
+            return None;
+        };
+        Some(fault.to_string())
+    })
 }
 
 /// The value of a `key = value` line, without its opening quote.

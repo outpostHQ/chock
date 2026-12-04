@@ -172,7 +172,7 @@ fn listed(title: &str, sign: char, counts: &TokenCounts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::repo;
+    use crate::testdir::{put, repo};
 
     /// What git says of a revision that does not exist: in a comparison, and in a read of a file.
     const UNCOMPARED: &str = "git could not compare with `no-such-rev`";
@@ -331,9 +331,14 @@ Tokens were lost — this is not a pure move.
             ("src/c.rs", "fn c() -> u8 { 1 }\n"),
         ];
         let root = repo("sweep-reads", &files);
-        std::fs::write(root.join("src/a.rs"), "// why\nfn a() -> u8 { 1 }\n").unwrap();
-        std::fs::write(root.join("src/b.rs"), "fn b() -> u8 { 2 }\n").unwrap();
-        std::fs::write(root.join("src/new.rs"), "fn n() {}\n").unwrap();
+        put(
+            &root,
+            &[
+                ("src/a.rs", "// why\nfn a() -> u8 { 1 }\n"),
+                ("src/b.rs", "fn b() -> u8 { 2 }\n"),
+                ("src/new.rs", "fn n() {}\n"),
+            ],
+        );
         let (report, tripped) = sweep(&root, "HEAD", &[]).unwrap();
         let expected = "  clean      src/a.rs
   CODE       src/b.rs

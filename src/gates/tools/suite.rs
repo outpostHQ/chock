@@ -734,11 +734,11 @@ mod tests {
             ..Scope::default()
         };
         let read = || {
-            serde_json::from_str(
+            Ok(serde_json::from_str(
                 r#"{"packages":[{"id":"a","name":"a","features":{"x":[]}},
                    {"id":"b","name":"b","features":{"y":[]}}]}"#,
             )
-            .map_err(|e: serde_json::Error| e.to_string())
+            .unwrap())
         };
         let kept = argv("cargo nextest run --package a --features a/x -- --exact");
         assert_eq!(narrowed(&asked, &one, read), Ok(kept));

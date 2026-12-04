@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use crate::gates;
 use crate::project;
 use crate::project::config::Config;
+use crate::project::document::Refused;
 use crate::run::baseline::{Baseline, Keep};
 use crate::run::report::plural;
 use crate::run::{self, Ctx, Group, Kind, Pace};
@@ -56,19 +57,9 @@ pub enum Error {
     /// No `Cargo.toml` here or in a parent directory.
     NotARustProject,
     /// A file that exists but cannot be read.
-    Unreadable {
-        /// The file.
-        path: String,
-        /// What the system said.
-        reason: String,
-    },
+    Unreadable(Refused),
     /// A file or directory that cannot be written.
-    Unwritable {
-        /// The file or directory.
-        path: String,
-        /// What the system said.
-        reason: String,
-    },
+    Unwritable(Refused),
     /// The tools that did not install.
     NotInstalled(Vec<String>),
 }
@@ -83,8 +74,10 @@ impl fmt::Display for Error {
                     "no Cargo.toml here or in any parent — chock installs into a Rust project"
                 )
             }
-            Self::Unreadable { path, reason } => write!(f, "cannot read {path}: {reason}"),
-            Self::Unwritable { path, reason } => write!(f, "cannot write {path}: {reason}"),
+            Self::Unreadable(Refused { path, reason }) => write!(f, "cannot read {path}: {reason}"),
+            Self::Unwritable(Refused { path, reason }) => {
+                write!(f, "cannot write {path}: {reason}")
+            }
             Self::NotInstalled(crates) => {
                 write!(f, "could not install: {}", crates.join(", "))
             }
@@ -270,10 +263,12 @@ impl fmt::Display for Written {
 }
 
 pub(crate) fn unwritable(path: &Path, e: &std::io::Error) -> Error {
-    Error::Unwritable {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    }
+    Error::Unwritable(Refused::of(path, e))
+}
+
+/// Writes `text` to `path`, or says which file could not be written.
+pub(crate) fn save(path: &Path, text: &str) -> Result<(), Error> {
+    crate::project::document::write(path, text).map_err(|e| unwritable(path, &e))
 }
 
 /// The text of a file chock is about to add to, or empty where there is no file. Any other read
@@ -287,10 +282,7 @@ fn read_if_there(path: &Path) -> Result<Option<String>, Error> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Unreadable {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        }),
+        Err(e) => Err(Error::Unreadable(Refused::of(path, &e))),
     }
 }
 
@@ -318,7 +310,7 @@ pub(crate) fn install_file(root: &Path, name: &str, content: &str) -> Result<Wri
             first
         } else {
             let free = free_name(&first);
-            crate::project::document::write(&free, content).map_err(|e| unwritable(&free, &e))?;
+            save(&free, content)?;
             free
         };
         let kept_name = kept
@@ -334,7 +326,7 @@ pub(crate) fn install_file(root: &Path, name: &str, content: &str) -> Result<Wri
     // A path joined under the root always has a parent.
     let parent = dst.parent().unwrap_or(root);
     fs::create_dir_all(parent).map_err(|e| unwritable(parent, &e))?;
-    crate::project::document::write(&dst, content).map_err(|e| unwritable(&dst, &e))?;
+    save(&dst, content)?;
     Ok(Written::Created(name.to_string()))
 }
 
@@ -588,8 +580,7 @@ nothing. `chock enable GATE` switches one on, and `chock run` says where the tre
 /// would switch off gates somebody turned on, so it only gains the gates `wiring` asks for.
 fn keep_the_choices_already_made(path: &Path, measured: &Config) -> Result<String, Error> {
     let Ok(text) = fs::read_to_string(path) else {
-        crate::project::document::write(path, &crate::project::document::render(measured))
-            .map_err(|e| unwritable(path, &e))?;
+        save(path, &crate::project::document::render(measured))?;
         return Ok(format!("  created   {}\n", crate::project::config::FILE));
     };
     let Ok(held) = crate::project::document::parse::<Config>(&text, &path.display().to_string())
@@ -676,7 +667,7 @@ fn ignore_files(root: &Path) -> Vec<&'static str> {
 fn add_ignores_to(path: &Path) -> Result<usize, Error> {
     let (text, added) = with_ignores(held_or_empty(path)?);
     if added > 0 {
-        crate::project::document::write(path, &text).map_err(|e| unwritable(path, &e))?;
+        save(path, &text)?;
     }
     Ok(added)
 }
@@ -1155,7 +1146,7 @@ mod tests {
         let inside = format!("{}/README", project::PIN_FILE);
         let blocked = crate::testdir::tree("init-global-pins-unreadable", &[(&inside, "")]);
         let read = pins_for(Some(&blocked));
-        assert!(matches!(read, Err(Error::Unreadable { .. })), "{read:?}");
+        assert!(matches!(read, Err(Error::Unreadable(_))), "{read:?}");
     }
 
     /// Writing under `data/` once collided with a project's own file of the same name, and a
@@ -1446,18 +1437,18 @@ mod tests {
                 "no Cargo.toml here or in any parent — chock installs into a Rust project",
             ),
             (
-                Error::Unreadable {
+                Error::Unreadable(Refused {
                     path: path(),
                     reason: "no such file".into(),
-                }
+                })
                 .to_string(),
                 "cannot read a/b: no such file",
             ),
             (
-                Error::Unwritable {
+                Error::Unwritable(Refused {
                     path: path(),
                     reason: "read-only".into(),
-                }
+                })
                 .to_string(),
                 "cannot write a/b: read-only",
             ),
@@ -1550,9 +1541,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_is_the_projects_content_and_is_never_written_through() {
-        let dir = crate::testdir::make("init-symlink");
-        let outside = dir.join("outside-the-project");
-        std::os::unix::fs::symlink(&outside, dir.join("deny.toml")).unwrap();
+        let dir = crate::testdir::linked("init-symlink", &[], &[("outside", "deny.toml")]);
+        let outside = dir.join("outside");
         lands_beside(&dir, "ours\n", "deny.toml.chock");
         assert!(
             !outside.exists(),

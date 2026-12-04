@@ -171,25 +171,6 @@ pub(super) fn filter(files: &[String]) -> String {
     format!("--filter-mutations={}", each.join(","))
 }
 
-/// The record for each file outside `files`, and what this run measured inside them.
-pub(super) fn within(measured: Measurement, was: &Series, files: &[String]) -> Measurement {
-    let mut series = Series::new();
-    series.0.extend(
-        was.0
-            .iter()
-            .filter(|(key, _)| {
-                // The file in a `file#operator` key.
-                let named = key.rsplit_once('#').map_or(key.as_str(), |(file, _)| file);
-                !files.iter().any(|file| file == named)
-            })
-            .map(|(key, count)| (key.clone(), *count)),
-    );
-    series.0.extend(measured.series.0);
-    let mut findings = measured.findings;
-    findings.push(note(files.len()));
-    Measurement::of(series, findings)
-}
-
 /// The record as it stands, for a change that touched no Rust source.
 pub(super) fn unchanged(was: Series) -> Measurement {
     Measurement::of(was, vec![note(0)])
@@ -204,7 +185,24 @@ pub(super) fn widened(
     whole: impl FnOnce() -> Result<Measurement, String>,
 ) -> Result<Measurement, String> {
     match only {
-        Some(measured) => Ok(within(measured, was, files)),
+        // The record for each file outside `files`, and what this run measured inside them.
+        Some(measured) => {
+            let mut series = Series::new();
+            series.0.extend(
+                was.0
+                    .iter()
+                    .filter(|(key, _)| {
+                        // The file in a `file#operator` key.
+                        let named = key.rsplit_once('#').map_or(key.as_str(), |(file, _)| file);
+                        !files.iter().any(|file| file == named)
+                    })
+                    .map(|(key, count)| (key.clone(), *count)),
+            );
+            series.0.extend(measured.series.0);
+            let mut findings = measured.findings;
+            findings.push(note(files.len()));
+            Ok(Measurement::of(series, findings))
+        }
         None => whole().map(|mut measured| {
             measured.findings.push(widening(files.len()));
             measured
@@ -229,6 +227,23 @@ fn widening(files: usize) -> Finding {
 /// A note on what a local run mutated.
 fn local(text: &str) -> Finding {
     Finding::at("", text).item("local run")
+}
+
+/// A context at `root` whose mutest record is `was`, if any, where `changed` moved.
+#[cfg(test)]
+pub(super) fn changed_at(
+    root: std::path::PathBuf,
+    was: Option<Series>,
+    changed: Vec<String>,
+) -> Ctx {
+    let mut baseline = crate::run::baseline::Baseline::empty("0.1.0");
+    if let Some(was) = was {
+        baseline.set(crate::gates::tools::MUTEST.name, was);
+    }
+    Ctx {
+        changed: std::sync::Arc::new(std::sync::OnceLock::from(Ok(changed))),
+        ..Ctx::for_root(root, baseline)
+    }
 }
 
 #[cfg(test)]
@@ -352,16 +367,12 @@ mod tests {
     #[test]
     fn ci_a_whole_run_or_a_missing_record_each_mutate_the_whole_crate() {
         let ctx = |in_ci: bool, whole: bool, recorded: bool| {
-            let mut baseline = crate::run::baseline::Baseline::empty("0.1.0");
-            if recorded {
-                let was = Series::of(&[("src/a.rs#eq_op_invert", 1)]);
-                baseline.set(crate::gates::tools::MUTEST.name, was);
-            }
+            let was = recorded.then(|| Series::of(&[("src/a.rs#eq_op_invert", 1)]));
+            let root = std::path::PathBuf::from(".");
             Ctx {
-                changed: std::sync::Arc::new(std::sync::OnceLock::from(Ok(paths(&["src/a.rs"])))),
                 ci: in_ci,
                 whole,
-                ..Ctx::for_root(std::path::PathBuf::from("."), baseline)
+                ..changed_at(root, was, paths(&["src/a.rs"]))
             }
         };
         assert_eq!(of(&ctx(false, false, true)), Ok(Some(paths(&["src/a.rs"]))));
@@ -399,13 +410,8 @@ mod tests {
                 ("README.md", ""),
             ],
         );
-        let mut baseline = crate::run::baseline::Baseline::empty("0.1.0");
-        baseline.set(crate::gates::tools::MUTEST.name, Series::of(&[]));
         let changed = paths(&["src/generated.rs", "src/lib.rs"]);
-        let mut ctx = Ctx {
-            changed: std::sync::Arc::new(std::sync::OnceLock::from(Ok(changed))),
-            ..Ctx::for_root(root.to_path_buf(), baseline)
-        };
+        let mut ctx = changed_at(root.to_path_buf(), Some(Series::of(&[])), changed);
         assert_eq!(whole(&ctx), Ok(None));
         assert_eq!(
             of(&ctx),
@@ -445,36 +451,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_files_mutated_take_the_new_counts_and_the_rest_keep_the_record() {
-        let was = Series::of(&[
-            ("src/a.rs#eq_op_invert", 2),
-            ("src/b.rs#bool_expr_negate", 1),
-        ]);
-        let measured = Measurement::of(Series::of(&[("src/b.rs#eq_op_invert", 1)]), Vec::new());
-        let merged = within(measured, &was, &paths(&["src/b.rs"]));
-        assert_eq!(
-            merged.series,
-            Series::of(&[("src/a.rs#eq_op_invert", 2), ("src/b.rs#eq_op_invert", 1)])
-        );
-        assert_eq!(merged.findings, [note(1)]);
-        assert_eq!(unchanged(was.clone()).series, was);
-    }
-
+    /// The files mutated alone take the new counts and the rest keep the record; files that
+    /// cannot be judged alone give way to the whole crate.
     #[test]
     fn files_that_cannot_be_judged_alone_give_way_to_the_whole_crate() {
-        let was = Series::of(&[("src/a.rs#eq_op_invert", 2)]);
+        let kept = ("src/a.rs#eq_op_invert", 2);
+        let was = Series::of(&[kept]);
         let files = paths(&["src/b.rs", "src/c.rs"]);
         let measuring = |key: &str| Measurement::of(Series::of(&[(key, 1)]), Vec::new());
-        let unasked = || Err("the whole crate was not asked for".to_string());
-        let only = Some(measuring("src/b.rs#eq_op_invert"));
-        let alone = widened(only, &was, &files, unasked).unwrap();
-        assert_eq!(
-            alone.series,
-            Series::of(&[("src/a.rs#eq_op_invert", 2), ("src/b.rs#eq_op_invert", 1)])
-        );
-        assert_eq!(alone.findings, [note(2)]);
         let all = || Ok(measuring("src/z.rs#eq_op_invert"));
+        let negated = Series::of(&[kept, ("src/b.rs#bool_expr_negate", 1)]);
+        let cases = [
+            (&negated, paths(&["src/b.rs"]), 1),
+            (&was, files.clone(), 2),
+        ];
+        for (record, mutated, count) in cases {
+            let only = Some(measuring("src/b.rs#eq_op_invert"));
+            let alone = widened(only, record, &mutated, all).unwrap();
+            let merged = Series::of(&[kept, ("src/b.rs#eq_op_invert", 1)]);
+            assert_eq!(alone.series, merged, "{mutated:?}");
+            assert_eq!(alone.findings, [note(count)], "{mutated:?}");
+            assert_eq!(unchanged(record.clone()).series, *record);
+        }
         let whole = widened(None, &was, &files, all).unwrap();
         assert_eq!(whole.series, Series::of(&[("src/z.rs#eq_op_invert", 1)]));
         assert_rendered(

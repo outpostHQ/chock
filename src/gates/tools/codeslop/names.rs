@@ -411,8 +411,9 @@ mod tests {
         };
         let arm: syn::Arm = syn::parse_str("Some(l) if l > 0 => {}").unwrap();
         assert_eq!(names(&arm.pat), ["l"]);
-        let syn::FnArg::Typed(typed) = syn::parse_str::<syn::FnArg>("t: u8").unwrap() else {
-            panic!("`t: u8` is a typed input");
+        let input: syn::FnArg = syn::parse_str("t: u8").unwrap();
+        let syn::FnArg::Typed(typed) = input else {
+            panic!("`t: u8` is typed")
         };
         assert_eq!(names(&syn::Pat::Type(typed)), ["t"]);
     }

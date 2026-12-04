@@ -141,12 +141,10 @@ fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) ->
     let values = watch
         .environment()?
         .map(|(name, value)| (name.to_string(), value.to_string()));
-    let (threads, share) = exec::budget::test_threads();
-    let (jobs, driver) = exec::budget::driver_jobs();
-    let env: Vec<_> = values
+    let pairs: Vec<_> = values.into_iter().chain(paced()).collect();
+    let env: Vec<_> = pairs
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
-        .chain([(threads, share.as_str()), (jobs, driver.as_str())])
         .collect();
     let output = exec::run_watched(program, &args, &ctx.root, &env, &mut watch, moving)
         .map_err(|error| format!("{error}{}", watch.retained()))?;
@@ -158,12 +156,20 @@ fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) ->
 /// Runs a command in the project under the deadline, and judges its output with `check`.
 #[cfg(not(target_os = "linux"))]
 fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) -> Result<T, String> {
-    let (threads, share) = exec::budget::test_threads();
-    let (jobs, driver) = exec::budget::driver_jobs();
-    let env = [(threads, share.as_str()), (jobs, driver.as_str())];
+    let caps = paced();
+    let env: Vec<_> = caps
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
     let output = exec::run_paced(program, &args, &ctx.root, &env, (moving, exec::deadline()))
         .map_err(|error| error.to_string())?;
     check(&output)
+}
+
+/// The lane's caps on test threads and on a driver's cargo jobs, as environment pairs.
+fn paced() -> [(String, String); 2] {
+    let caps = [exec::budget::test_threads(), exec::budget::driver_jobs()];
+    caps.map(|(name, value)| (name.to_string(), value))
 }
 
 /// Checks that every target cargo tests either wrote results or was named ineligible.
@@ -427,13 +433,7 @@ mod tests {
 
     #[test]
     fn a_run_that_left_the_tree_changed_is_refused_and_names_the_files() {
-        let tree = |files: &[(&str, Option<u64>)]| {
-            let map: std::collections::BTreeMap<String, Option<u64>> = files
-                .iter()
-                .map(|(path, hash)| ((*path).to_string(), *hash))
-                .collect();
-            Some(map)
-        };
+        let tree = |files: &[(&str, Option<u64>)]| Some(crate::testdir::keyed(files));
         let before = tree(&[("src/a.rs", Some(1))]);
         assert_eq!(left_alone(before.clone(), before.clone()), Ok(()));
         assert_eq!(left_alone(None, tree(&[("src/b.rs", None)])), Ok(()));
@@ -459,12 +459,7 @@ mod tests {
     const FAILED: &str = "error: the test harness of `launch` in package `app-adapters` did not build, so none of its mutations were evaluated\n";
 
     fn survivor(operator: &str) -> Survivor {
-        Survivor {
-            operator: operator.to_string(),
-            file: "src/a.rs".to_string(),
-            line: 7,
-            what: "does a thing".to_string(),
-        }
+        Survivor::in_a(operator, 7, "does a thing")
     }
 
     /// Totals as mutest's results count them.
@@ -476,18 +471,37 @@ mod tests {
         }
     }
 
-    /// The results of a run that missed one mutation of ten: its one survivor.
+    /// Stand-ins for the results of mutest, which can fail, so each one returns a `Result`.
     #[expect(
         clippy::unnecessary_wraps,
-        reason = "it stands in for the results of mutest, which can fail"
+        reason = "each stands in for the results of mutest, which can fail"
     )]
-    fn one() -> Result<Joined, String> {
-        Ok(Joined {
-            survivors: vec![survivor("eq_op_invert")],
-            totals: Some(counts(1, 0, 10)),
-            ..Joined::default()
-        })
+    mod results_of {
+        use super::{Joined, counts, survivor};
+
+        /// The results of a run that missed one mutation of ten: its one survivor.
+        pub(super) fn one() -> Result<Joined, String> {
+            Ok(Joined {
+                survivors: vec![survivor("eq_op_invert")],
+                totals: Some(counts(1, 0, 10)),
+                ..Joined::default()
+            })
+        }
+
+        /// The results of a run that detected all ten mutations.
+        pub(super) fn none() -> Result<Joined, String> {
+            Ok(Joined {
+                totals: Some(counts(0, 0, 10)),
+                ..Joined::default()
+            })
+        }
+
+        /// The results of a run in which mutest evaluated no target.
+        pub(super) fn unevaluated() -> Result<Joined, String> {
+            Ok(Joined::default())
+        }
     }
+    use results_of::{none, one, unevaluated};
 
     /// The results of a run, under `totals`, where `eq_op_invert` survived and `call_delete` timed
     /// out.
@@ -498,27 +512,6 @@ mod tests {
             tests: Vec::new(),
             totals: Some(totals),
         }
-    }
-
-    /// The results of a run that detected all ten mutations.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "it stands in for the results of mutest, which can fail"
-    )]
-    fn none() -> Result<Joined, String> {
-        Ok(Joined {
-            totals: Some(counts(0, 0, 10)),
-            ..Joined::default()
-        })
-    }
-
-    /// The results of a run in which mutest evaluated no target.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "it stands in for the results of mutest, which can fail"
-    )]
-    fn unevaluated() -> Result<Joined, String> {
-        Ok(Joined::default())
     }
 
     /// `results` with other totals.
@@ -567,16 +560,9 @@ mod tests {
 
     /// A file as the root, so asking cargo which tool it has fails before a run starts.
     fn touched(files: &[&str]) -> Ctx {
-        let mut baseline = crate::run::baseline::Baseline::empty("0.1.0");
-        let mut was = Series::new();
-        was.set("src/a.rs#eq_op_invert", 1);
-        baseline.set(crate::gates::tools::MUTEST.name, was);
+        let was = Series::of(&[("src/a.rs#eq_op_invert", 1)]);
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let files = files.iter().map(|file| (*file).to_string()).collect();
-        Ctx {
-            changed: std::sync::Arc::new(std::sync::OnceLock::from(Ok(files))),
-            ..Ctx::for_root(root, baseline)
-        }
+        scope::changed_at(root, Some(was), crate::testdir::owned(files))
     }
 
     #[test]
@@ -689,16 +675,19 @@ mod tests {
             within.unwrap().is_some(),
             "confirmed hangs need no whole-crate run"
         );
-        let timed = || Ok(timed_out(counts(1, 4, 10)));
+        let hangs = "it timed out again when run alone with a longer limit, so it hangs";
+        timeout_said(CONFIRMED_PAST, counts(1, 4, 10), hangs);
+    }
+
+    /// What a run that printed `text` makes of the one timeout among `totals`: one lead, which
+    /// ends in `next`.
+    fn timeout_said(text: &str, totals: survivors::Totals, next: &str) -> Measurement {
+        let timed = || Ok(timed_out(totals));
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        let some = read(&ran(CONFIRMED_PAST, Some(3)), &timed, &was).unwrap();
-        assert_rendered(
-            &some.findings,
-            &[
-                "src/a.rs:7: timed out, so mutest counted it as detected: does a thing \
-               (call_delete); it timed out again when run alone with a longer limit, so it hangs",
-            ],
-        );
+        let some = read(&ran(text, Some(3)), &timed, &was).unwrap();
+        let lead = "timed out, so mutest counted it as detected: does a thing (call_delete)";
+        assert_rendered(&some.findings, &[&format!("src/a.rs:7: {lead}; {next}")]);
+        some
     }
 
     /// Past the limit the files' results give no verdict; at the limit they are read as any run's.
@@ -731,16 +720,9 @@ mod tests {
     fn a_scored_run_names_each_mutation_that_timed_out_and_nothing_when_none_did() {
         let totals =
             "mutations: 98%. 48 detected (1 timed out; 0 crashed); 1 undetected; 50 total\n";
+        let idle = "run again on an idle machine to judge it";
+        let some = timeout_said(totals, counts(1, 1, 50), idle);
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        let timed = || Ok(timed_out(counts(1, 1, 50)));
-        let some = read(&ran(totals, Some(3)), &timed, &was).unwrap();
-        assert_rendered(
-            &some.findings,
-            &[
-                "src/a.rs:7: timed out, so mutest counted it as detected: does a thing \
-               (call_delete); run again on an idle machine to judge it",
-            ],
-        );
         assert_eq!(
             some.findings.first().unwrap().grade,
             crate::run::report::Grade::Candidate
@@ -808,13 +790,20 @@ mod tests {
         }
     }
 
-    /// The exit and totals count each target's misses, so a miss another target settles is no
-    /// survivor, and the run measures clean.
+    /// The exit and totals count each target's misses: a miss another target settles is no
+    /// survivor, so the run measures clean, as it does with a quiet survivor before the filter.
     #[test]
     fn a_missed_mutation_exit_whose_misses_another_target_settles_measures_clean() {
         let settled = totalled(&none, Some(counts(1, 0, 10)));
-        let measured = unrecorded(&ran(TOTALS, Some(2)), &settled).unwrap();
-        assert_eq!(measured.series, Series::new());
+        let quiet = || {
+            let survivors = vec![survivor("call_delete")];
+            one().map(|found| Joined { survivors, ..found })
+        };
+        let cases: [(&str, Survivors<'_>); 2] = [("settled", &settled), ("quiet", &quiet)];
+        for (case, results) in cases {
+            let measured = unrecorded(&ran(TOTALS, Some(2)), results).unwrap();
+            assert_eq!(measured.series, Series::new(), "{case}");
+        }
     }
 
     #[test]
@@ -1029,21 +1018,6 @@ mod tests {
         assert!(missed.contains("its totals count none"), "{missed}");
         let unread = unrecorded(&out, &unevaluated).unwrap_err();
         assert!(unread.contains("no mutation totals"), "{unread}");
-    }
-
-    #[test]
-    fn quiet_survivors_are_accounted_for_before_operator_filtering() {
-        let quiet = || {
-            Ok(Joined {
-                survivors: vec![survivor("call_delete")],
-                totals: Some(counts(1, 0, 10)),
-                ..Joined::default()
-            })
-        };
-        assert_eq!(
-            unrecorded(&ran(TOTALS, Some(2)), &quiet).unwrap().series,
-            Series::new()
-        );
     }
 
     #[test]

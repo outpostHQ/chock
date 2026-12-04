@@ -121,22 +121,27 @@ pub fn tracked(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
     by_holder(
         held,
         "no repository here, so nothing says which files are tracked",
-        || read_git(&exec::tool(root, "git", &["ls-files", "-z"])?),
-        || read_outpost(&exec::tool(root, "outpost", &["tree", "--json"])?),
+        root,
+        |root| read_nul(&exec::tool(root, "git", &["ls-files", "-z"])?, NOT_LISTED),
+        |root| read_outpost(&exec::tool(root, "outpost", &["tree", "--json"])?),
     )
 }
 
-/// The answer of git or Outpost, whichever holds the tree; `none` where neither does.
+/// What git says where `ls-files` finds no repository.
+const NOT_LISTED: &str = "git ls-files read no repository here";
+
+/// The answer of git or Outpost about `root`, whichever holds it; `none` where neither does.
 fn by_holder<T>(
     held: Option<Kind>,
     none: &str,
-    git: impl FnOnce() -> Result<T, String>,
-    outpost: impl FnOnce() -> Result<T, String>,
+    root: &Path,
+    git: impl FnOnce(&Path) -> Result<T, String>,
+    outpost: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
     match held {
         None => Err(none.to_string()),
-        Some(Kind::Git) => git(),
-        Some(Kind::Outpost) => outpost(),
+        Some(Kind::Git) => git(root),
+        Some(Kind::Outpost) => outpost(root),
     }
 }
 
@@ -172,11 +177,10 @@ fn enumerated<'a>(paths: impl Iterator<Item = &'a str>) -> Result<Vec<String>, S
     Ok(held.into_iter().map(str::to_string).collect())
 }
 
-/// `git ls-files -z`, separated by NUL so a path holding a newline stays one path.
-fn read_git(out: &exec::Output) -> Result<Vec<String>, String> {
-    enumerated(nul_paths(
-        &answered(out, "git ls-files read no repository here")?.stdout,
-    ))
+/// The paths a git command printed with `-z`, so a path holding a newline stays one path; `why`
+/// where git failed.
+fn read_nul(out: &exec::Output, why: &str) -> Result<Vec<String>, String> {
+    enumerated(nul_paths(&answered(out, why)?.stdout))
 }
 
 /// `outpost tree --json`, which nests a directory's entries under it rather than listing paths.
@@ -577,12 +581,9 @@ fn on_commit_index(root: &Path, args: &[&str]) -> Option<exec::Output> {
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn unpushed(root: &Path, held: Option<Kind>) -> Result<Vec<(String, String)>, String> {
-    by_holder(
-        held,
-        NO_REPOSITORY,
-        || git_unpushed(root),
-        || outpost_unpushed(root, remote_tip(root)),
-    )
+    by_holder(held, NO_REPOSITORY, root, git_unpushed, |root| {
+        outpost_unpushed(root, remote_tip(root))
+    })
 }
 
 /// The commits git holds past the upstream, or none on a branch without one.
@@ -655,12 +656,12 @@ fn outpost_tip(out: &exec::Output) -> Option<String> {
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn changed(root: &Path, held: Option<Kind>, host: Host) -> Result<Vec<String>, String> {
-    let git = || match host {
+    let git = |root: &Path| match host {
         Host::Ci => git_committed(root),
         Host::Local => git_local(root),
     };
-    let outpost = || outpost_changed(root, || remote_tip(root));
-    by_holder(held, NO_REPOSITORY, git, outpost)
+    let outpost = |root: &Path| outpost_changed(root, || remote_tip(root));
+    by_holder(held, NO_REPOSITORY, root, git, outpost)
 }
 
 /// The files the repository holds that differ from its last commit, relative to the root: edited,
@@ -671,8 +672,9 @@ pub fn dirty(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
     let differ = by_holder(
         held,
         NO_REPOSITORY,
-        || git_diff(root, &["HEAD"]),
-        || outpost_diff(root, None),
+        root,
+        |root| diff(root, Kind::Git, &["HEAD"]),
+        |root| diff(root, Kind::Outpost, &[]),
     )?;
     let holds: std::collections::HashSet<String> = tracked(root, held)?.into_iter().collect();
     Ok(differ
@@ -686,18 +688,13 @@ pub fn dirty(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
 /// # Errors
 /// When no repository holds the tree, or its tool fails.
 pub fn untracked(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String> {
-    by_holder(
-        held,
-        NO_REPOSITORY,
-        || git_untracked(root),
-        || Ok(Vec::new()),
-    )
+    by_holder(held, NO_REPOSITORY, root, git_untracked, |_| Ok(Vec::new()))
 }
 
 /// What the local tree changed since its fork, with each file that git does not track yet.
 fn git_local(root: &Path) -> Result<Vec<String>, String> {
     let mut found = match git_fork(root)? {
-        Some(fork) => git_diff(root, &[fork.as_str()])?,
+        Some(fork) => diff(root, Kind::Git, &[fork.as_str()])?,
         // Before the first commit, every file is the change.
         None => tracked(root, Some(Kind::Git))?,
     };
@@ -712,7 +709,7 @@ fn git_local(root: &Path) -> Result<Vec<String>, String> {
 fn git_committed(root: &Path) -> Result<Vec<String>, String> {
     let commit = exec::tool(root, "git", &["cat-file", "-p", "HEAD"])?;
     if has_parent(&commit.stdout) {
-        git_diff(root, &["HEAD^1", "HEAD"])
+        diff(root, Kind::Git, &["HEAD^1", "HEAD"])
     } else {
         tracked(root, Some(Kind::Git))
     }
@@ -727,11 +724,19 @@ fn has_parent(commit: &str) -> bool {
         .any(|line| line.starts_with("parent "))
 }
 
-/// `git diff --name-only` over these revisions; one alone is compared with the working tree.
-fn git_diff(root: &Path, revisions: &[&str]) -> Result<Vec<String>, String> {
-    let mut args = vec!["diff", "--name-only", "--relative", "-z"];
-    args.extend(revisions);
-    read_changed(&exec::tool(root, "git", &args)?)
+/// What reads the answer of a tool as the paths it lists.
+type Reader = fn(&exec::Output) -> Result<Vec<String>, String>;
+
+/// `diff --name-only` in the tool of `kind`, over these revisions; one alone in git, or none, is
+/// compared with the working tree.
+fn diff(root: &Path, kind: Kind, revisions: &[&str]) -> Result<Vec<String>, String> {
+    let (tool, args, read): (&str, &[&str], Reader) = match kind {
+        Kind::Git => ("git", &["diff", "--name-only", "--relative", "-z"], |out| {
+            read_nul(out, NOT_CHANGED)
+        }),
+        Kind::Outpost => ("outpost", &["diff", "--name-only"], read_diff),
+    };
+    read(&exec::tool(root, tool, &[args, revisions].concat())?)
 }
 
 /// The files under the root that git neither tracks nor ignores.
@@ -740,13 +745,18 @@ fn git_untracked(root: &Path) -> Result<Vec<String>, String> {
     read_untracked(&exec::tool(root, "git", &args)?)
 }
 
+/// The paths of `git ls-files --others`; where git answered, too many of them is the one error.
 fn read_untracked(out: &exec::Output) -> Result<Vec<String>, String> {
-    let out = answered(out, "git could not list the files it does not track")?;
-    enumerated(nul_paths(&out.stdout)).map_err(|_| {
-        format!(
-            "git neither tracks nor ignores more than {MAX_TRACKED} files here, which chock will \
-             not enumerate"
-        )
+    let read = read_nul(out, "git could not list the files it does not track");
+    read.map_err(|why| {
+        if out.success() {
+            format!(
+                "git neither tracks nor ignores more than {MAX_TRACKED} files here, which chock \
+                 will not enumerate"
+            )
+        } else {
+            why
+        }
     })
 }
 
@@ -784,25 +794,17 @@ fn git_head(root: &Path) -> Result<Option<String>, String> {
     Ok(head.success().then(|| "HEAD".to_string()))
 }
 
-fn read_changed(out: &exec::Output) -> Result<Vec<String>, String> {
-    let why = "git could not list the changed files; a CI checkout needs two commits \
-               (`fetch-depth: 2`)";
-    enumerated(nul_paths(&answered(out, why)?.stdout))
-}
+/// What git says where it cannot list the changed files.
+const NOT_CHANGED: &str = "git could not list the changed files; a CI checkout needs two commits \
+                           (`fetch-depth: 2`)";
 
 /// The working tree against HEAD, and HEAD against the remote's `tip` where a remote is set.
 fn outpost_changed(root: &Path, tip: impl FnOnce() -> Tip) -> Result<Vec<String>, String> {
-    let mut found = outpost_diff(root, None)?;
+    let mut found = diff(root, Kind::Outpost, &[])?;
     if let Some(tip) = tip()? {
-        found.extend(outpost_diff(root, Some(&tip))?);
+        found.extend(diff(root, Kind::Outpost, &[&tip])?);
     }
     Ok(found)
-}
-
-fn outpost_diff(root: &Path, from: Option<&str>) -> Result<Vec<String>, String> {
-    let mut args = vec!["diff", "--name-only"];
-    args.extend(from);
-    read_diff(&exec::tool(root, "outpost", &args)?)
 }
 
 /// `outpost diff --name-only`: one path to a line.
@@ -976,25 +978,26 @@ fn reason(what: &str, out: &exec::Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::{git, put};
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn dirty_names_each_held_file_that_differs_from_the_last_commit() {
+        type Lister = fn(&Path, Option<Kind>) -> Result<Vec<String>, String>;
         let files = [("src/a.rs", ""), ("src/b.rs", ""), ("src/c.rs", "")];
         let root = crate::testdir::repo("vcs-dirty", &files);
         std::fs::remove_file(root.join("src/c.rs")).unwrap();
         put(&root, &[("src/a.rs", "edited"), ("src/new.rs", "")]);
-        assert_eq!(
-            dirty(&root, Some(Kind::Git)).unwrap(),
-            ["src/a.rs", "src/c.rs"]
-        );
-        assert_eq!(dirty(&root, None).unwrap_err(), NO_REPOSITORY);
-        assert_eq!(untracked(&root, Some(Kind::Git)).unwrap(), ["src/new.rs"]);
-        assert_eq!(
-            untracked(&root, Some(Kind::Outpost)).unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(untracked(&root, None).unwrap_err(), NO_REPOSITORY);
+        let asked: [(&str, Lister, Kind, &[&str]); 3] = [
+            ("dirty", dirty, Kind::Git, &["src/a.rs", "src/c.rs"]),
+            ("untracked", untracked, Kind::Git, &["src/new.rs"]),
+            ("untracked", untracked, Kind::Outpost, &[]),
+        ];
+        for (name, lister, kind, files) in asked {
+            let listed = lister(&root, Some(kind)).unwrap();
+            assert_eq!(listed, files, "{name} {kind:?}");
+            assert_eq!(lister(&root, None).unwrap_err(), NO_REPOSITORY, "{name}");
+        }
         // Outpost may be absent on this machine; asking it answers either way, and never panics.
         let _ = dirty(&root, Some(Kind::Outpost));
     }
@@ -1240,42 +1243,23 @@ mod tests {
         assert_eq!(held, vec!["src/b.rs".to_string(), "src/a.rs".to_string()]);
     }
 
-    fn dir(name: &str, children: Vec<Node>) -> Node {
-        let node = Entry::Directory { node: named(name) };
+    /// A directory that holds `children`, or a file where it holds none.
+    fn node(name: &str, children: Vec<Node>) -> Node {
+        let node = Named {
+            name: name.to_string(),
+        };
+        let node = if children.is_empty() {
+            Entry::File { node }
+        } else {
+            Entry::Directory { node }
+        };
         Node { node, children }
-    }
-
-    fn file(name: &str) -> Node {
-        let node = Entry::File { node: named(name) };
-        Node {
-            node,
-            children: vec![],
-        }
-    }
-
-    fn named(name: &str) -> Named {
-        let name = name.to_string();
-        Named { name }
     }
 
     fn walked(tree: &Node) -> Vec<String> {
         let mut found = Vec::new();
         paths(tree, "", &mut found);
         found
-    }
-
-    /// What git prints, where it must succeed.
-    fn git(root: &Path, args: &[&str]) -> String {
-        let out = exec::run("git", args, root).unwrap();
-        assert!(out.success(), "git {args:?}: {}", out.stderr);
-        out.stdout
-    }
-
-    /// Writes each file under `root`, with the directories its path names.
-    fn put(root: &Path, files: &[(&str, &str)]) {
-        for (path, text) in files {
-            crate::testdir::scratch::put(root, path, text);
-        }
     }
 
     /// Writes `files` and commits them, and only them, as `message`.
@@ -1676,18 +1660,24 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_branch_without_an_upstream_changes_only_what_is_not_committed() {
+        type Step<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
         let root = repo("vcs-changed-local");
-        assert_eq!(git_changed(&root, Host::Local), Vec::<String>::new());
-        put(&root, &[("a.rs", "fn f() -> u8 { 4 }\n")]);
-        assert_eq!(git_changed(&root, Host::Local), ["a.rs"]);
         // A file nothing tracks yet is part of the change; one that git ignores is not.
-        let files = [
+        let ignored = [
             (".git/info/exclude", "kept.log\n"),
             ("kept.log", ""),
             ("new.rs", ""),
         ];
-        put(&root, &files);
-        assert_eq!(git_changed(&root, Host::Local), ["a.rs", "new.rs"]);
+        let edited = [("a.rs", "fn f() -> u8 { 4 }\n")];
+        let steps: [Step<'_>; 3] = [
+            (&[], &[]),
+            (&edited, &["a.rs"]),
+            (&ignored, &["a.rs", "new.rs"]),
+        ];
+        for (files, named) in steps {
+            put(&root, files);
+            assert_eq!(git_changed(&root, Host::Local), named, "{files:?}");
+        }
     }
 
     /// A repository with a name for its committer and no commit.
@@ -2196,19 +2186,21 @@ mod tests {
 
     #[test]
     fn a_tree_yields_every_file_under_the_directory_holding_it() {
-        let tree = dir("", vec![dir("src", vec![file("lib.rs"), file("main.rs")])]);
+        let src = node("src", vec![node("lib.rs", vec![]), node("main.rs", vec![])]);
+        let tree = node("", vec![src]);
         assert_eq!(walked(&tree), ["src/lib.rs", "src/main.rs"]);
     }
 
     #[test]
     fn a_file_at_the_root_is_named_without_a_leading_slash() {
-        let tree = dir("", vec![file("Cargo.toml")]);
+        let tree = node("", vec![node("Cargo.toml", vec![])]);
         assert_eq!(walked(&tree), ["Cargo.toml"]);
     }
 
     #[test]
     fn nesting_is_followed_to_any_depth() {
-        let tree = dir("", vec![dir("a", vec![dir("b", vec![file("c.rs")])])]);
+        let deep = node("b", vec![node("c.rs", vec![])]);
+        let tree = node("", vec![node("a", vec![deep])]);
         assert_eq!(walked(&tree), ["a/b/c.rs"]);
     }
 
@@ -2216,7 +2208,7 @@ mod tests {
     fn a_node_that_is_neither_a_file_nor_a_directory_is_stepped_over() {
         let commit = Node {
             node: Entry::Other(serde::de::IgnoredAny),
-            children: vec![dir("", vec![file("x.rs")])],
+            children: vec![node("", vec![node("x.rs", vec![])])],
         };
         assert_eq!(walked(&commit), ["x.rs"]);
     }
@@ -2256,13 +2248,14 @@ mod tests {
     #[test]
     fn git_separates_paths_by_nul_so_a_newline_in_one_stays_in_it() {
         let listed = ran("src/a.rs\0src/odd\nname.rs\0", Some(0));
-        assert_eq!(read_git(&listed).unwrap(), ["src/a.rs", "src/odd\nname.rs"]);
+        let read = read_nul(&listed, NOT_LISTED).unwrap();
+        assert_eq!(read, ["src/a.rs", "src/odd\nname.rs"]);
     }
 
     #[test]
     fn a_git_that_found_no_repository_is_an_error_not_an_empty_tree() {
         assert_eq!(
-            read_git(&ran("", Some(128))),
+            read_nul(&ran("", Some(128)), NOT_LISTED),
             Err("git ls-files read no repository here: no repository".to_string())
         );
     }

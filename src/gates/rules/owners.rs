@@ -98,11 +98,7 @@ impl<'ast> Visit<'ast> for Reads<'_> {
 /// The value an argument names: a string literal, shown in quotes, or a constant by its last
 /// segment. A borrow or parentheses around it are looked through.
 fn value(expr: &syn::Expr) -> Option<String> {
-    if let syn::Expr::Reference(syn::ExprReference { expr: inner, .. })
-    | syn::Expr::Paren(syn::ExprParen { expr: inner, .. }) = expr
-    {
-        return value(inner);
-    }
+    let expr = crate::gates::source::interpolation::bare(expr);
     if let syn::Expr::Lit(literal) = expr {
         let syn::Lit::Str(text) = &literal.lit else {
             return None;

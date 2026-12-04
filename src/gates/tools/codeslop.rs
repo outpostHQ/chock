@@ -487,41 +487,16 @@ mod tests {
 
     #[test]
     fn the_invocation_asks_for_json_and_warns_every_lint_it_ratchets() {
+        let lints = "too_many_arguments type_complexity large_enum_variant needless_pass_by_value \
+                     redundant_clone cognitive_complexity unused_async indexing_slicing \
+                     arithmetic_side_effects wildcard_enum_match_arm string_slice \
+                     missing_asserts_for_indexing";
+        let warned = lints.replace(' ', " -W clippy::");
+        let run = "clippy --workspace --all-targets --no-deps --message-format=json -- \
+                   --cap-lints=warn";
         assert_eq!(
-            invocation(&[]),
-            vec![
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--no-deps",
-                "--message-format=json",
-                "--",
-                "--cap-lints=warn",
-                "-W",
-                "clippy::too_many_arguments",
-                "-W",
-                "clippy::type_complexity",
-                "-W",
-                "clippy::large_enum_variant",
-                "-W",
-                "clippy::needless_pass_by_value",
-                "-W",
-                "clippy::redundant_clone",
-                "-W",
-                "clippy::cognitive_complexity",
-                "-W",
-                "clippy::unused_async",
-                "-W",
-                "clippy::indexing_slicing",
-                "-W",
-                "clippy::arithmetic_side_effects",
-                "-W",
-                "clippy::wildcard_enum_match_arm",
-                "-W",
-                "clippy::string_slice",
-                "-W",
-                "clippy::missing_asserts_for_indexing",
-            ]
+            invocation(&[]).join(" "),
+            format!("{run} -W clippy::{warned}")
         );
     }
 
@@ -602,17 +577,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_rustc_lint_and_a_diagnostic_with_no_code_are_both_left_out() {
-        let rustc = diagnostic(&lint("dead_code"), &[span("src/a.rs", 1, Role::Primary)]);
-        let unused = diagnostic(
-            &lint("unused_variables"),
-            &[span("src/a.rs", 2, Role::Primary)],
-        );
-        let uncoded = diagnostic("null", &[span("src/a.rs", 3, Role::Primary)]);
-        assert_eq!(hits(&format!("{rustc}\n{unused}\n{uncoded}\n")), vec![]);
-    }
-
+    /// A rustc lint and a diagnostic with no code are left out, and so is a line with nothing to
+    /// count; the lines after each one are still read.
     #[test]
     fn a_line_with_nothing_to_count_leaves_the_lines_after_it_to_be_read() {
         let ahead = [
@@ -625,9 +591,17 @@ mod tests {
                 "a lint of rustc's own",
                 diagnostic(&lint("dead_code"), &[span("src/a.rs", 1, Role::Primary)]),
             ),
+            (
+                "another lint of rustc's own",
+                diagnostic(
+                    &lint("unused_variables"),
+                    &[span("src/a.rs", 2, Role::Primary)],
+                ),
+            ),
             ("a line that is not json", "half a cargo li".to_string()),
         ];
         for (what, ignored) in ahead {
+            assert_eq!(hits(&format!("{ignored}\n")), vec![], "{what} alone");
             assert_eq!(
                 hits(&format!("{ignored}\n{REAL_CLONE}\n")),
                 vec![at("clippy::redundant_clone", "src/lib.rs", 3)],

@@ -38,11 +38,9 @@ fn without_unified(unnamed: Series, root: &Path) -> Result<Series, String> {
 /// Each entry, as `manifest#name`, that turns on features of a package its crate also reaches
 /// through another dependency. Cargo unifies features, so such an entry is in use.
 pub(super) fn unified(resolved: &str, root: &Path) -> Result<BTreeSet<String>, String> {
-    let read: serde_json::Value = serde_json::from_str(resolved)
-        .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))?;
-    let unread = || "cargo metadata printed no resolved dependency graph".to_string();
+    let read = crate::gates::rules::seams::printed_graph(resolved)?;
     let array = |pointer: &str| (read.pointer(pointer)).and_then(serde_json::Value::as_array);
-    let field = |pointer: &str| array(pointer).ok_or_else(unread);
+    let field = |pointer: &str| array(pointer).ok_or_else(crate::gates::rules::seams::unresolved);
     let nodes = field("/resolve/nodes")?;
     let edges: BTreeMap<&str, Vec<&str>> = nodes
         .iter()
@@ -204,10 +202,7 @@ pub(crate) fn names_crate(sources: &[String], dependency: &str) -> bool {
 
 /// A whole-identifier match, so a longer name that starts with this one does not count.
 fn mentions(src: &str, ident: &str) -> bool {
-    src.match_indices(ident).any(|(at, _)| {
-        let (head, tail) = src.split_at_checked(at).unwrap_or_default();
-        let before = head.chars().next_back();
-        let after = tail.get(ident.len()..).and_then(|rest| rest.chars().next());
+    crate::gates::text::phrases::around(src, ident).any(|(before, after)| {
         !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
     })
 }
@@ -342,9 +337,8 @@ mod tests {
 
     #[test]
     fn output_machete_had_cut_short_stops_the_gate_rather_than_reporting_half() {
-        let out = ran("chock -- /w/proj/Cargo.toml:\n\tserde\n", Some(1)).cut_off();
-        let err = read_machete(&out, root()).unwrap_err();
-        assert!(err.contains("more than chock keeps"), "{err}");
+        let printed = "chock -- /w/proj/Cargo.toml:\n\tserde\n";
+        crate::gates::testing::refuses_cut_off(printed, |out| read_machete(out, root()));
     }
 
     #[test]

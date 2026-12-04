@@ -253,6 +253,17 @@ pub(crate) fn listed<T>(entries: &[T], what: &str, key: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Refuses each name in `missing`, joined, in the words `said` gives them; none missing passes.
+pub(crate) fn none_missing<S: std::borrow::Borrow<str>>(
+    missing: &[S],
+    said: impl FnOnce(String) -> String,
+) -> Result<(), String> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(said(missing.join(", ")))
+}
+
 /// The gate that `name` names, if chock has one.
 #[must_use]
 pub fn find(name: &str) -> Option<&'static Gate> {

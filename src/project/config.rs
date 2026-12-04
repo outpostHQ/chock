@@ -260,6 +260,19 @@ pub struct Message {
 }
 }
 
+#[cfg(test)]
+impl Accepted {
+    /// The test key that the tests accept: a signed fixture beside its throwaway key.
+    pub(crate) fn fixture() -> Self {
+        Self {
+            commit: "a389111".to_string(),
+            path: "tests/fixtures/assertion.jwt".to_string(),
+            rule: "jwt".to_string(),
+            reason: "signed by the throwaway key beside it".to_string(),
+        }
+    }
+}
+
 fn schema_url() -> String {
     document::schema_url("config", SCHEMA)
 }

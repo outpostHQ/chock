@@ -293,8 +293,7 @@ fn install_outpost_hook(
 
 fn write_declared(path: &Path, plan: &Declaring) -> Result<(), crate::setup::init::Error> {
     if let Declaring::Write { text, .. } = plan {
-        crate::project::document::write(path, text)
-            .map_err(|e| crate::setup::init::unwritable(path, &e))?;
+        crate::setup::init::save(path, text)?;
     }
     Ok(())
 }
@@ -338,8 +337,7 @@ fn install_git_hooks(root: &Path, runs: GitRuns) -> Result<String, crate::setup:
         if path.exists() && !outgrown(name, &held) {
             continue;
         }
-        crate::project::document::write(&path, &stub(name))
-            .map_err(|e| crate::setup::init::unwritable(&path, &e))?;
+        crate::setup::init::save(&path, &stub(name))?;
         make_executable(&path)?;
         written.push(name);
     }
@@ -491,22 +489,17 @@ fn hooks_already_in_git(root: &Path) -> Option<String> {
     (!theirs.is_empty()).then(|| theirs.join(", "))
 }
 
-#[cfg(unix)]
+/// Sets the hook's mode to 755. Off unix there is nothing to set: git on Windows runs a hook
+/// through its own shell whatever its permissions say, so the file need only be there.
 fn make_executable(path: &Path) -> Result<(), crate::setup::init::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(path)
-        .map_err(|e| crate::setup::init::unwritable(path, &e))?
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).map_err(|e| crate::setup::init::unwritable(path, &e))
-}
-
-/// Nothing to set: git on Windows runs a hook through its own shell whatever its permissions say.
-#[cfg(not(unix))]
-fn make_executable(path: &Path) -> Result<(), crate::setup::init::Error> {
-    fs::metadata(path)
-        .map(|_| ())
-        .map_err(|e| crate::setup::init::unwritable(path, &e))
+    #[cfg(unix)]
+    let set = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    };
+    #[cfg(not(unix))]
+    let set = fs::metadata(path).map(|_| ());
+    set.map_err(|e| crate::setup::init::unwritable(path, &e))
 }
 
 #[cfg(test)]
@@ -850,10 +843,10 @@ mod tests {
             (&theirs, own),
         ];
         let dir = git_repo("init-retire", &files);
-        let report = install_hooks(&dir).unwrap();
+        let report = install_git_hooks(&dir, GitRuns::Declared).unwrap();
         assert!(report.contains("retired   pre-push"), "{report}");
-        assert!(!dir.join(ours).is_file(), "{report}");
-        assert_eq!(fs::read_to_string(dir.join(theirs)).unwrap(), own);
+        let left = [&ours, &theirs].map(|name| fs::read_to_string(dir.join(name)).ok());
+        assert_eq!(left, [None, Some(own.to_string())], "{report}");
     }
 
     #[test]

@@ -150,13 +150,7 @@ mod tests {
 
     /// Each finding in a workflow as `line: message start`, the message cut before its fix.
     fn shown(text: &str) -> Vec<String> {
-        faults(".github/workflows/ci.yml", text)
-            .iter()
-            .map(|finding| {
-                let message = finding.message.split(": ").next().unwrap_or_default();
-                format!("{}: {message}", finding.line.unwrap_or_default())
-            })
-            .collect()
+        crate::gates::testing::lines_said(&faults(".github/workflows/ci.yml", text), ": ")
     }
 
     /// A `uses` or an image that is not a scalar names no code and is no finding: GitHub refuses

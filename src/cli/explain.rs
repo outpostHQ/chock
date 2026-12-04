@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use super::{VERSION, cannot_run, configured, emit, placed_of, root, unknown_gate};
+use super::{VERSION, cannot_run, configured, emit, or_refused, placed_of, root, unknown_gate};
 use crate::gates;
 use crate::project::config::Config;
 use crate::run;
@@ -89,36 +89,34 @@ pub(super) fn explain(name: &str) -> ExitCode {
     if gates::find(name).is_none() {
         return cannot_run(&unknown_gate(name));
     }
-    let root = match root() {
-        Ok(r) => r,
-        Err(e) => return cannot_run(&e),
-    };
-    let path = root.join(LAST_RUN);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return cannot_run(&format!(
-            "no record of a run at {} — run `chock run` first",
-            path.display()
-        ));
-    };
-    let Ok(last) = serde_json::from_str::<Run>(&text) else {
-        return cannot_run(&format!("{} is not a chock run record", path.display()));
-    };
-    let Some(report) = last.gates.iter().find(|g| g.gate == name) else {
-        return cannot_run(&format!("the last run did not include `{name}`"));
-    };
-    emit(&format!("{}\n", report.summary()));
-    // How long ago this gate ran, so nobody reads an old report as a fresh pass.
-    if let Some(ago) = ago(report.ran_at, std::time::SystemTime::now()) {
-        emit(&format!("  measured {ago}\n"));
-    }
-    for line in report.explained(&root) {
-        emit(&format!("  {line}\n"));
-    }
-    emit(&crate::edited::told(&crate::edited::behind_held(
-        &root, report,
-    )));
-    emit(&format!("\nre-run with: {}\n", report.rerun));
-    ExitCode::from(report.verdict.code())
+    or_refused(root(), |root| {
+        let path = root.join(LAST_RUN);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return cannot_run(&format!(
+                "no record of a run at {} — run `chock run` first",
+                path.display()
+            ));
+        };
+        let Ok(last) = serde_json::from_str::<Run>(&text) else {
+            return cannot_run(&format!("{} is not a chock run record", path.display()));
+        };
+        let Some(report) = last.gates.iter().find(|g| g.gate == name) else {
+            return cannot_run(&format!("the last run did not include `{name}`"));
+        };
+        emit(&format!("{}\n", report.summary()));
+        // How long ago this gate ran, so nobody reads an old report as a fresh pass.
+        if let Some(ago) = ago(report.ran_at, std::time::SystemTime::now()) {
+            emit(&format!("  measured {ago}\n"));
+        }
+        for line in report.explained(&root) {
+            emit(&format!("  {line}\n"));
+        }
+        emit(&crate::edited::told(&crate::edited::behind_held(
+            &root, report,
+        )));
+        emit(&format!("\nre-run with: {}\n", report.rerun));
+        ExitCode::from(report.verdict.code())
+    })
 }
 
 /// `now` is a parameter so a test can fix it. A record from a clock that is ahead gives `None`.

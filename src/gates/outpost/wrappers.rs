@@ -8,8 +8,8 @@ use std::rc::Rc;
 use serde::Deserialize;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Expr, ExprCall, ExprMethodCall, Ident, ImplItemFn, ItemFn, ItemImpl, ItemMod,
-    ItemTrait, Signature, Stmt, UnOp, Visibility,
+    Attribute, Block, Expr, Ident, ImplItemFn, ItemFn, ItemImpl, ItemMod, ItemTrait, Signature,
+    Stmt, UnOp, Visibility,
 };
 
 use crate::gates::metrics::{dead, lean, prodlines};
@@ -243,7 +243,7 @@ impl Parsed {
         let file = prodlines::parse_rust(src)?;
         let mut shapes = Shapes::default();
         shapes.visit_file(&file);
-        let mut sites = Sites::default();
+        let mut sites = lean::Sites::default();
         sites.visit_file(&file);
         Ok(Parsed {
             shapes: shapes.0,
@@ -276,31 +276,6 @@ impl Parsed {
     }
 }
 
-/// The name and line of each call a file makes: a call through a path, or a method call.
-#[derive(Default)]
-struct Sites(Vec<(String, u32)>);
-
-impl<'ast> Visit<'ast> for Sites {
-    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        if let Expr::Path(path) = &*node.func
-            && let Some(last) = path.path.segments.last()
-        {
-            self.0.push((last.ident.to_string(), line_of(&last.ident)));
-        }
-        visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-        self.0
-            .push((node.method.to_string(), line_of(&node.method)));
-        visit::visit_expr_method_call(self, node);
-    }
-}
-
-fn line_of(ident: &Ident) -> u32 {
-    u32::try_from(ident.span().start().line).unwrap_or(u32::MAX)
-}
-
 /// A function whose body is one call: its name, the line of its name, whether it is `pub`, and
 /// its callee.
 struct Shape {
@@ -322,7 +297,7 @@ impl Shapes {
         if let Some(callee) = one_call(block, &sig.ident).filter(|_| plain) {
             self.0.push(Shape {
                 name: sig.ident.to_string(),
-                line: line_of(&sig.ident),
+                line: crate::gates::rules::line_of(sig.ident.span()),
                 public: matches!(vis, Visibility::Public(_)),
                 callee,
             });
@@ -332,9 +307,7 @@ impl Shapes {
 
 impl<'ast> Visit<'ast> for Shapes {
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        if !prodlines::is_test_gated(&node.attrs) {
-            visit::visit_item_mod(self, node);
-        }
+        prodlines::visit_mod_unless(self, node, &prodlines::is_test_gated);
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {

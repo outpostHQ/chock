@@ -187,6 +187,22 @@ fn undocumented_tail(bytes: &[u8], credential: &Credential<'_>) -> usize {
 }
 
 /// The text of a regular UTF-8 file within the size limit; a symlink could leave the tree.
+/// A finding of `rule` at each line of `text` that `fault` has words for.
+fn each_line(
+    path: &str,
+    text: &str,
+    rule: &str,
+    fault: impl Fn(&str) -> Option<String>,
+) -> Vec<Finding> {
+    let at = |(number, line)| {
+        let said = fault(line)?;
+        let line = u32::try_from(number).unwrap_or(u32::MAX);
+        Some(Finding::at(path, &said).line(line).item(rule))
+    };
+    // `lines` takes off the one carriage return of each Windows line end.
+    (1..).zip(text.lines()).filter_map(at).collect()
+}
+
 fn read_text(root: &Path, path: &str) -> Option<String> {
     let file = root.join(path);
     let about = std::fs::symlink_metadata(&file).ok()?;
@@ -201,6 +217,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::testdir::git;
 
     /// Assembled at run time so this file holds no literal the gate would report.
     fn aws_key() -> String {
@@ -224,6 +241,11 @@ mod tests {
 
     fn reads(text: &str) -> impl Fn(&str) -> Option<String> + '_ {
         move |_| Some(text.to_string())
+    }
+
+    /// What the gate finds where git tracks `paths` and each one holds `text`.
+    fn scanned(paths: &[&str], text: &str) -> Vec<Finding> {
+        faults(&tracked_paths(paths), &reads(text))
     }
 
     /// The file each finding names, in order.
@@ -319,7 +341,7 @@ mod tests {
     #[test]
     fn a_file_reported_by_its_name_is_never_quoted_back() {
         let text = format!("AWS_ACCESS_KEY_ID={}\n", aws_key());
-        let found = faults(&tracked_paths(&[".env"]), &reads(&text));
+        let found = scanned(&[".env"], &text);
         assert_eq!(files(&found), [".env"]);
         let message = &found.first().unwrap().message;
         assert!(!message.contains(&aws_key()), "{found:?}");
@@ -328,7 +350,7 @@ mod tests {
     #[test]
     fn a_file_reported_by_its_name_does_not_stop_the_scan_at_the_one_behind_it() {
         let text = format!("key = \"{}\"\n", aws_key());
-        let found = faults(&tracked_paths(&[".env", "deploy/aws.toml"]), &reads(&text));
+        let found = scanned(&[".env", "deploy/aws.toml"], &text);
         assert_eq!(
             Finding::rendered(&found),
             vec![
@@ -343,7 +365,7 @@ mod tests {
     #[test]
     fn an_aws_key_in_a_committed_config_file_is_reported_at_its_line() {
         let text = format!("region = \"eu-west-1\"\nkey = \"{}\"\n", aws_key());
-        let found = faults(&tracked_paths(&["deploy/aws.toml"]), &reads(&text));
+        let found = scanned(&["deploy/aws.toml"], &text);
         assert_eq!(
             Finding::rendered(&found),
             vec![
@@ -355,8 +377,7 @@ mod tests {
 
     #[test]
     fn the_finding_names_the_pattern_and_never_the_value() {
-        let text = format!("key = \"{}\"\n", aws_key());
-        let found = faults(&tracked_paths(&["deploy/aws.toml"]), &reads(&text));
+        let found = scanned(&["deploy/aws.toml"], &format!("key = \"{}\"\n", aws_key()));
         let finding = found.first().unwrap();
         assert_eq!(finding.item.as_deref(), Some("AWS access key id"));
         assert!(!finding.render().contains(&aws_key()), "{found:?}");
@@ -432,7 +453,7 @@ mod tests {
     #[test]
     fn every_line_that_holds_one_is_reported_not_only_the_first() {
         let text = format!("a = \"{0}\"\nb = \"ok\"\nc = \"{0}\"\n", aws_key());
-        let found = faults(&tracked_paths(&["deploy/aws.toml"]), &reads(&text));
+        let found = scanned(&["deploy/aws.toml"], &text);
         assert_eq!(
             found.iter().filter_map(|f| f.line).collect::<Vec<_>>(),
             vec![1, 3]
@@ -448,41 +469,36 @@ mod tests {
         assert_eq!(Finding::rendered(&found), [TRACKED_TARGET]);
     }
 
+    /// Build output the tree no longer holds is a removal rather than debt, and each finding
+    /// names the command of the system that holds the tree.
     #[test]
     fn build_output_the_tree_no_longer_holds_is_a_removal_rather_than_debt() {
-        let paths = tracked_paths(&["target/debug/a", "target/debug/b"]);
-        assert_eq!(
-            unread(&paths, OnDisk::Missing, crate::project::vcs::Kind::Git),
-            vec![]
-        );
-        let present = unread(&paths, OnDisk::Present, crate::project::vcs::Kind::Git);
-        assert_eq!(Finding::rendered(&present), [TRACKED_TARGET]);
-    }
-
-    #[test]
-    fn the_command_a_finding_names_is_the_one_holding_this_tree() {
-        let paths = tracked_paths(&["target/debug/a"]);
-        let said = Finding::rendered(&unread(
-            &paths,
-            OnDisk::Present,
-            crate::project::vcs::Kind::Outpost,
-        ));
-        assert_eq!(
-            said,
-            vec![
-                "target: outpost tracks 1 file(s) under the directory cargo builds into: \
-                 `outpost rm -r target` and ignore it"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_secret_file_finding_names_the_command_of_the_system_holding_the_tree() {
-        let held = crate::project::vcs::Kind::Outpost;
-        let said = Finding::rendered(&unread(&tracked_paths(&[".env"]), OnDisk::Present, held));
+        use crate::project::vcs::Kind::{Git, Outpost};
+        let built = ["target/debug/a", "target/debug/b"];
+        let outpost = "target: outpost tracks 1 file(s) under the directory cargo builds into: \
+                       `outpost rm -r target` and ignore it";
         let fix = "copy it out, then `outpost rm` it, rotate what it holds, and ignore the name";
-        let want = format!(".env: tracked, and the name marks it as secret-bearing: {fix}");
-        assert_eq!(said, [want]);
+        let secret = format!(".env: tracked, and the name marks it as secret-bearing: {fix}");
+        let cases: [(&[&str], OnDisk, _, Vec<String>); 4] = [
+            (&built, OnDisk::Missing, Git, vec![]),
+            (
+                &built,
+                OnDisk::Present,
+                Git,
+                vec![TRACKED_TARGET.to_string()],
+            ),
+            (
+                &["target/debug/a"],
+                OnDisk::Present,
+                Outpost,
+                vec![outpost.to_string()],
+            ),
+            (&[".env"], OnDisk::Present, Outpost, vec![secret]),
+        ];
+        for (paths, on_disk, held, want) in cases {
+            let said = Finding::rendered(&unread(&tracked_paths(paths), on_disk, held));
+            assert_eq!(said, want, "{paths:?}");
+        }
     }
 
     #[test]
@@ -500,7 +516,7 @@ mod tests {
     #[test]
     fn a_token_in_the_file_npm_or_pip_reads_is_reported() {
         let text = format!("//registry.npmjs.org/:_authToken=npm_{}\n", "a1".repeat(18));
-        let found = faults(&tracked_paths(&[".npmrc", "web/.pypirc"]), &reads(&text));
+        let found = scanned(&[".npmrc", "web/.pypirc"], &text);
         assert_eq!(
             Finding::rendered(&found),
             [
@@ -597,19 +613,15 @@ mod tests {
         assert_eq!(read_text(&root, "over.toml"), None);
     }
 
-    fn git(root: &Path, args: &[&str]) {
-        let out = exec::run("git", args, root).unwrap();
-        assert!(out.success(), "git {args:?}: {}", out.stderr);
-    }
-
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_enumeration_is_what_git_tracks_and_not_what_the_directory_holds() {
-        let root = crate::testdir::make("hygiene-tracked");
-        std::fs::write(root.join("server.pem"), "placeholder\n").unwrap();
-        std::fs::write(root.join(".env"), "TOKEN=placeholder\n").unwrap();
-        std::fs::create_dir(root.join("target")).unwrap();
-        std::fs::write(root.join("target/out"), "").unwrap();
+        let held = [
+            ("server.pem", "placeholder\n"),
+            (".env", "TOKEN=placeholder\n"),
+            ("target/out", ""),
+        ];
+        let root = crate::testdir::tree("hygiene-tracked", &held);
         git(&root, &["init", "--quiet"]);
         git(&root, &["add", "server.pem", "target/out"]);
         let ctx = listed_by_git(&root);

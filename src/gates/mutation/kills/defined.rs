@@ -63,10 +63,10 @@ impl Named<'_> {
         });
     }
 
-    /// Visits what `visit` reaches under `name`.
-    fn under(&mut self, name: String, visit: impl FnOnce(&mut Self)) {
-        self.path.push(name);
-        visit(self);
+    /// Walks `node` with `walk`, with `name` on the path for each function found inside.
+    fn under<'n, N>(&mut self, node: &'n N, name: &impl ToString, walk: fn(&mut Self, &'n N)) {
+        self.path.push(name.to_string());
+        walk(self, node);
         self.path.pop();
     }
 
@@ -84,34 +84,28 @@ impl Named<'_> {
 
 impl<'ast> Visit<'ast> for Named<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        self.under(node.ident.to_string(), |it| {
-            syn::visit::visit_item_mod(it, node);
-        });
+        self.under(node, &node.ident, syn::visit::visit_item_mod);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         let name = self.type_name(&node.self_ty);
-        self.under(name, |it| syn::visit::visit_item_impl(it, node));
+        self.under(node, &name, syn::visit::visit_item_impl);
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        self.under(node.ident.to_string(), |it| {
-            syn::visit::visit_item_trait(it, node);
-        });
+        self.under(node, &node.ident, syn::visit::visit_item_trait);
     }
 
     crate::gates::rules::visit_each!(|me, node, walk| {
         me.take(node.span(), &node.sig, &node.block);
-        me.under(node.sig.ident.to_string(), |it| walk(it, node));
+        me.under(node, &node.sig.ident, walk);
     });
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         if let Some(block) = &node.default {
             self.take(node.span(), &node.sig, block);
         }
-        self.under(node.sig.ident.to_string(), |it| {
-            syn::visit::visit_trait_item_fn(it, node);
-        });
+        self.under(node, &node.sig.ident, syn::visit::visit_trait_item_fn);
     }
 }
 

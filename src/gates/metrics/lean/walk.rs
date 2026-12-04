@@ -86,9 +86,7 @@ pub(super) struct Lean<'a> {
 
 impl<'ast> Visit<'ast> for Lean<'_> {
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        if !prodlines::is_test_gated(&node.attrs) {
-            visit::visit_item_mod(self, node);
-        }
+        prodlines::visit_mod_unless(self, node, &prodlines::is_test_gated);
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {

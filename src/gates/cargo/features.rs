@@ -702,43 +702,34 @@ mod tests {
         );
     }
 
+    /// A package outside the root chock was given is left alone, and so is a package the
+    /// workspace does not hold: it is not this project's problem.
     #[test]
     fn a_package_outside_the_root_chock_was_given_is_left_alone() {
-        let json = r#"{"packages":[{"id":"a","name":"far","manifest_path":"/elsewhere/Cargo.toml",
+        let far = r#"{"packages":[{"id":"a","name":"far","manifest_path":"/elsewhere/Cargo.toml",
                       "features":{"stale":[]}}],"workspace_members":["a"]}"#;
-        assert_eq!(
-            faults(root(), json, &tree(&[(MANIFEST, "")])).unwrap(),
-            vec![]
-        );
-    }
-
-    #[test]
-    fn a_package_the_workspace_does_not_hold_is_not_this_projects_problem() {
-        let json = format!(
+        let vendored = format!(
             r#"{{"packages":[{{"id":"other","name":"vendored",
                "manifest_path":"{ROOT}/Cargo.toml","features":{{"stale":[]}}}}],
                "workspace_members":["me"]}}"#
         );
-        assert_eq!(
-            faults(root(), &json, &tree(&[(MANIFEST, "")])).unwrap(),
-            vec![]
-        );
-    }
-
-    /// What the gate finds in a scratch tree of `files`; it must run.
-    fn inspected(files: &[(&str, &str)]) -> Inspection {
-        inspect(&crate::testdir::Held::tree("gate-features", files)).unwrap()
+        for json in [far, vendored.as_str()] {
+            let found = faults(root(), json, &tree(&[(MANIFEST, "")])).unwrap();
+            assert_eq!(found, vec![], "{json}");
+        }
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_gate_runs_cargo_against_a_real_tree_and_reports_what_it_finds() {
         let manifest = format!("{FIXTURE}\n[features]\nstale = []\n");
-        let inspection = inspected(&[(MANIFEST, &manifest), ("src/lib.rs", "pub fn f() {}\n")]);
+        let files = [
+            (MANIFEST, manifest.as_str()),
+            ("src/lib.rs", "pub fn f() {}\n"),
+        ];
+        let inspection = crate::gates::testing::inspected("gate-features", inspect, &files);
         assert_eq!(inspection.blockers, Vec::new());
-        let first = inspection.debt.first().unwrap();
-        assert_eq!(first.file, MANIFEST);
-        assert_eq!(first.item.as_deref(), Some("fixture: stale"));
+        crate::gates::testing::first_at(&inspection.debt, MANIFEST, "fixture: stale");
     }
 
     /// Every feature is read, and the one cfg of a fixture directory is not the crate's own.
@@ -756,9 +747,7 @@ mod tests {
                 ("src/evals/fixtures/before.rs", fixture),
             ],
         ];
-        for files in trees {
-            assert_eq!(inspected(files), Inspection::default());
-        }
+        crate::gates::testing::each_clean("gate-features", inspect, &trees);
     }
 
     /// chock declares no feature, so its own tree must come out clean.

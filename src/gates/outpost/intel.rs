@@ -229,18 +229,11 @@ fn answers(read: &Dead) -> Result<(), String> {
 
 /// The shipped findings no root reaches, read against the sources in the tree at `ctx`.
 fn unrooted(found: &[Unreached], ctx: &Ctx) -> Result<Series, String> {
-    let entry_point = |path: &str, name: &str| {
-        // chock reads entry points only in Rust, so an entity in another language is left alone.
-        let Some(src) = rust_source(ctx, path)? else {
-            return Ok(true);
-        };
-        dead::is_entry_point(&src, name).map_err(|why| format!("{path}: {why}"))
-    };
+    // chock reads entry points only in Rust, so an entity in another language is left alone.
+    let entry_point =
+        |path: &str, name: &str| in_rust(ctx, path, true, |src| dead::is_entry_point(src, name));
     let named_by = |path: &str, name: &str| {
-        let Some(src) = rust_source(ctx, path)? else {
-            return Ok(BTreeSet::new());
-        };
-        dead::named_by(&src, name).map_err(|why| format!("{path}: {why}"))
+        in_rust(ctx, path, BTreeSet::new(), |src| dead::named_by(src, name))
     };
     let rooted = rooted(found, &entry_point, &named_by)?;
     keyed(found, &|path, name| {
@@ -259,17 +252,23 @@ type Judge<'a> = &'a dyn Fn(&str, &str) -> Result<bool, String>;
 /// The names the body of the function at a file and name writes.
 type Reader<'a> = &'a dyn Fn(&str, &str) -> Result<BTreeSet<String>, String>;
 
-/// The text of `path` when it is Rust, the one language chock reads entry points in.
-fn rust_source(ctx: &Ctx, path: &str) -> Result<Option<String>, String> {
+/// What `read` makes of the text of `path` when it is Rust, the one language chock reads entry
+/// points in, and `other` when it is not.
+fn in_rust<T>(
+    ctx: &Ctx,
+    path: &str,
+    other: T,
+    read: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
     if std::path::Path::new(path)
         .extension()
         .is_none_or(|ext| ext != "rs")
     {
-        return Ok(None);
+        return Ok(other);
     }
-    std::fs::read_to_string(ctx.root.join(path))
-        .map(Some)
-        .map_err(|e| format!("outpost indexed {path}, which chock cannot read: {e}"))
+    let src = std::fs::read_to_string(ctx.root.join(path))
+        .map_err(|e| format!("outpost indexed {path}, which chock cannot read: {e}"))?;
+    read(&src).map_err(|why| format!("{path}: {why}"))
 }
 
 /// The shipped findings an entry point reaches, itself included, through the names each reached
@@ -334,7 +333,7 @@ fn keyed(
 mod tests {
     use super::*;
     use crate::gates::outpost::{checked_from, checked_with};
-    use crate::gates::testing::assert_rendered;
+    use crate::gates::testing::{assert_rendered, said};
     use crate::run::baseline::Keep;
     use crate::testdir::Held;
 
@@ -357,31 +356,30 @@ mod tests {
         Ok(false)
     }
 
+    /// A function the graph and the tree both say nothing reaches is reported, and so is one the
+    /// tree names again where the graph knows all its callers.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_function_the_graph_and_the_tree_both_say_nothing_reaches_is_reported() {
-        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
-            {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production"}]}"#;
-        let series = unreferenced("intel-unreferenced", "fn helper() {}\n", json).unwrap();
-        assert_eq!(series.get("src/lib.rs#helper"), Some(21));
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_function_the_tree_names_again_is_reported_when_the_graph_knows_all_its_callers() {
+    fn a_function_nothing_reaches_is_reported_even_where_the_tree_names_it_again() {
         let lib = "fn helper() {}\nconst WHY: &str = \"helper\";\n#[test]\nfn t() { helper(); }\n";
-        let json = r#"{"files_indexed":1,"lines_unknown_callers":0,"found":[
-            {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production",
-             "callers":"tests_only"}]}"#;
-        let series = unreferenced("intel-named-again", lib, json).unwrap();
-        assert_eq!(series.get("src/lib.rs#helper"), Some(21));
+        let helper = r#""path":"src/lib.rs","name":"helper","lines":21,"origin":"production""#;
+        for (name, src, callers) in [
+            ("intel-unreferenced", "fn helper() {}\n", ""),
+            ("intel-named-again", lib, r#","callers":"tests_only""#),
+        ] {
+            let json = format!(
+                r#"{{"files_indexed":1,"lines_unknown_callers":0,"found":[{{{helper}{callers}}}]}}"#
+            );
+            let series = unreferenced(name, src, &json).unwrap();
+            assert_eq!(series.get("src/lib.rs#helper"), Some(21), "{name}");
+        }
     }
 
     #[test]
     fn an_outpost_that_does_not_set_apart_unknown_callers_is_refused() {
         let json = r#"{"files_indexed":1,"found":[
             {"path":"src/lib.rs","name":"helper","lines":21,"origin":"production"}]}"#;
-        let err = read_unreferenced(&said(json), &nowhere_ctx()).unwrap_err();
+        let err = read_unreferenced(&said(0, json, ""), &nowhere_ctx()).unwrap_err();
         assert!(err.ends_with("; update outpost"), "{err}");
     }
 
@@ -474,7 +472,7 @@ mod tests {
     fn unreferenced(name: &str, lib: &str, json: &str) -> Result<Series, String> {
         let manifest = ("Cargo.toml", "[package]\nname = \"p\"\n");
         let dir = Held::tree(name, &[manifest, ("src/lib.rs", lib)]);
-        read_unreferenced(&said(json), &dir)
+        read_unreferenced(&said(0, json, ""), &dir)
     }
 
     fn unreached(path: &str, name: &str, lines: u64, origin: &str) -> Unreached {
@@ -507,7 +505,7 @@ mod tests {
             {"language":null,"why":"no analyzer reads this language","files":3},
             {"language":"rust","why":"`cargo metadata --locked` failed","files":105}]}"#;
         assert_eq!(
-            read_unreferenced(&said(json), &nowhere_ctx()).unwrap_err(),
+            read_unreferenced(&said(0, json, ""), &nowhere_ctx()).unwrap_err(),
             "outpost could not read 105 Rust file(s): `cargo metadata --locked` failed"
         );
     }
@@ -653,14 +651,6 @@ mod tests {
         );
     }
 
-    fn said(stdout: &str) -> exec::Output {
-        exec::Output::of(Some(0), stdout, "")
-    }
-
-    fn refused() -> exec::Output {
-        exec::Output::of(Some(1), "", "not a repository")
-    }
-
     #[test]
     fn a_hazard_is_counted_against_the_file_that_holds_it() {
         let check = checked_with(
@@ -749,43 +739,44 @@ mod tests {
         (report, written)
     }
 
-    /// An older chock wrote a row for the lens left out now. No upgrade may ask for a new record,
-    /// so a run ignores that row at any count and the next record drops it.
+    /// A run ignores a row an older chock wrote for a lens left out now, and the next record keeps
+    /// only the first row. Any other row gone is a check that stopped.
     #[test]
-    fn a_record_row_for_a_lens_left_out_is_ignored_and_the_next_record_drops_it() {
-        let kept = Series([("hazard_flag_never_read".to_string(), 1)].into());
-        for count in [0, 4] {
-            let rows = [
-                ("hazard_flag_never_read", 1),
-                ("hazard_long_comment_block", count),
-            ];
-            let (report, written) = ruled_on(LENSES, &rows);
-            let why = report.cannot_run_reason.clone();
-            assert_eq!(report.verdict, crate::run::report::Verdict::Pass, "{why:?}");
-            assert_eq!(Finding::rendered(&report.findings), Vec::<String>::new());
-            assert_eq!(written, [kept.clone(), kept.clone()]);
-        }
-        let rows = [
-            ("src/a.rs#hazard_flag_never_read", 1),
-            ("src/b.rs#hazard_long_comment_block", 2),
+    fn a_record_row_for_a_lens_left_out_is_ignored_but_any_other_row_gone_stopped_measuring() {
+        use crate::run::report::Verdict::{Pass, Tripped};
+        let (flag, comment) = ("hazard_flag_never_read", "hazard_long_comment_block");
+        let (in_a, in_b) = (format!("src/a.rs#{flag}"), format!("src/b.rs#{comment}"));
+        let retired = "hazard_retired: not measured this run; the baseline records 0 hazard(s)";
+        let cases = [
+            (LENSES, [(flag, 1), (comment, 0)], Pass, None),
+            (LENSES, [(flag, 1), (comment, 4)], Pass, None),
+            (
+                HAZARDS,
+                [(in_a.as_str(), 1), (in_b.as_str(), 2)],
+                Pass,
+                None,
+            ),
+            (
+                LENSES,
+                [(flag, 1), ("hazard_retired", 0)],
+                Tripped,
+                Some(retired),
+            ),
         ];
-        let (report, written) = ruled_on(HAZARDS, &rows);
-        assert_eq!(report.verdict, crate::run::report::Verdict::Pass);
-        assert_eq!(report.baseline, Some(1));
-        let kept = Series([("src/a.rs#hazard_flag_never_read".to_string(), 1)].into());
-        assert_eq!(written, [kept.clone(), kept]);
-    }
-
-    /// Only a lens the gate leaves out is ignored: any other row gone is a check that stopped.
-    #[test]
-    fn a_record_row_for_any_other_lens_gone_still_stopped_measuring() {
-        let rows = [("hazard_flag_never_read", 1), ("hazard_retired", 0)];
-        let (report, _) = ruled_on(LENSES, &rows);
-        assert_eq!(report.verdict, crate::run::report::Verdict::Tripped);
-        assert_eq!(
-            Finding::rendered(&report.findings),
-            ["hazard_retired: not measured this run; the baseline records 0 hazard(s)"]
-        );
+        for (gate, rows, verdict, stopped) in cases {
+            let (report, written) = ruled_on(gate, &rows);
+            let case = format!("{rows:?}: {:?}", report.cannot_run_reason);
+            assert_eq!(report.verdict, verdict, "{case}");
+            let findings = Finding::rendered(&report.findings);
+            assert_eq!(findings, stopped.into_iter().collect::<Vec<_>>(), "{case}");
+            let [(first, _), _] = rows;
+            let kept = Series([(first.to_string(), 1)].into());
+            assert!(
+                verdict == Tripped || written == [kept.clone(), kept],
+                "{case}"
+            );
+            assert!(report.baseline == Some(1) || first == flag, "{case}");
+        }
         assert!(!leaves_out(HAZARDS.name, "hazard_long_comment_block"));
         assert!(!leaves_out("measures", "hazard_long_comment_block"));
     }
@@ -855,8 +846,11 @@ mod tests {
 
     #[test]
     fn an_index_that_read_nothing_is_not_a_tree_everything_is_reached_in() {
-        let err = read_unreferenced(&said(r#"{"files_indexed":0,"found":[]}"#), &nowhere_ctx())
-            .unwrap_err();
+        let err = read_unreferenced(
+            &said(0, r#"{"files_indexed":0,"found":[]}"#, ""),
+            &nowhere_ctx(),
+        )
+        .unwrap_err();
         assert_eq!(err, "outpost read no files, so no reference ran");
     }
 
@@ -876,13 +870,14 @@ mod tests {
 
     #[test]
     fn a_tree_outpost_refused_stops_either_gate() {
-        assert!(super::super::checked(&refused()).is_err());
-        assert!(read_unreferenced(&refused(), &nowhere_ctx()).is_err());
+        let refused = said(1, "", "not a repository");
+        assert!(super::super::checked(&refused).is_err());
+        assert!(read_unreferenced(&refused, &nowhere_ctx()).is_err());
     }
 
     #[test]
     fn a_contract_this_chock_does_not_read_is_refused() {
-        let ahead = said(r#"{"contract": 2, "measures": []}"#);
+        let ahead = said(0, r#"{"contract": 2, "measures": []}"#, "");
         assert_eq!(
             super::super::checked(&ahead).unwrap_err(),
             "outpost speaks contract 2 and this chock reads 1; upgrade chock"
@@ -891,7 +886,7 @@ mod tests {
 
     #[test]
     fn output_in_a_shape_chock_does_not_know_stops_either_gate() {
-        let unreadable = said("not json");
+        let unreadable = said(0, "not json", "");
         for (err, what) in [
             (super::super::checked(&unreadable).unwrap_err(), "check"),
             (

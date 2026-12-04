@@ -137,39 +137,18 @@ mod tests {
     #[test]
     fn documentation_scopes_keep_all_feature_arguments() {
         let flags = ["--features".to_string(), "testkit".to_string()];
-        assert_eq!(
-            invocation(None, &flags),
-            [
-                "doc",
-                "--no-deps",
-                "--keep-going",
-                "--workspace",
-                "--features",
-                "testkit"
-            ]
-        );
-        assert_eq!(
-            invocation(Some("first"), &flags),
-            [
-                "doc",
-                "--no-deps",
-                "--keep-going",
-                "-p",
-                "first",
-                "--features",
-                "testkit"
-            ]
-        );
+        for (package, scope) in [(None, "--workspace"), (Some("first"), "-p first")] {
+            let asked = invocation(package, &flags).join(" ");
+            let want = format!("doc --no-deps --keep-going {scope} --features testkit");
+            assert_eq!(asked, want, "{scope}");
+        }
     }
 
     #[test]
     fn every_package_is_checked_and_a_failure_never_becomes_a_partial_pass() {
         let scopes = [Some("first".into()), Some("second".into())];
         let calls = std::cell::RefCell::new(Vec::new());
-        let run = |args: &[&str]| {
-            calls.borrow_mut().push(args.join(" "));
-            Ok(exec::Output::of(Some(0), "", ""))
-        };
+        let run = crate::gates::testing::recorded(&calls, exec::Output::of(Some(0), "", ""));
         assert_eq!(
             checked(Path::new("/w"), &scopes, &[], &run).unwrap(),
             Outcome::passed()
@@ -243,12 +222,11 @@ mod tests {
     fn one_workspace_run_names_every_failing_package() {
         let cargo = |args: &[&str]| {
             let first = "error: unresolved link\n --> crates/a/src/lib.rs:1:5\n";
-            let rest = if args.contains(&"--keep-going") {
-                "error: unresolved link\n --> crates/b/src/lib.rs:2:5\n"
-            } else {
-                ""
-            };
-            Ok(exec::Output::of(Some(101), "", &format!("{first}{rest}")))
+            let rest = args
+                .contains(&"--keep-going")
+                .then_some("error: unresolved link\n --> crates/b/src/lib.rs:2:5\n");
+            let said = format!("{first}{}", rest.unwrap_or_default());
+            Ok(exec::Output::of(Some(101), "", &said))
         };
         let outcome = checked(Path::new("/w"), &[None], &[], &cargo).unwrap();
         let files: Vec<String> = outcome.findings.into_iter().map(|f| f.file).collect();

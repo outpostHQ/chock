@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use side::Side;
+use side::{Case, Side};
 
 /// The command line of `chock oracle`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -466,8 +466,8 @@ fn judged(plan: &Plan, scenario: &Scenario, old: &Ran, new: &Ran) -> Value {
 /// One scenario on both builds at once, each in its own directories.
 fn both(plan: &Plan, n: usize, scenario: &Scenario) -> Result<(Ran, Ran), String> {
     let base = plan.scratch.join(n.to_string());
-    let side =
-        |binary: &Path, name: &str| Side::made(plan, scenario, binary, base.join(name))?.ran();
+    let case = Case { plan, scenario };
+    let side = |binary: &Path, name: &str| Side::made(case, binary, base.join(name))?.ran();
     let (new, old) = std::thread::scope(|scope| {
         let old = scope.spawn(|| side(&plan.old, "old"));
         (side(&plan.new, "new"), old.join())
@@ -763,12 +763,7 @@ mod tests {
 
     #[test]
     fn the_first_path_two_trees_hold_differently_is_named_whichever_side_has_it() {
-        let tree = |files: &[(&str, u64)]| -> BTreeMap<String, u64> {
-            files
-                .iter()
-                .map(|(path, hash)| ((*path).to_string(), *hash))
-                .collect()
-        };
+        let tree = crate::testdir::keyed::<u64>;
         let old = tree(&[("a", 1), ("m", 2), ("z", 3)]);
         assert_eq!(first_unlike(&old, &old), None);
         let changed = tree(&[("a", 1), ("m", 9), ("z", 8)]);
@@ -891,8 +886,8 @@ mod tests {
     #[test]
     fn a_file_that_may_run_and_a_link_are_each_told_from_a_plain_file() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = crate::testdir::tree("oracle-kinds", &[("tool", "same"), ("plain", "same")]);
-        std::os::unix::fs::symlink("plain", dir.join("link")).unwrap();
+        let files = [("tool", "same"), ("plain", "same")];
+        let dir = crate::testdir::linked("oracle-kinds", &files, &[("plain", "link")]);
         let (plain, link) = (
             held(&dir.join("plain")).unwrap(),
             held(&dir.join("link")).unwrap(),
@@ -986,17 +981,11 @@ mod tests {
         (report, row)
     }
 
-    /// `first_row`, with `flag` naming a file that holds `line` as its one JSON line.
-    fn flagged(
-        name: &str,
-        corpus: &str,
-        flag: &str,
-        line: &Value,
-        verdict: &str,
-    ) -> (Report, Value) {
+    /// A new scratch directory with a file that holds `line` as its one JSON line, and its path.
+    fn line_file(name: &str, line: &Value) -> (crate::testdir::Scratch, String) {
         let held = crate::testdir::tree(name, &[("lines.jsonl", &format!("{line}\n"))]);
-        let path = held.join("lines.jsonl");
-        first_row(name, corpus, &[(flag, path.to_str().unwrap())], verdict)
+        let path = held.join("lines.jsonl").to_str().unwrap().to_string();
+        (held, path)
     }
 
     #[cfg(unix)]
@@ -1056,7 +1045,8 @@ mod tests {
         let script = each("echo new >&2", "echo old >&2");
         let allow = json!({"scenario": "warns", "field": "stderr", "reason": "a warning went"});
         let warns = scenario("warns", &script);
-        let (report, row) = flagged("oracle-allowed", &warns, "--allow", &allow, "allowed");
+        let (_held, allow) = line_file("oracle-allow", &allow);
+        let (report, row) = first_row("oracle-allowed", &warns, &[("--allow", &allow)], "allowed");
         assert_eq!(row.pointer("/differences/0/field").unwrap(), "stderr");
         assert_eq!(row.pointer("/allowed/0/reason").unwrap(), "a warning went");
         assert_eq!(report.code(), 0);
@@ -1067,7 +1057,8 @@ mod tests {
     fn text_a_rule_covers_is_equal_and_the_report_counts_what_the_rule_replaced() {
         let ids = scenario("ids", &each("echo id 0123abcd9", "echo id fedcba987"));
         let rules = json!({"kind": "hex", "min": 8, "token": "<ID>"});
-        let (report, _) = flagged("oracle-normal", &ids, "--normalize", &rules, "equal");
+        let (_held, normal) = line_file("oracle-rules", &rules);
+        let (report, _) = first_row("oracle-normal", &ids, &[("--normalize", &normal)], "equal");
         assert_eq!(report.hits.get("<ID>"), Some(&2));
         first_row("oracle-unruled", &ids, &[], "different");
     }

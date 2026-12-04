@@ -93,16 +93,12 @@ fn escaped(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::asked::Asked;
-    use super::super::samples::{COPY, paired};
+    use super::super::samples::{COPY, reported};
     use super::*;
 
     fn shown(files: &[(&str, &str)]) -> String {
-        let (tree, pairs) = paired(files);
-        page(
-            &tree,
-            &Report::of(&tree, &pairs, &Asked::read(&[]).unwrap(), None),
-        )
+        let (tree, report) = reported(files, &[]);
+        page(&tree, &report)
     }
 
     #[test]

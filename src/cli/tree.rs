@@ -67,6 +67,13 @@ fn dir_or_here(named: Option<&str>) -> Result<PathBuf, String> {
     }
 }
 
+/// The one path `rest` may name; naming more is refused with `refusal`.
+fn at_most_one<'a>(rest: &[&'a str], refusal: String) -> Result<Option<&'a str>, Stop> {
+    (rest.len() < 2)
+        .then(|| rest.first().copied())
+        .ok_or(Stop::Usage(refusal))
+}
+
 /// A report on stdout, as JSON or as text for a person.
 fn shown(format: Format, as_json: &str, as_text: &str) {
     if format == Format::Json {
@@ -77,11 +84,10 @@ fn shown(format: Format, as_json: &str, as_text: &str) {
 }
 
 fn long_comments(rest: &[&str], format: Format) -> Result<u8, Stop> {
-    let ([] | [_]) = rest else {
-        return Err(Stop::Usage("slop takes at most one path".to_string()));
-    };
-    let root = dir_or_here(rest.first().copied())
-        .map_err(|why| format!("{why}; `chock edited PATH` checks one file"))?;
+    let root = at_most_one(rest, "slop takes at most one path".to_string()).and_then(|path| {
+        dir_or_here(path)
+            .map_err(|why| Stop::from(format!("{why}; `chock edited PATH` checks one file")))
+    })?;
     let hits = slop::scan(&root)?;
     let as_json = slop::render_json(&hits, &root, VERSION);
     shown(format, &as_json, &slop::render(&hits, &root));
@@ -116,10 +122,10 @@ fn served(name: &str, rest: &[&str]) -> Result<u8, Stop> {
         .iter()
         .position(|word| *word == "--with" && name == "lsp");
     let (rest, with) = rest.split_at(at.unwrap_or(rest.len()));
-    let ([] | [_]) = rest else {
-        return Err(Stop::Usage(format!("{name} takes at most one directory")));
-    };
-    let root = dir_or_here(rest.first().copied())?;
+    let root = dir_or_here(at_most_one(
+        rest,
+        format!("{name} takes at most one directory"),
+    )?)?;
     // The bridge reads stdin on a thread of its own, so it is locked only here.
     let input = || std::io::stdin().lock();
     let mut output = std::io::stdout().lock();

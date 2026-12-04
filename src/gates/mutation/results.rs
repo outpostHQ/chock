@@ -32,11 +32,8 @@ impl Results {
         let made = |error: std::io::Error| {
             format!("cannot make a directory for mutest's results: {error}")
         };
-        let parent = root.join("target/test-scratch");
-        crate::project::document::rooted(&parent).map_err(made)?;
-        std::fs::create_dir_all(&parent).map_err(made)?;
-        let stamp = crate::project::document::stamp();
-        let directory = parent.join(format!("mutest-results-{}-{stamp}", std::process::id()));
+        let directory =
+            crate::project::document::scratch_path(root, "mutest-results", "").map_err(made)?;
         std::fs::create_dir(&directory).map_err(made)?;
         Ok(Self {
             directory,
@@ -364,18 +361,13 @@ fn killed_in(
     evaluation: &str,
     reads: Reads,
 ) -> Result<Vec<(Mutation, Verdict, Vec<String>)>, String> {
-    let each = reads == Reads::EachTest;
     let judged = verdicts(mutations, evaluation)?;
     let (_, tests, matrix) = parsed(mutations, evaluation)?;
-    let rows = if each {
-        matrix.test_detections
+    let rows = if reads == Reads::EachTest {
+        lined_up(matrix, &tests, judged.len())?
     } else {
         Vec::new()
     };
-    let fits = rows.iter().all(|row| row.len() == judged.len());
-    if each && (rows.len() != tests.len() || !fits) {
-        return Err("mutest's tests do not line up with their detections".to_string());
-    }
     let killed = |at: usize| {
         let named = tests.iter().zip(&rows);
         let mark = |row: &String| row.as_bytes().get(at).copied();
@@ -389,6 +381,17 @@ fn killed_in(
     Ok(numbered
         .map(|(at, (mutation, verdict))| (mutation, verdict, killed(at)))
         .collect())
+}
+
+/// The rows of `matrix`, once it holds one for each of `tests` and each row a mark for each of
+/// the `mutations`.
+fn lined_up(matrix: Matrix, tests: &[Test], mutations: usize) -> Result<Vec<String>, String> {
+    let rows = matrix.test_detections;
+    let fits = rows.iter().all(|row| row.len() == mutations);
+    if rows.len() != tests.len() || !fits {
+        return Err("mutest's tests do not line up with their detections".to_string());
+    }
+    Ok(rows)
 }
 
 /// One target's mutations, its tests, and its one evaluation of them.
@@ -427,11 +430,7 @@ fn tested_in(
     ids: &mut Ids,
 ) -> Result<Vec<Tested>, String> {
     let (mutations, tests, matrix) = parsed(mutations, evaluation)?;
-    let rows = matrix.test_detections;
-    let fits = rows.iter().all(|row| row.len() == mutations.len());
-    if rows.len() != tests.len() || !fits {
-        return Err("mutest's tests do not line up with their detections".to_string());
-    }
+    let rows = lined_up(matrix, &tests, mutations.len())?;
     let numbered: Vec<usize> = mutations
         .iter()
         .map(|mutation| {
@@ -600,28 +599,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tests_that_do_not_line_up_with_their_detections_are_refused() {
-        let ops = mutations(&["call_delete", "eq_op_invert"]);
-        let mut ids = Ids::new();
-        let refused = "mutest's tests do not line up with their detections".to_string();
-        let short = tested("DD", &[("t::a", "D")]);
-        assert_eq!(tested_in("p", &ops, &short, &mut ids), Err(refused.clone()));
-        let unnamed =
-            tested("DD", &[]).replace(r#""test_detections":[]"#, r#""test_detections":["DD"]"#);
-        assert_eq!(tested_in("p", &ops, &unnamed, &mut ids), Err(refused));
-        let fitting = tested("DD", &[("t::a", "-D")]);
-        let one = Tested {
-            target: "p".to_string(),
-            name: "t::a".to_string(),
-            detected: vec![1],
-        };
-        assert_eq!(tested_in("p", &ops, &fitting, &mut ids), Ok(vec![one]));
-    }
-
+    /// Tests that do not line up with their detections are refused where each test is read, and
+    /// only there.
     #[test]
     fn only_a_run_that_reads_each_test_refuses_tests_that_do_not_line_up() {
         let ops = mutations(&["call_delete", "eq_op_invert"]);
+        let mut ids = Ids::new();
         let named = |evaluation: &str, reads| {
             let killed = killed_in(&ops, evaluation, reads)?;
             Ok::<_, String>(
@@ -631,18 +614,31 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        let refused = Err("mutest's tests do not line up with their detections".to_string());
+        let refused = "mutest's tests do not line up with their detections".to_string();
         let short = tested("DD", &[("t::a", "D")]);
-        assert_eq!(named(&short, Reads::EachTest), refused);
         let unnamed =
             tested("DD", &[]).replace(r#""test_detections":[]"#, r#""test_detections":["DD"]"#);
-        assert_eq!(named(&unnamed, Reads::EachTest), refused);
+        for (case, evaluation) in [("short", short.as_str()), ("unnamed", unnamed.as_str())] {
+            let each = tested_in("p", &ops, evaluation, &mut ids);
+            assert_eq!(each, Err(refused.clone()), "{case}");
+            assert_eq!(
+                named(evaluation, Reads::EachTest),
+                Err(refused.clone()),
+                "{case}"
+            );
+        }
         let none: Vec<String> = Vec::new();
         assert_eq!(
             named(&short, Reads::VerdictOnly),
             Ok(vec![none.clone(), none.clone()])
         );
         let fitting = tested("DD", &[("t::a", "-D")]);
+        let one = Tested {
+            target: "p".to_string(),
+            name: "t::a".to_string(),
+            detected: vec![1],
+        };
+        assert_eq!(tested_in("p", &ops, &fitting, &mut ids), Ok(vec![one]));
         let by_a = vec!["t::a".to_string()];
         assert_eq!(named(&fitting, Reads::EachTest), Ok(vec![none, by_a]));
     }
@@ -714,12 +710,7 @@ mod tests {
     }
 
     fn named(operator: &str, line: u32) -> Survivor {
-        Survivor {
-            operator: operator.into(),
-            file: "src/a.rs".into(),
-            line,
-            what: format!("change {line}"),
-        }
+        Survivor::in_a(operator, line, &format!("change {line}"))
     }
 
     #[test]

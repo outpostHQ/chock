@@ -186,6 +186,11 @@ mod tests {
 
     #[test]
     fn each_scalar_keeps_the_line_it_starts_on() {
+        assert_eq!(
+            only("a: 1\n---\nb: 2\n"),
+            Node::Map(Vec::new()),
+            "two documents"
+        );
         let document = only("a: 1\nb:\n  - x\n  - {c: y}\n");
         assert_eq!(document.get("a"), Some(&scalar("1", 1)));
         let items = document.get("b").map_or_default(Node::items);

@@ -1,8 +1,9 @@
 //! Code for the tests. The same seed gives the same code.
 #![cfg(test)]
 
-use super::asked::Lines;
+use super::asked::{Asked, Lines};
 use super::find::{LIMITS, Pair};
+use super::report::Report;
 use super::{Tree, written};
 
 /// A generator of numbers that needs no crate.
@@ -82,6 +83,13 @@ pub(crate) fn paired(files: &[(&str, &str)]) -> (Tree, Vec<Pair>) {
     let tree = tree(files);
     let pairs = tree.pairs(LIMITS, None);
     (tree, pairs)
+}
+
+/// The tree of some files, and its report on the whole tree as `words` ask for it.
+pub(crate) fn reported(files: &[(&str, &str)], words: &[&str]) -> (Tree, Report) {
+    let (tree, pairs) = paired(files);
+    let report = Report::of(&tree, &pairs, &Asked::read(words).unwrap(), None);
+    (tree, report)
 }
 
 pub(crate) fn lines(file: &str, first: u32, last: u32) -> Lines {

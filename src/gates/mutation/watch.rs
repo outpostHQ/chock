@@ -89,9 +89,9 @@ impl Watch {
     }
 
     pub(crate) fn poll(&mut self) -> Result<(), String> {
-        self.inspect_directory()?;
         let mut seen = Vec::new();
-        for entry in std::fs::read_dir(&self.directory).map_err(|error| error.to_string())? {
+        let directory = self.inspect_directory()?;
+        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             let name = entry
                 .file_name()
@@ -139,7 +139,8 @@ impl Watch {
         Ok(())
     }
 
-    fn inspect_directory(&self) -> Result<(), String> {
+    /// The private directory, once it is still the one the watch made, owner-only.
+    fn inspect_directory(&self) -> Result<&Path, String> {
         let metadata = self
             .directory
             .symlink_metadata()
@@ -150,7 +151,7 @@ impl Watch {
         {
             return Err("private mutation progress directory changed".to_string());
         }
-        Ok(())
+        Ok(&self.directory)
     }
 
     pub(crate) fn complete(&mut self) -> Result<(), String> {
@@ -170,8 +171,7 @@ impl Watch {
     }
 
     pub(crate) fn accept(&self) -> Result<(), String> {
-        self.inspect_directory()?;
-        std::fs::remove_dir_all(&self.directory)
+        std::fs::remove_dir_all(self.inspect_directory()?)
             .map_err(|error| format!("cannot remove completed mutation progress: {error}"))
     }
 
@@ -254,6 +254,7 @@ mod tests {
     use std::time::Duration;
 
     const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+    const OVERLONG: &str = "mutation progress record exceeds its byte limit";
 
     fn setup() -> (crate::testdir::Scratch, Watch, PathBuf) {
         let root = crate::testdir::make("mutation-watch");
@@ -270,11 +271,11 @@ mod tests {
         // The instance the journal's name carries, as each harness of a run writes its own.
         let name = file.file_stem().unwrap().to_str().unwrap();
         let instance = name.rsplit('-').next().unwrap();
-        let mut row = json!({"schema":"mutest-progress","version":1,"event":event,
-            "nonce":watch.nonce,"instance_id":instance,"seq":seq,"elapsed_ms":0});
+        let mut row = crate::gates::mutation::progress::tests::row(event, seq, 0, fields);
+        let named = json!({"nonce": watch.nonce, "instance_id": instance});
         row.as_object_mut()
             .unwrap()
-            .extend(serde_json::from_value::<serde_json::Map<String, Value>>(fields).unwrap());
+            .extend(named.as_object().unwrap().clone());
         let mut out = OpenOptions::new()
             .create(true)
             .append(true)
@@ -316,6 +317,24 @@ mod tests {
     fn ended(watch: &Watch, file: &Path, seq: u64, exit_code: i32) {
         let end = json!({"status":"completed","exit_code":exit_code});
         append(watch, file, seq, "terminal", end);
+    }
+
+    /// The rows after the header of a harness that completed with `exit_code`.
+    fn closed(watch: &Watch, file: &Path, exit_code: i32) {
+        append(watch, file, 1, "phase", json!({"phase":"evaluation"}));
+        ended(watch, file, 2, exit_code);
+    }
+
+    /// What `journal` makes of `file` now, which has to be `want`.
+    fn reads(journal: &mut Journal, file: &Path, want: Result<(), &str>) {
+        let read = journal.update(file, Instant::now());
+        assert_eq!(read, want.map_err(str::to_string));
+    }
+
+    /// The watch refuses its next poll for a reason that holds `why`.
+    fn refused(watch: &mut Watch, why: &str) {
+        let error = watch.poll().unwrap_err();
+        assert!(error.contains(why), "{error}");
     }
 
     /// A new owner-only file at `path`, open for writing.
@@ -363,13 +382,14 @@ mod tests {
         let marker = watch.directory.join("replacement-marker");
         std::fs::write(&marker, b"not accepted evidence").unwrap();
         let expected = Err("private mutation progress directory changed".into());
-        assert_eq!(watch.inspect_directory(), expected);
+        assert_eq!(watch.inspect_directory().map(|_| ()), expected);
         assert_eq!(watch.accept(), expected);
         assert_eq!(std::fs::read(marker).unwrap(), b"not accepted evidence");
     }
 
     /// A directory the watch cannot empty, and a random source it cannot read, each say why.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not model a directory's permissions")]
     fn a_progress_directory_that_cannot_be_removed_is_kept_and_says_why() {
         let (_root, watch, _) = setup();
         let locked = watch.directory.join("locked");
@@ -493,8 +513,7 @@ mod tests {
     /// One harness's whole journal, as mutest writes it for a test binary that it ran to the end.
     fn finished(watch: &Watch, file: &Path) {
         header(watch, file);
-        append(watch, file, 1, "phase", json!({"phase":"evaluation"}));
-        ended(watch, file, 2, 0);
+        closed(watch, file, 0);
     }
 
     #[test]
@@ -520,12 +539,9 @@ mod tests {
             .spawn()
             .unwrap();
         let unreaped = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-        let exited = rustix::process::waitid(WaitId::Pid(Pid::from_child(&child)), unreaped);
+        rustix::process::waitid(WaitId::Pid(Pid::from_child(&child)), unreaped).unwrap();
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id()));
-        let result = exited
-            .map_err(|error| error.to_string())
-            .and(stat.map_err(|error| error.to_string()))
-            .and_then(|stat| process_ticks(Ok(stat)))
+        let result = process_ticks(stat)
             .and_then(|ticks| ticks.ok_or_else(|| "fixture child lost its status".to_string()))
             .and_then(|ticks| correlate(child.id(), ticks, "/fixture/exited"));
         let cleanup = child.kill();
@@ -566,8 +582,7 @@ mod tests {
             assert_eq!(observed_header.pid, std::process::id());
             assert_eq!(observed_header.instance_id, INSTANCE);
             assert_eq!(crate::exec::Watchdog::poll(&mut watch), Ok(()));
-            append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
-            ended(&watch, &file, 2, 0);
+            closed(&watch, &file, 0);
             assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
             assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
         }
@@ -627,12 +642,10 @@ mod tests {
                 .seek(SeekFrom::End(0))
                 .unwrap();
             journal.read = FILE_LIMIT;
-            assert_eq!(journal.update(&file, Instant::now()), Ok(()));
+            reads(&mut journal, &file, Ok(()));
             writer.set_len(FILE_LIMIT + 1).unwrap();
-            assert_eq!(
-                journal.update(&file, Instant::now()),
-                Err("mutation progress was replaced, truncated, or exceeded its bound".into())
-            );
+            let changed = "mutation progress was replaced, truncated, or exceeded its bound";
+            reads(&mut journal, &file, Err(changed));
         }
 
         #[test]
@@ -642,20 +655,16 @@ mod tests {
             let partial = vec![b' '; LINE_LIMIT - 1];
             writer.write_all(&partial).unwrap();
             let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-            assert_eq!(journal.update(&file, Instant::now()), Ok(()));
+            reads(&mut journal, &file, Ok(()));
             assert_eq!(journal.partial, partial);
             writer.write_all(b" ").unwrap();
-            assert_eq!(
-                journal.update(&file, Instant::now()),
-                Err("mutation progress record exceeds its byte limit".into())
-            );
+            reads(&mut journal, &file, Err(OVERLONG));
         }
 
         #[test]
         fn current_completed_records_are_accepted_and_removed_after_use() {
             let (_root, mut watch, file) = headed();
-            append(&watch, &file, 1, "phase", json!({"phase":"evaluation"}));
-            ended(&watch, &file, 2, 2);
+            closed(&watch, &file, 2);
             assert_eq!(watch.complete(), Ok(()));
             watch.accept().unwrap();
             assert!(!kept_after(watch));
@@ -709,14 +718,14 @@ mod tests {
                 Err("mutation progress file was removed during execution".into())
             );
             header(&watch, &file);
-            assert!(watch.poll().unwrap_err().contains("replaced"));
+            refused(&mut watch, "replaced");
         }
 
         #[test]
         fn progress_permissions_and_size_limits_are_checked() {
             let (_root, mut watch, file) = headed();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(watch.poll().unwrap_err().contains("owner-only"));
+            refused(&mut watch, "owner-only");
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             let mut journal = Journal::open(&file, &watch.nonce).unwrap();
             written(&file).set_len(FILE_LIMIT + 1).unwrap();
@@ -734,12 +743,7 @@ mod tests {
                 .directory
                 .join(format!("{}-1-{INSTANCE}.jsonl", watch.nonce));
             std::fs::rename(&file, &renamed).unwrap();
-            assert!(
-                watch
-                    .poll()
-                    .unwrap_err()
-                    .contains("filename does not match")
-            );
+            refused(&mut watch, "filename does not match");
             std::fs::set_permissions(&watch.directory, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
             assert_eq!(
@@ -794,10 +798,7 @@ mod tests {
             let (_other, watch, file) = setup();
             created(&file).write_all(&vec![b'x'; LINE_LIMIT]).unwrap();
             let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-            assert_eq!(
-                journal.update(&file, Instant::now()),
-                Err("mutation progress record exceeds its byte limit".into())
-            );
+            reads(&mut journal, &file, Err(OVERLONG));
             assert!(journal_name(&format!("{}-1-bad.jsonl", watch.nonce), &watch.nonce).is_err());
         }
 
@@ -816,7 +817,7 @@ mod tests {
             );
             watch.poll().unwrap();
             watch.started = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
-            assert!(watch.poll().unwrap_err().contains("invocation 7 exceeded"));
+            refused(&mut watch, "invocation 7 exceeded");
         }
     }
 }

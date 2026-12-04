@@ -145,6 +145,12 @@ mod tests {
         report
     }
 
+    /// A run where `fmt` passed and `lint` tripped on `findings`, then the `rest`.
+    fn linted(findings: Vec<Finding>, rest: Vec<GateReport>) -> Run {
+        let gates = [GateReport::passing("fmt"), tripped(findings)];
+        Run::new("0.6.0", gates.into_iter().chain(rest).collect())
+    }
+
     #[test]
     fn a_finding_is_an_error_at_its_file_and_line_under_the_checkout() {
         let found = Finding::at("src/a.rs", "50% done,\nthen: more")
@@ -152,21 +158,17 @@ mod tests {
             .line(7);
         let mut stopped = GateReport::new("miri", Verdict::CannotRun, "chock run miri");
         stopped.cannot_run_reason = Some("miri is not installed".into());
-        let gates = vec![
-            GateReport::passing("fmt"),
-            tripped(vec![found, Finding::at("", "the build failed")]),
-            stopped,
-        ];
+        let run = linted(
+            vec![found, Finding::at("", "the build failed")],
+            vec![stopped],
+        );
         let expected = [
             "::error file=crates/x/src/a.rs,line=7,title=chock lint::clippy::todo: 50%25 done,%0A\
              then: more (run again: chock run lint)",
             "::error title=chock lint::the build failed (run again: chock run lint)",
             "::error title=chock miri could not run::miri is not installed",
         ];
-        assert_eq!(
-            annotations(&Run::new("0.6.0", gates), "crates/x/"),
-            expected
-        );
+        assert_eq!(annotations(&run, "crates/x/"), expected);
     }
 
     #[test]
@@ -189,14 +191,11 @@ mod tests {
 
     #[test]
     fn the_summary_lists_each_gate_and_the_totals() {
-        let gates = vec![
-            GateReport::passing("fmt"),
-            tripped(vec![Finding::at("src/a.rs", "unused")]),
-        ];
+        let run = linted(vec![Finding::at("src/a.rs", "unused")], Vec::new());
         let expected = "### chock\n\n| gate | result | findings | run again |\n| --- | --- | ---: | \
                         --- |\n| `fmt` | ok | 0 | `chock run fmt` |\n| `lint` | TRIPPED | 1 | `chock \
                         run lint` |\n\n1 passed, 1 tripped, 0 could not run.\n";
-        assert_eq!(summary(&Run::new("0.6.0", gates)), expected);
+        assert_eq!(summary(&run), expected);
     }
 
     #[test]

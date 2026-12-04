@@ -12,6 +12,7 @@ use super::find::of;
 use super::group::{Group, Place, copied, groups};
 use super::plan::{Block, Match, Plan, Range, Side, Value, said};
 use super::since::Changed;
+use crate::run::report::listed;
 
 /// Lines of a file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -55,11 +56,11 @@ pub(crate) struct Differs {
 }
 
 impl From<&(usize, Block)> for Differs {
-    fn from((place, block): &(usize, Block)) -> Self {
+    fn from(&(place, (first, other)): &(usize, Block)) -> Self {
         Self {
-            place: *place,
-            first: block.left,
-            other: block.right,
+            place,
+            first,
+            other,
         }
     }
 }
@@ -207,13 +208,12 @@ impl Report {
                 row.places.len(),
                 row.removable_lines
             );
-            for place in row.places.iter().take(PLACES) {
-                let _ = writeln!(out, "  {}", place.said());
-            }
-            if row.places.len() > PLACES {
-                let more = row.places.len().saturating_sub(PLACES);
-                let _ = writeln!(out, "  and {more} more; `--json` has each one");
-            }
+            out.push_str(&listed(
+                &row.places,
+                PLACES,
+                At::said,
+                "; `--json` has each one",
+            ));
             if let Some(plan) = &row.plan {
                 let _ = writeln!(out, "  plan: {plan}");
             }
@@ -317,10 +317,7 @@ impl Two {
                 .flat_map(|found| &found.values)
                 .cloned()
                 .collect(),
-            blocks: alike
-                .flat_map(|found| &found.blocks)
-                .map(|block| (block.left, block.right))
-                .collect(),
+            blocks: alike.flat_map(|found| &found.blocks).copied().collect(),
         }
     }
 
@@ -354,25 +351,19 @@ impl Two {
 
 #[cfg(test)]
 mod tests {
-    use super::super::samples::{COPY, code, paired};
+    use super::super::samples::{COPY, code, paired, reported};
     use super::*;
-
-    /// The report on some files, as `words` ask for it.
-    fn report(files: &[(&str, &str)], words: &[&str], changed: Option<&Changed>) -> Report {
-        let (tree, pairs) = paired(files);
-        Report::of(&tree, &pairs, &Asked::read(words).unwrap(), changed)
-    }
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
     #[test]
     fn a_report_counts_the_lines_and_shows_each_group_with_its_plan() {
         let other = COPY.replace("limit", "most");
-        let mut report = report(
+        let mut report = reported(
             &[("a.rs", COPY), ("b.rs", &other), ("c.rs", "x();\n\n")],
             &[],
-            None,
-        );
+        )
+        .1;
         report.left_out = 2;
         assert_eq!(
             report.render(),
@@ -408,18 +399,21 @@ mod tests {
             ("c.rs", COPY),
             ("d.rs", "x();\ny();\n"),
         ];
-        let changed = Changed::from([
-            ("b.rs".to_string(), vec![(1, 2), (6, 6)]),
-            ("d.rs".to_string(), vec![(2, 2)]),
-        ]);
-        let found = report(&files, &["--since", "main"], Some(&changed));
+        let since = |changed: &[(&str, Vec<(u32, u32)>)]| {
+            let changed = changed
+                .iter()
+                .map(|(file, lines)| (file.to_string(), lines.clone()));
+            let (tree, pairs) = paired(&files);
+            let asked = Asked::read(&["--since", "main"]).unwrap();
+            Report::of(&tree, &pairs, &asked, Some(&changed.collect()))
+        };
+        let found = since(&[("b.rs", vec![(1, 2), (6, 6)]), ("d.rs", vec![(2, 2)])]);
         assert_eq!((found.code_lines, found.copied_lines), (4, 2));
         assert_eq!((found.groups, found.rows.len()), (1, 1));
         assert!(found.render().starts_with(
             "chock copies: 2 of 4 code line(s) changed since main (50.0%) are copied, in 1 group(s)"
         ));
-        let changed = Changed::from([("d.rs".to_string(), vec![(1, 2)])]);
-        let found = report(&files, &["--since", "main"], Some(&changed));
+        let found = since(&[("d.rs", vec![(1, 2)])]);
         assert_eq!(
             (found.code_lines, found.copied_lines, found.groups),
             (2, 0, 0)
@@ -432,7 +426,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri takes too long over places too large to compare")]
     fn a_group_too_large_to_compare_has_no_plan() {
         let large = code(7, 700);
-        let found = report(&[("a.rs", &large), ("b.rs", &large)], &[], None);
+        let found = reported(&[("a.rs", &large), ("b.rs", &large)], &[]).1;
         let row = found.rows.first().unwrap();
         assert_eq!((row.plan.as_deref(), row.places.len()), (None, 2));
         let text = found.render();
@@ -448,7 +442,7 @@ mod tests {
             ("c.rs", &other),
             ("d.rs", &other),
         ];
-        let top = |count| report(&files, &["--top", count], None);
+        let top = |count| reported(&files, &["--top", count]).1;
         let (one, all) = (top("1"), top("0"));
         let more = "\n1 more group(s); `--top 0` shows all of them\n";
         let text = one.render();
@@ -471,12 +465,12 @@ mod tests {
             .map(String::as_str)
             .zip(texts.iter().map(String::as_str))
             .collect();
-        let text = report(files.get(..8).unwrap(), &[], None).render();
+        let text = reported(files.get(..8).unwrap(), &[]).1.render();
         assert!(
             text.contains("  f7.rs:1-5\n") && !text.contains("more;"),
             "{text}"
         );
-        let found = report(&files, &[], None);
+        let found = reported(&files, &[]).1;
         let first = found.rows.first().unwrap();
         let places: Vec<String> = first.places.iter().map(At::said).collect();
         let all: Vec<String> = names.iter().map(|name| format!("{name}:1-5")).collect();
@@ -506,7 +500,7 @@ mod tests {
                 |at: usize| format!("same{at}(this{at}, that{at}, v{file}x{at}, more{at});\n");
             (0..9).map(line).collect::<String>() + "last(one, two, three);\n"
         });
-        let found = report(&[("a.rs", &texts[0]), ("b.rs", &texts[1])], &[], None);
+        let found = reported(&[("a.rs", &texts[0]), ("b.rs", &texts[1])], &[]).1;
         let values = found
             .rows
             .first()
@@ -528,7 +522,7 @@ mod tests {
         let (before, after) = (code(5, 6), code(6, 6));
         let first = format!("{before}{after}");
         let second = format!("{before}log.write(now(), 7);\n{after}");
-        let found = report(&[("a.rs", &first), ("b.rs", &second)], &[], None);
+        let found = reported(&[("a.rs", &first), ("b.rs", &second)], &[]).1;
         let first = found.rows.first().unwrap();
         assert_eq!(first.likeness, "edited");
         assert_eq!(
@@ -601,16 +595,7 @@ mod tests {
             likeness: Some(super::super::Likeness::Edited),
             percent: 81,
             values: vec![value("limit", "most", false), value("a", "b", true)],
-            blocks: vec![
-                Block {
-                    left: Some((3, 4)),
-                    right: None,
-                },
-                Block {
-                    left: None,
-                    right: Some((8, 8)),
-                },
-            ],
+            blocks: vec![(Some((3, 4)), None), (None, Some((8, 8)))],
         };
         let two = Two::of((at("a.rs", 1, 5), at("b.rs", 6, 11)), &found);
         assert_eq!(

@@ -7,7 +7,8 @@ use proc_macro2::TokenTree;
 use quote::ToTokens;
 use syn::visit::Visit;
 
-use crate::gates::rules::visit_each;
+use crate::gates::metrics::prodlines;
+use crate::gates::rules::{line_number, visit_each};
 
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
@@ -216,9 +217,7 @@ impl<'ast> Visit<'ast> for Entry<'_> {
 
     /// A trait method is called through the trait, which no call graph or token scan sees.
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if node.trait_.is_some() && names_a_method(node, self.name) {
-            self.found = true;
-        }
+        self.found |= node.trait_.is_some() && names_a_method(node, self.name);
         syn::visit::visit_item_impl(self, node);
     }
 }
@@ -247,9 +246,11 @@ fn called_from_outside(name: &str, attrs: &[syn::Attribute]) -> bool {
 }
 
 /// Attributes that hand a function to something outside this crate: an exported symbol, a bench,
-/// kani, or bounded-proof harness, or a binding another language calls.
-const BY_NAME: [&str; 9] = [
+/// kani, or bounded-proof harness, a binding another language calls, or a `no_std` runtime hook.
+const BY_NAME: [&str; 11] = [
     "no_mangle",
+    "panic_handler",
+    "alloc_error_handler",
     "export_name",
     "bench",
     "proof",
@@ -320,19 +321,16 @@ impl Definitions {
         if called_from_outside(&name, attrs) {
             return;
         }
-        let line = u32::try_from(sig.ident.span().start().line).unwrap_or(u32::MAX);
-        self.found.push((name, line));
+        self.found
+            .push((name, line_number(sig.ident.span().start().line)));
     }
 }
 
 impl<'ast> Visit<'ast> for Definitions {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if crate::gates::metrics::prodlines::is_test_gated(&node.attrs) {
-            return;
-        }
         let was = self.exported;
         self.exported = was || !matches!(node.vis, syn::Visibility::Inherited);
-        syn::visit::visit_item_mod(self, node);
+        prodlines::visit_mod_unless(self, node, &prodlines::is_test_gated);
         self.exported = was;
     }
 
@@ -390,8 +388,12 @@ mod tests {
     }
 
     #[test]
-    fn a_function_another_language_calls_is_not_dead() {
-        for named in ["pyfunction", "pymodule", "wasm_bindgen", "napi"] {
+    fn a_function_another_language_or_the_runtime_calls_is_not_dead() {
+        let runtime = ["panic_handler", "alloc_error_handler"];
+        for named in ["pyfunction", "pymodule", "wasm_bindgen", "napi"]
+            .into_iter()
+            .chain(runtime)
+        {
             let src = format!("#[{named}]\nfn build(x: u8) -> u8 {{ x }}\n");
             assert_eq!(defined(&src), Vec::<String>::new(), "{named}");
         }
@@ -734,6 +736,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_the_parser_rejects_stops_the_dead_gate() {
         assert!(read("fn f( {\n").is_err());
         // The parser drops a shebang line, which the token stream still reads.

@@ -1,7 +1,6 @@
 //! The `slop` gate: finds comment blocks longer than `MAX_BLOCK` lines.
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::run::report::{Finding, GateReport, Run, Verdict, plural};
@@ -175,11 +174,11 @@ pub fn commented(path: &Path) -> Result<Option<(String, &'static [&'static str])
     let Some(marks) = markers_for(&path.to_string_lossy()) else {
         return Ok(None);
     };
-    match fs::read_to_string(path) {
-        Ok(text) => Ok((!is_exempt(&text)).then_some((text, marks))),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-    }
+    let shown = format!("cannot read {}", path.display());
+    let text = crate::gates::source::readable(path, &shown)?;
+    Ok(text
+        .filter(|text| !is_exempt(text))
+        .map(|text| (text, marks)))
 }
 
 /// The text report: a count line, then one line per block, or nothing when there is no block.
@@ -229,6 +228,7 @@ pub fn render_json(hits: &[Block], root: &Path, chock_version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_directory_in_either_skip_list_is_passed_over() {
@@ -241,11 +241,8 @@ mod tests {
     #[test]
     fn a_file_that_will_not_open_stops_the_walk_rather_than_being_skipped() {
         let dir = tree("slop-file-unreadable", &[("a.rs", OVER_LIMIT)]);
-        let locked = dir.join("a.rs");
-        set_mode(&locked, 0o000);
-        let refused = fs::read_to_string(&locked).is_err();
-        let found = scan(&dir);
-        set_mode(&locked, 0o644);
+        let opens = |path: &Path| fs::read_to_string(path).is_ok();
+        let (refused, found) = scan_locked(&dir, &dir.join("a.rs"), 0o644, opens);
         assert!(refused, "this proves nothing while the file still opens");
         assert!(
             found.is_err_and(|why| why.contains("a.rs")),
@@ -487,11 +484,21 @@ mod tests {
         Block { file, line, length }
     }
 
+    /// A scan of `dir` while `locked` has no permissions, and whether `opens` failed on it then;
+    /// `locked` gets `mode` back after.
     #[cfg(unix)]
-    fn set_mode(path: &Path, mode: u32) {
+    fn scan_locked(dir: &Path, locked: &Path, mode: u32, opens: fn(&Path) -> bool) -> Scanned {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let set = |mode| fs::set_permissions(locked, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o000);
+        let refused = !opens(locked);
+        let found = scan(dir);
+        set(mode);
+        (refused, found)
     }
+
+    #[cfg(unix)]
+    type Scanned = (bool, Result<Vec<Block>, String>);
 
     #[cfg(unix)]
     #[test]
@@ -499,10 +506,7 @@ mod tests {
         let dir = tree("slop-scan-unreadable", &[("a_good/over.rs", OVER_LIMIT)]);
         let locked = dir.join("z_locked");
         fs::create_dir_all(&locked).unwrap();
-        set_mode(&locked, 0o000);
-        let refused = fs::read_dir(&locked).is_err();
-        let found = scan(&dir);
-        set_mode(&locked, 0o755);
+        let (refused, found) = scan_locked(&dir, &locked, 0o755, |path| fs::read_dir(path).is_ok());
         assert!(
             refused,
             "this proves nothing while the directory still opens"

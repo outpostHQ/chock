@@ -152,6 +152,16 @@ fn exits(cwd: &Path, args: &[&str], code: i32) -> Ran {
     exited(chock(cwd, args), code)
 }
 
+/// Runs chock in `cwd`, and asserts it exits with `code` and prints `said` on stdout.
+fn exits_saying(cwd: &Path, args: &[&str], code: i32, said: &str) -> Ran {
+    let ran = exits(cwd, args, code);
+    says(&ran.out, said);
+    ran
+}
+
+/// The line of `slop` where one block is on record and one is found.
+const ONE_HELD: &str = "slop       ok          1 against 1";
+
 /// Runs chock in `cwd`, and asserts it exits 2 with each of `said` on stderr.
 fn refused(cwd: &Path, args: &[&str], said: &[&str]) -> Ran {
     let ran = exits(cwd, args, 2);
@@ -206,6 +216,16 @@ fn put_record(dir: &Path, gate: &str, unit: &str, counts: &[(&str, u64)]) -> Ser
     baseline.record(gate, unit, series.clone());
     put_document(dir, chock::run::baseline::FILE, &baseline);
     series
+}
+
+/// The record as it is on disk now.
+fn record_of(dir: &Path) -> Baseline {
+    serde_json::from_str(&record_text(dir)).unwrap()
+}
+
+/// The text of the record on disk now.
+fn record_text(dir: &Path) -> String {
+    read(dir, chock::run::baseline::FILE)
 }
 
 /// A crate of one function, where only `gates` are on.
@@ -511,16 +531,23 @@ fn sweep_exits_one_when_code_changed_and_moved_exits_one_when_a_token_was_lost()
     refused(&dir, &["sweep", "no-such-rev"], &said);
 }
 
+/// Doctor without a pin file and explain before any run each name the command that writes it.
 #[test]
-fn doctor_without_a_pin_file_says_to_run_chock_init_local() {
-    let dir = project("doctor-unpinned", &[]);
-
-    let said = [
+fn a_command_without_the_file_it_reads_names_the_command_that_writes_it() {
+    let dir = project("unwritten-files", &[]);
+    let pins = [
         "chock: cannot read ",
         "tool-versions.env",
         "run `chock init --local` to write one",
     ];
-    assert_eq!(refused(&dir, &["doctor"], &said).out, "");
+    let runs = [
+        "no record of a run at ",
+        ".chock/last-run.json",
+        "run `chock run` first",
+    ];
+    for (args, said) in [(&["doctor"][..], pins), (&["explain", "slop"][..], runs)] {
+        assert_eq!(refused(&dir, args, &said).out, "", "{args:?}");
+    }
 }
 
 #[test]
@@ -624,18 +651,6 @@ fn survey_reports_each_gate_and_a_record_that_does_not_read_stops_it() {
 }
 
 #[test]
-fn explain_before_any_run_says_to_run_chock_run_first() {
-    let dir = project("explain-before-a-run", &[]);
-
-    let said = [
-        "no record of a run at ",
-        ".chock/last-run.json",
-        "run `chock run` first",
-    ];
-    assert_eq!(refused(&dir, &["explain", "slop"], &said).out, "");
-}
-
-#[test]
 fn explain_refuses_a_name_that_is_not_a_gate() {
     let dir = project("explain-unknown-gate", &[]);
 
@@ -675,30 +690,24 @@ fn the_first_run_of_a_gate_writes_its_record_and_ci_writes_none() {
         "CI writes nothing"
     );
 
-    let first = exits(&dir, &["run", "slop"], 0);
-    says(&first.out, "slop       ok          1 against 1");
+    let first = exits_saying(&dir, &["run", "slop"], 0, ONE_HELD);
     says(
         &first.err,
         "chock: wrote the first record for slop; commit .chock/baseline.json with this change",
     );
 
-    let written = read(&dir, ".chock/baseline.json");
-    let recorded = chock::project::document::parse::<chock::run::baseline::Baseline>(
-        &written,
-        ".chock/baseline.json",
-    )
-    .unwrap();
+    let written = record_text(&dir);
+    let recorded = record_of(&dir);
     assert_eq!(recorded.version, chock::run::baseline::SCHEMA);
     assert_eq!(recorded.chock, VERSION);
     assert_eq!(recorded.gate("slop").get("src/legacy.rs"), Some(1));
     assert_eq!(recorded.unit("slop"), Some("over-long comment block(s)"));
 
-    let held = exits(&dir, &["run", "slop", "--ci"], 0);
-    says(&held.out, "slop       ok          1 against 1");
+    exits_saying(&dir, &["run", "slop", "--ci"], 0, ONE_HELD);
     // The record is there, so a later run writes nothing and says nothing of it.
     let later = exits(&dir, &["run", "--no-cache", "slop"], 0);
     assert!(!later.err.contains("record for slop"), "{}", later.err);
-    assert_eq!(read(&dir, ".chock/baseline.json"), written);
+    assert_eq!(record_text(&dir), written);
 }
 
 #[test]
@@ -708,28 +717,26 @@ fn baseline_still_records_a_gate_by_name() {
     let recording = exits(&dir, &["baseline", "slop"], 0);
     says(&recording.out, "recorded  slop         1 item");
     says(&recording.out, "wrote .chock/baseline.json");
-    let after = exits(&dir, &["run", "slop"], 0);
-    says(&after.out, "slop       ok          1 against 1");
+    let after = exits_saying(&dir, &["run", "slop"], 0, ONE_HELD);
     assert!(!after.err.contains("record for slop"), "{}", after.err);
 }
 
+/// A project whose `admits` record holds `Proofs/A.lean`, which then moved to `Proofs/B.lean`.
+fn admits_moved(name: &str, others: &[(&str, &str)]) -> Scratch {
+    let proof = [("Proofs/A.lean", "theorem a : P := sorry\n")];
+    let dir = project(name, &[&proof[..], others].concat());
+    exits(&dir, &["baseline", "admits"], 0);
+    std::fs::rename(dir.join("Proofs/A.lean"), dir.join("Proofs/B.lean")).unwrap();
+    dir
+}
+
 fn admits_record(dir: &Path) -> Vec<(String, u64)> {
-    let written = read(dir, ".chock/baseline.json");
-    let held = document::parse::<chock::run::baseline::Baseline>(&written, "baseline").unwrap();
-    held.gate("admits").0.into_iter().collect()
+    record_of(dir).gate("admits").0.into_iter().collect()
 }
 
 #[test]
 fn baseline_keys_writes_only_the_named_keys_and_never_raises_one() {
-    let dir = project(
-        "baseline-keys",
-        &[
-            ("Proofs/A.lean", "theorem a : P := sorry\n"),
-            ("Proofs/O.lean", "axiom o : False\n"),
-        ],
-    );
-    exits(&dir, &["baseline", "admits"], 0);
-    std::fs::rename(dir.join("Proofs/A.lean"), dir.join("Proofs/B.lean")).unwrap();
+    let dir = admits_moved("baseline-keys", &[("Proofs/O.lean", "axiom o : False\n")]);
     put(&dir, "Proofs/O.lean", "axiom o : False\naxiom p : False\n");
     let moved = ["Proofs/B.lean#sorry", "Proofs/A.lean#sorry"];
     let wrote = exits(
@@ -763,12 +770,7 @@ fn baseline_keys_writes_only_the_named_keys_and_never_raises_one() {
 
 #[test]
 fn baseline_moved_carries_a_moved_file_s_keys_to_its_new_path() {
-    let dir = project(
-        "baseline-moved",
-        &[("Proofs/A.lean", "theorem a : P := sorry\n")],
-    );
-    exits(&dir, &["baseline", "admits"], 0);
-    std::fs::rename(dir.join("Proofs/A.lean"), dir.join("Proofs/B.lean")).unwrap();
+    let dir = admits_moved("baseline-moved", &[]);
     let pair = "Proofs/A.lean=Proofs/B.lean";
     let moved = exits(&dir, &["baseline", "admits", "--moved", pair], 0);
     says(
@@ -792,14 +794,21 @@ fn lines_on_record(name: &str) -> Scratch {
     dir
 }
 
+/// A project that holds `files`, with only `gate` on, on record and committed.
+fn committed_record(name: &str, files: &[(&str, &str)], gate: &str) -> Scratch {
+    let dir = project_on(name, files, &[gate]);
+    exits(&dir, &["baseline", gate], 0);
+    first_commit(&dir);
+    dir
+}
+
 #[test]
 fn lines_counts_every_tracked_line_and_trips_when_the_total_goes_up() {
     let dir = lines_on_record("lines");
     put(&dir, "untracked.rs", "1\n2\n");
     exits(&dir, &["run", "lines"], 0);
     put(&dir, "src/lib.rs", "fn a() {}\nfn b() {}\n");
-    let tripped = exits(&dir, &["run", "lines"], 1);
-    says(&tripped.out, "total");
+    exits_saying(&dir, &["run", "lines"], 1, "total");
 }
 
 /// Where both streams reach one file, the report leaves out the block that progress printed;
@@ -890,28 +899,18 @@ fn on_record(name: &str, files: &[(&str, &str)]) -> Scratch {
 }
 
 fn slop_record(dir: &Path) -> Option<u64> {
-    let written = read(dir, ".chock/baseline.json");
-    chock::project::document::parse::<chock::run::baseline::Baseline>(&written, "baseline")
-        .unwrap()
-        .gate("slop")
-        .get("src/legacy.rs")
+    record_of(dir).gate("slop").get("src/legacy.rs")
 }
 
 #[test]
 fn a_fix_lowers_the_record_at_a_commit_and_ci_refuses_a_change_that_did_not_commit_it() {
     let two = format!("{OVER_LIMIT}{OVER_LIMIT}");
-    let dir = project("baseline-locks-in", &[("src/legacy.rs", &two)]);
-    turn_on(&dir, &["slop"]);
-    exits(&dir, &["baseline", "slop"], 0);
-    first_commit(&dir);
+    let dir = committed_record("baseline-locks-in", &[("src/legacy.rs", &two)], "slop");
     put(&dir, "src/legacy.rs", OVER_LIMIT);
-    let held = read(&dir, ".chock/baseline.json");
+    let held = record_text(&dir);
 
-    let ci = exits(&dir, &["run", "slop", "--ci"], 1);
-    says(
-        &ci.out,
-        "src/legacy.rs: 1 over-long comment block(s) where the record holds 2",
-    );
+    let holds = "src/legacy.rs: 1 over-long comment block(s) where the record holds 2";
+    exits_saying(&dir, &["run", "slop", "--ci"], 1, holds);
     assert_eq!(slop_record(&dir), Some(2), "CI writes nothing");
 
     let local = exits(&dir, &["run", "slop"], 0);
@@ -985,11 +984,8 @@ fn debt_on_record_fails_in_a_file_the_change_touched_where_the_project_asks() {
         "src/legacy.rs",
         &format!("{OVER_LIMIT}pub fn f() {{}}\n"),
     );
-    let touched = exits(&dir, &["run", "slop"], 1);
-    says(
-        &touched.out,
-        "src/legacy.rs: 1 over-long comment block(s) in a file this change touched",
-    );
+    let said = "src/legacy.rs: 1 over-long comment block(s) in a file this change touched";
+    let touched = exits_saying(&dir, &["run", "slop"], 1, said);
     assert!(!touched.out.contains("src/other.rs"), "{}", touched.out);
 }
 
@@ -1005,30 +1001,23 @@ fn run_writes_the_last_run_record_and_explain_reports_from_it_without_running_ag
     // "ok" can only be reading the record rather than measuring the tree again.
     put(&dir, "src/fresh.rs", OVER_LIMIT);
 
-    let explained = exits(&dir, &["explain", "slop"], 0);
-    says(&explained.out, "slop       ok          1 against 1");
-    says(
-        &explained.out,
+    let explained = exits(&dir, &["explain", "slop"], 0).out;
+    let gate = chock::gates::text::slop::GATE.name;
+    let rerun = format!("re-run with: {}", chock::run::rerun(gate));
+    for line in [
+        ONE_HELD,
         "src/legacy.rs:1: comment block of 3 lines, over 2",
-    );
-    says(
-        &explained.out,
-        &format!(
-            "re-run with: {}",
-            chock::run::rerun(chock::gates::text::slop::GATE.name)
-        ),
-    );
+        rerun.as_str(),
+    ] {
+        says(&explained, line);
+    }
     assert!(
-        !explained.out.contains("src/fresh.rs"),
-        "explain re-measured the tree:\n{}",
-        explained.out
+        !explained.contains("src/fresh.rs"),
+        "explain re-measured the tree:\n{explained}"
     );
 
-    let again = exits(&dir, &["run", "slop"], 1);
-    says(
-        &again.out,
-        "src/fresh.rs: 1 over-long comment block(s), not in the baseline",
-    );
+    let fresh = "src/fresh.rs: 1 over-long comment block(s), not in the baseline";
+    exits_saying(&dir, &["run", "slop"], 1, fresh);
 }
 
 #[test]
@@ -1048,8 +1037,7 @@ fn running_one_gate_leaves_every_other_gates_last_result_where_explain_can_read_
     assert_eq!(gate_of(&record, "slop").verdict, Verdict::Pass);
     assert_eq!(gate_of(&record, "modcheck").verdict, Verdict::Pass);
 
-    let explained = exits(&dir, &["explain", "slop"], 0);
-    says(&explained.out, "slop       ok          1 against 1");
+    let explained = exits_saying(&dir, &["explain", "slop"], 0, ONE_HELD);
     // A kept result says when it was measured, so nobody reads it as a fresh one.
     says(&explained.out, "measured just now");
 }
@@ -1243,13 +1231,8 @@ fn make_runnable(path: &Path) {
 #[test]
 fn a_record_the_hook_writes_leaves_no_change_after_each_kind_of_commit() {
     let record = ".chock/baseline.json";
-    let dir = project(
-        "hook-commit-kinds",
-        &[("src/legacy.rs", &OVER_LIMIT.repeat(4))],
-    );
-    turn_on(&dir, &["slop"]);
-    exits(&dir, &["baseline", "slop"], 0);
-    first_commit(&dir);
+    let legacy = OVER_LIMIT.repeat(4);
+    let dir = committed_record("hook-commit-kinds", &[("src/legacy.rs", &legacy)], "slop");
     let hook = format!(
         "#!/bin/sh\nexec '{}' hook pre-commit\n",
         env!("CARGO_BIN_EXE_chock")
@@ -1930,7 +1913,10 @@ exit "$FIXTURE_EXIT"
 /// Runs chock with only the fake tools of `dir/bin` on `PATH`, and asserts it exits with `code`.
 #[cfg(unix)]
 fn with_tools(dir: &Path, args: &[&str], env: &[(&str, &str)], code: i32) -> Ran {
-    exited(tools(dir, args, env), code)
+    let faked = ran(binary(dir, args)
+        .env("PATH", dir.join("bin"))
+        .envs(env.iter().copied()));
+    exited(faked, code)
 }
 
 /// Runs `gate` alone with the fake tools and `env`, and gives its report.
@@ -1938,14 +1924,6 @@ fn with_tools(dir: &Path, args: &[&str], env: &[(&str, &str)], code: i32) -> Ran
 fn report_of(dir: &Path, gate: &str, env: &[(&str, &str)], code: i32) -> GateReport {
     let result = with_tools(dir, &["run", gate, "--json"], env, code);
     gate_of(&parsed(&result.out), gate).clone()
-}
-
-/// Runs chock with only the fake tools of `dir/bin` on `PATH`.
-#[cfg(unix)]
-fn tools(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Ran {
-    ran(binary(dir, args)
-        .env("PATH", dir.join("bin"))
-        .envs(env.iter().copied()))
 }
 
 /// Writes the fake tool at `path` under `dir`, ready to run.
@@ -1959,6 +1937,12 @@ fn tool(dir: &Path, path: &str, script: &str) {
 #[cfg(unix)]
 fn calls(dir: &Path) -> String {
     read(dir, "calls")
+}
+
+/// The lines a fake tool of `dir` logged to `path`.
+#[cfg(unix)]
+fn log_lines(dir: &Path, path: &str) -> Vec<String> {
+    read(dir, path).lines().map(str::to_string).collect()
 }
 
 /// The text of the file at `path` under `dir`.
@@ -2054,40 +2038,31 @@ fn coverage_and_crap_share_only_the_report_from_their_own_invocation() {
     assert_eq!(calls(&dir), expected);
 }
 
+/// A local run with no crap record writes the first one from the scores of today. A baseline keeps
+/// a higher score on record until `--lower` asks for the measured one.
 #[cfg(unix)]
 #[test]
-fn baseline_crap_keeps_a_higher_score_on_record_until_lower_asks_for_the_measured_one() {
-    let (dir, record) = crap_project("crap-lower");
-    let scored = |crap: f64| {
-        serde_json::json!({"entries": [{"file": "src/lib.rs", "function": "f", "line": 1, "crap": crap}]})
-            .to_string()
-    };
-    std::fs::write(&record, scored(20.0)).unwrap();
-    let measured = scored(6.0);
-    let env = [("FIXTURE_HITS", "1"), ("FIXTURE_CRAP", measured.as_str())];
-    let on_record = || crap_held(&record);
-    let kept = with_tools(&dir, &["baseline", "crap"], &env, 0);
-    assert!(kept.out.contains("  recorded  crap "), "{}", kept.out);
-    assert_eq!(on_record(), Some(20.0));
-    let lowered = with_tools(&dir, &["baseline", "--lower", "crap"], &env, 0);
-    assert!(lowered.out.contains("  lowered   crap "), "{}", lowered.out);
-    assert_eq!(on_record(), Some(6.0));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_local_run_with_no_crap_record_writes_the_first_one_from_the_scores_of_today() {
-    let (dir, record) = crap_project("crap-first-record");
+fn a_crap_record_starts_from_the_scores_of_today_and_falls_only_when_lower_asks() {
+    let (dir, record) = crap_project("crap-record");
     std::fs::remove_file(&record).unwrap();
-    let measured =
-        r#"{"entries":[{"file":"src/lib.rs","function":"f","line":1,"coverage":0.0,"crap":6.0}]}"#;
-    let env = [("FIXTURE_HITS", "0"), ("FIXTURE_CRAP", measured)];
-    let first = with_tools(&dir, &["run", "coverage", "crap"], &env, 0);
+    let step = |args: &[&str], hits: &str, measured: &str, held: f64| {
+        let env = [("FIXTURE_HITS", hits), ("FIXTURE_CRAP", measured)];
+        let ran = with_tools(&dir, args, &env, 0);
+        assert_eq!(crap_held(&record), Some(held), "{args:?}");
+        ran
+    };
+    let today =
+        r#"{"entries":[{"file":"src/lib.rs","function":"f","line":1,"coverage":0.0,"crap":20.0}]}"#;
+    let first = step(&["run", "coverage", "crap"], "0", today, 20.0);
     says(
         &first.err,
         "chock: wrote the first record for crap; commit ",
     );
-    assert_eq!(crap_held(&record), Some(6.0));
+    let later = r#"{"entries":[{"file":"src/lib.rs","function":"f","line":1,"crap":6.0}]}"#;
+    let kept = step(&["baseline", "crap"], "1", later, 20.0);
+    says(&kept.out, "  recorded  crap ");
+    let lowered = step(&["baseline", "--lower", "crap"], "1", later, 6.0);
+    says(&lowered.out, "  lowered   crap ");
 }
 
 /// A coverage project, and the path of its crap record.
@@ -2127,7 +2102,7 @@ fn a_local_run_adopts_orphan_debt_without_weakening_missing_module_checks() {
     assert!(!dir.join(chock::run::baseline::FILE).exists());
     let first = exits(&dir, &["run", "modcheck", "--json"], 0);
     says(&first.err, "chock: wrote the first record for modcheck");
-    let baseline = read(&dir, chock::run::baseline::FILE);
+    let baseline = record_text(&dir);
     let adopted = exits(&dir, &["run", "modcheck", "--json"], 0);
     assert_eq!(gate_of(&parsed(&adopted.out), "modcheck").measured, Some(1));
     let new = trips_after(&dir, "modcheck", "src/new.rs", "pub fn new() {}\n");
@@ -2136,7 +2111,7 @@ fn a_local_run_adopts_orphan_debt_without_weakening_missing_module_checks() {
     says(&broken.out, "names no file");
     let said = ["cannot baseline unresolved correctness failures"];
     refused(&dir, &["baseline", "modcheck"], &said);
-    assert_eq!(read(&dir, chock::run::baseline::FILE), baseline);
+    assert_eq!(record_text(&dir), baseline);
     assert_eq!(
         read(&dir, chock::project::config::FILE),
         document::render(&config)
@@ -2304,56 +2279,47 @@ case "$*" in
 esac
 "#;
 
+/// `chock init --global` keeps a tool already at its pin. It takes a prebuilt release of any other
+/// through binstall, and compiles it where it cannot.
 #[cfg(unix)]
 #[test]
-fn init_global_takes_a_prebuilt_release_through_binstall_and_compiles_when_it_cannot() {
+fn init_global_keeps_a_tool_at_its_pin_and_fetches_or_compiles_one_that_is_not() {
     let fetched = "binstall -y --locked --disable-strategies quick-install cargo-deny@0.20.2";
     let compiled = "install cargo-deny --version 0.20.2 --locked";
-    for (here, fetching, asked) in [
-        ("0", "0", vec![fetched]),
-        ("0", "1", vec![fetched, compiled]),
-        ("1", "0", vec![compiled]),
+    let listed = "cargo-deny v0.20.2:\n    cargo-deny\n";
+    let installs = [
+        "  installing cargo-deny 0.20.2 — ",
+        "  installed cargo-deny 0.20.2",
+    ];
+    let keeps = ["  kept      cargo-deny 0.20.2 — already at its pin"];
+    for (here, fetching, held, asked, said) in [
+        ("0", "0", "", vec![fetched], &installs[..]),
+        ("0", "1", "", vec![fetched, compiled], &installs[..]),
+        ("1", "0", "", vec![compiled], &installs[..]),
+        ("0", "0", listed, Vec::new(), &keeps[..]),
     ] {
         let dir = pinned("init-binstall", DENY_PIN, &[("bin/cargo", LOGGING_CARGO)]);
-        let env = [("BINSTALL_HERE", here), ("BINSTALL_FETCHES", fetching)];
+        let env = [
+            ("BINSTALL_HERE", here),
+            ("BINSTALL_FETCHES", fetching),
+            ("LISTED", held),
+        ];
         let ran = with_tools(&dir, &["init", "--global"], &env, 0);
-        says(&ran.out, "  installing cargo-deny 0.20.2 — ");
-        says(&ran.out, "  installed cargo-deny 0.20.2");
+        for line in said {
+            says(&ran.out, line);
+        }
         // No rustup on this `PATH`: Miri is skipped, and that is no failed install.
         says(
             &ran.out,
             "  skipped   miri — only rustup installs it, and chock could not start rustup: ",
         );
-        let log = read(&dir, "cargo.log");
-        let deny_calls: Vec<&str> = log
-            .lines()
-            .filter(|line| line.contains("cargo-deny"))
-            .collect();
+        let mut deny_calls = log_lines(&dir, "cargo.log");
+        deny_calls.retain(|line| line.contains("cargo-deny"));
         assert_eq!(
             deny_calls, asked,
-            "binstall here {here}, fetching {fetching}"
+            "binstall here {here}, fetching {fetching}, listed {held:?}"
         );
     }
-}
-
-/// A second `chock init --global` fetches nothing that is already at its pin.
-#[cfg(unix)]
-#[test]
-fn init_global_keeps_a_tool_already_at_its_pin() {
-    let dir = pinned("init-kept", DENY_PIN, &[("bin/cargo", LOGGING_CARGO)]);
-    let listed = "cargo-deny v0.20.2:\n    cargo-deny\n";
-    let env = [
-        ("BINSTALL_HERE", "0"),
-        ("BINSTALL_FETCHES", "0"),
-        ("LISTED", listed),
-    ];
-    let ran = with_tools(&dir, &["init", "--global"], &env, 0);
-    says(
-        &ran.out,
-        "  kept      cargo-deny 0.20.2 — already at its pin",
-    );
-    let log = read(&dir, "cargo.log");
-    assert!(!log.contains("cargo-deny"), "{log}");
 }
 
 /// A rustup whose `nightly` holds what `RUSTUP_HAS` names, and that installs where `RUSTUP_ADDS` is 0.
@@ -2393,8 +2359,7 @@ fn init_global_adds_miri_to_the_nightly_toolchain_and_fails_where_rustup_refuses
         let env = [("RUSTUP_HAS", has), ("RUSTUP_ADDS", adds)];
         let ran = with_tools(&dir, &["init", "--global"], &env, code);
         says(&ran.out, line);
-        let log = read(&dir, "rustup.log");
-        assert_eq!(log.lines().collect::<Vec<_>>(), asked, "{has} {adds}");
+        assert_eq!(log_lines(&dir, "rustup.log"), asked, "{has} {adds}");
         let failed = "chock init: could not install: miri\n";
         assert_eq!(ran.err, if code == 0 { "" } else { failed }, "{has} {adds}");
     }
@@ -2467,7 +2432,7 @@ fn doctor_names_a_missing_fork_of_mutest_and_a_missing_miri_with_the_install_for
         r#"{"version": 1, "enabled": ["slop"]}"#,
     );
     std::fs::remove_file(dir.join("rustup.log")).unwrap();
-    let off = tools(&dir, &["doctor"], &[("RUSTUP_HAS", "part")]);
+    let off = with_tools(&dir, &["doctor"], &[("RUSTUP_HAS", "part")], 1);
     assert!(!off.out.contains(" miri "), "{}", off.out);
     assert!(!dir.join("rustup.log").exists());
 }
@@ -2522,8 +2487,9 @@ esac
     let report = parsed(&result.out);
     assert_eq!(gate_of(&report, "test").verdict, Verdict::Pass);
     assert_eq!(gate_of(&report, "coverage").measured, Some(1));
-    let alone = ["test", "coverage"].map(|gate| tools(&dir, &["run", gate, "--no-cache"], &[]));
-    assert_eq!(alone.map(|ran| ran.code), [0, 0], "each gate alone");
+    for gate in ["test", "coverage"] {
+        with_tools(&dir, &["run", gate, "--no-cache"], &[], 0);
+    }
     assert_eq!(
         calls(&dir),
         "one-run\ntest-features\ncoverage-features\n",
@@ -2603,12 +2569,11 @@ esac
         &narrowed.err,
         "chock: the push tests b, c, which the change reaches",
     );
-    let logged = read(&dir, "target/calls");
     let suites = [
         "nextest run --package b --package c --no-tests=pass --no-fail-fast",
         "nextest run --workspace --no-tests=fail --no-fail-fast",
     ];
-    assert_eq!(logged.lines().collect::<Vec<_>>(), suites);
+    assert_eq!(log_lines(&dir, "target/calls"), suites);
 }
 
 #[cfg(unix)]
@@ -2640,7 +2605,7 @@ while :; do :; done
     says(why, "still running after 1s");
     says(why, "fixture is waiting for its input");
     says(why, "fixture cannot continue");
-    let explained = tools(&dir, &["explain", "coverage"], &[]);
+    let explained = with_tools(&dir, &["explain", "coverage"], &[], 2);
     says(&explained.out, "fixture cannot continue");
     // The reason stands in the gate's own line; nothing prints it a second time.
     let once = why.trim_end();
@@ -2651,7 +2616,7 @@ while :; do :; done
 #[test]
 fn failed_coverage_is_not_retried_by_crap_or_recorded_as_a_new_baseline() {
     let dir = coverage_project("coverage-failed");
-    let prior = read(&dir, chock::run::baseline::FILE);
+    let prior = record_text(&dir);
     let env = [("FIXTURE_FAILED", "yes")];
     let failed = with_tools(&dir, &["run", "coverage", "crap", "--json"], &env, 2);
     let report = parsed(&failed.out);
@@ -2663,12 +2628,12 @@ fn failed_coverage_is_not_retried_by_crap_or_recorded_as_a_new_baseline() {
             "fails_to_measure",
         );
     }
-    let explained = tools(&dir, &["explain", "coverage"], &env);
+    let explained = with_tools(&dir, &["explain", "coverage"], &env, 2);
     says(&explained.out, "fails_to_measure");
     assert_eq!(calls(&dir), "coverage\n");
     with_tools(&dir, &["baseline", "coverage", "crap"], &env, 2);
     assert_eq!(calls(&dir), "coverage\ncoverage\n");
-    assert_eq!(read(&dir, chock::run::baseline::FILE), prior);
+    assert_eq!(record_text(&dir), prior);
 }
 
 #[cfg(unix)]
@@ -2678,14 +2643,14 @@ fn mutation_scope_notes_reach_baseline_output_and_run_json() {
     let recorded = mutation_tool(&dir, &["baseline", "mutest"], "2", Harness::Built, 0);
     says(&recorded.err, "integration test commands");
     says(&recorded.err, "not mutation-covered");
-    let baseline = read(&dir, chock::run::baseline::FILE);
+    let baseline = record_text(&dir);
     let result = mutation_tool(&dir, &["run", "mutest", "--json"], "2", Harness::Built, 0);
     let gate = first_gate(&result.out);
     assert_eq!((gate.verdict, gate.measured), (Verdict::Pass, Some(1)));
     let note = gate.findings.first().unwrap();
     assert_eq!(note.item.as_deref(), Some("integration test commands"));
     says(&note.message, "not mutation-covered");
-    assert_eq!(read(&dir, chock::run::baseline::FILE), baseline);
+    assert_eq!(record_text(&dir), baseline);
 }
 
 /// Upstream mutest-rs as `cargo mutest`: it prints the fork's version, and its `run` refuses the
@@ -2713,7 +2678,7 @@ fn a_cargo_mutest_that_is_not_the_fork_stops_the_check_and_names_the_install() {
     );
     says(&said, &format!("\n  fix: {install}"));
     assert!(!said.contains("unexpected argument"), "{said}");
-    let gate = first_gate(&with_tools(&dir, &["run", "mutest", "--json"], &[], 2).out);
+    let gate = report_of(&dir, "mutest", &[], 2);
     assert_eq!(gate.verdict, Verdict::CannotRun);
     says(gate.fix.as_deref().unwrap(), install);
 }
@@ -2878,9 +2843,7 @@ fn a_server_takes_at_most_one_directory() {
 fn a_commit_carries_its_passes_to_a_clone_unless_it_leaves_a_change_out() {
     let said = |dir: &Path| exits(dir, &["hook", "pre-commit"], 0).err;
     let carried = ".chock/cache.jsonl carries 1 pass(es) into this commit";
-    let dir = lib_on("carry", &["modcheck"]);
-    exits(&dir, &["baseline", "modcheck"], 0);
-    first_commit(&dir);
+    let dir = committed_record("carry", &[("src/lib.rs", "pub fn f() {}\n")], "modcheck");
     put(&dir, "src/lib.rs", "pub fn g() {}\n");
     let partial = said(&dir);
     assert!(!partial.contains(carried), "a change left out: {partial}");

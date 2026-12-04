@@ -86,14 +86,21 @@ enum Counts {
 /// before it: `.dvc` is a file name, while `dvc.` ends a sentence.
 fn mentions(line: &str, phrase: &str, counts: Counts) -> bool {
     let joins = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-    line.match_indices(phrase).any(|(at, _)| {
-        let (head, tail) = line.split_at_checked(at).unwrap_or_default();
-        let before = head.chars().next_back();
-        let after = tail
-            .get(phrase.len()..)
-            .and_then(|rest| rest.chars().next());
+    around(line, phrase).any(|(before, after)| {
         counts == Counts::Anywhere
             || !(before.is_some_and(|c| joins(c) || c == '.') || after.is_some_and(joins))
+    })
+}
+
+/// The character before and the one after each place that `word` stands in `text`.
+pub(crate) fn around<'a>(
+    text: &'a str,
+    word: &'a str,
+) -> impl Iterator<Item = (Option<char>, Option<char>)> + 'a {
+    text.match_indices(word).map(|(at, _)| {
+        let (head, tail) = text.split_at_checked(at).unwrap_or_default();
+        let after = tail.get(word.len()..).and_then(|rest| rest.chars().next());
+        (head.chars().next_back(), after)
     })
 }
 
@@ -101,14 +108,16 @@ fn mentions(line: &str, phrase: &str, counts: Counts) -> bool {
 /// none, less those whose `except` names it.
 #[must_use]
 pub fn applying(forbidden: &[Forbidden], path: &str) -> Vec<Forbidden> {
-    forbidden
-        .iter()
-        .filter(|phrase| {
-            (phrase.within.is_empty() || phrase.within.iter().any(|scope| globbed(scope, path)))
-                && !phrase.except.iter().any(|allowed| globbed(allowed, path))
-        })
-        .cloned()
-        .collect()
+    let applies = |phrase: &&Forbidden| in_scope(&phrase.within, &phrase.except, path);
+    forbidden.iter().filter(applies).cloned().collect()
+}
+
+/// Whether a path from the project root is in scope: `within` names it or names nothing, and
+/// `except` does not name it.
+#[must_use]
+pub fn in_scope(within: &[String], except: &[String], path: &str) -> bool {
+    (within.is_empty() || within.iter().any(|scope| globbed(scope, path)))
+        && !except.iter().any(|allowed| globbed(allowed, path))
 }
 
 /// Whether a path from the project root matches a pattern: `*` within a segment, `**` any number.
@@ -189,6 +198,9 @@ mod tests {
             ..Forbidden::default()
         }
     }
+
+    /// A source whose one line says the phrase that `shimmed` refuses.
+    const SHIM: &str = "// a legacy shim\n";
 
     const SHIM_FOUND: &str = "src/lib.rs:1: legacy shim: delete it or name what it does";
 
@@ -306,12 +318,14 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn the_gate_walks_every_source_file_and_refuses_with_nothing_listed() {
-        let dir = crate::testdir::make("phrases-tree");
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), "// a legacy shim\n").unwrap();
-        std::fs::write(dir.join("notes.toml"), "# nothing to see\n").unwrap();
-        std::fs::create_dir_all(dir.join("plans")).unwrap();
-        std::fs::write(dir.join("plans/shim.toml"), "# the legacy shim, planned\n").unwrap();
+        let dir = crate::testdir::tree(
+            "phrases-tree",
+            &[
+                ("src/lib.rs", SHIM),
+                ("notes.toml", "# nothing to see\n"),
+                ("plans/shim.toml", "# the legacy shim, planned\n"),
+            ],
+        );
         assert_eq!(debt_in(&dir), [SHIM_FOUND]);
         let absent = dir.join("absent");
         assert_eq!(

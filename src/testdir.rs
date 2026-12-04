@@ -146,6 +146,24 @@ pub(crate) fn tree(name: &str, files: &[(&str, &str)]) -> Scratch {
     )
 }
 
+/// A scratch directory that holds `files` and each link as `(target, link)`; the system reads a
+/// target from the link's own directory.
+#[cfg(unix)]
+pub(crate) fn linked(name: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> Scratch {
+    let dir = tree(name, files);
+    for (target, link) in links {
+        std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+    }
+    dir
+}
+
+/// Writes each of `files` under `dir`, with the directories its path names.
+pub(crate) fn put(dir: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        scratch::put(dir, path, text);
+    }
+}
+
 /// A git repository with one commit that holds `files`.
 /// # Panics
 /// When git cannot run, or a git command fails.
@@ -155,8 +173,7 @@ pub(crate) fn repo(name: &str, files: &[(&str, &str)]) -> Scratch {
     let identity = ["-c", "user.email=t@example.com", "-c", "user.name=t"];
     let commit = [&identity[..], &["commit", "--quiet", "-m", "first"]].concat();
     for args in [&["init", "--quiet"][..], &["add", "."], &commit] {
-        let out = crate::exec::run("git", args, &root).unwrap();
-        assert!(out.success(), "git {args:?}: {}", out.stderr);
+        git(&root, args);
     }
     root
 }
@@ -215,6 +232,28 @@ pub(crate) fn crap_record(name: &str) -> (Scratch, std::path::PathBuf) {
 /// Each row of a series as its key and its count, in key order, for an `assert_eq!`.
 pub fn rows(series: &crate::run::baseline::Series) -> Vec<(&str, u64)> {
     series.0.iter().map(|(key, n)| (key.as_str(), *n)).collect()
+}
+
+/// What git prints in `root`, where it must succeed.
+/// # Panics
+/// When git cannot run, or it fails.
+pub(crate) fn git(root: &Path, args: &[&str]) -> String {
+    let out = crate::exec::run("git", args, root).unwrap();
+    assert!(out.success(), "git {args:?}: {}", out.stderr);
+    out.stdout
+}
+
+/// Each of `items` as an owned string, in the collection the caller asks for.
+pub(crate) fn owned<C: FromIterator<String>>(items: &[&str]) -> C {
+    items.iter().map(|item| (*item).to_string()).collect()
+}
+
+/// `pairs` as a map from owned keys, in key order.
+pub(crate) fn keyed<V: Copy>(pairs: &[(&str, V)]) -> std::collections::BTreeMap<String, V> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), *value))
+        .collect()
 }
 
 mod tests {

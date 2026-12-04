@@ -78,12 +78,6 @@ impl Stage {
     }
 }
 
-impl fmt::Display for Stage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.says())
-    }
-}
-
 /// A tool that could not be run, and at which step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecError {
@@ -120,7 +114,7 @@ impl ExecError {
 
 impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}: {}", self.stage, self.program, self.reason)
+        write!(f, "{} {}: {}", self.stage.says(), self.program, self.reason)
     }
 }
 
@@ -263,27 +257,20 @@ pub fn served(program: &str, args: &[&str], cwd: &Path) -> std::io::Result<std::
 /// The text with terminal colour escapes removed, each from `\x1b` to the next letter.
 #[must_use]
 pub fn strip_colour(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        for c in chars.by_ref() {
-            if c.is_ascii_alphabetic() {
-                break;
-            }
-        }
-    }
-    out
+    let mut parts = line.split('\u{1b}');
+    let plain = parts.next().unwrap_or_default().to_string();
+    parts.fold(plain, |mut out, escaped| {
+        let after = escaped.split_once(|c: char| c.is_ascii_alphabetic());
+        out.push_str(after.map_or("", |(_, rest)| rest));
+        out
+    })
 }
 
 /// Runs a program in `cwd` within the deadline, capturing both streams.
 /// # Errors
 /// When the program cannot start or be read, or is stopped before its end.
 pub fn run(program: &str, args: &[&str], cwd: &Path) -> Result<Output, ExecError> {
-    run_capped(program, args, cwd, MAX_CAPTURE)
+    run_held(program, args, cwd, ALL)
 }
 
 /// `run` with a failure to run as a message; a tool that ran and said no is still `Ok`.
@@ -309,9 +296,8 @@ pub fn objected(out: &Output, tool: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `run` with the capture cap as a parameter, so a test can use a small one.
-fn run_capped(program: &str, args: &[&str], cwd: &Path, cap: usize) -> Result<Output, ExecError> {
-    let held = Held { cap, keep: None };
+/// `run` holding `held` of what the program prints, so a test can use a small cap.
+fn run_held(program: &str, args: &[&str], cwd: &Path, held: Held) -> Result<Output, ExecError> {
     run_full(program, args, cwd, held, &[], &mut (), None)
 }
 
@@ -323,11 +309,8 @@ pub type Keep = fn(&str) -> Option<String>;
 /// # Errors
 /// When the program cannot start or be read, or is stopped before its end.
 pub fn run_kept(program: &str, args: &[&str], cwd: &Path, keep: Keep) -> Result<Output, ExecError> {
-    let held = Held {
-        cap: MAX_CAPTURE,
-        keep: Some(keep),
-    };
-    run_full(program, args, cwd, held, &[], &mut (), None)
+    let keep = Some(keep);
+    run_held(program, args, cwd, Held { keep, ..ALL })
 }
 
 /// How much of a process's output a run holds: `cap` bytes of each pipe, of stdout only what
@@ -662,22 +645,36 @@ fn drained(
         })
 }
 
+/// Asks `step` every `POLL` until it answers, and gives what `late` makes once `limit` has passed.
+fn poll_until<T, E>(
+    limit: std::time::Duration,
+    mut step: impl FnMut() -> Result<Option<T>, E>,
+    late: impl FnOnce() -> E,
+) -> Result<T, E> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(done) = step()? {
+            return Ok(done);
+        }
+        if past(started.elapsed(), limit) {
+            return Err(late());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 fn reap_until(
     child: &mut std::process::Child,
     limit: std::time::Duration,
 ) -> Result<std::process::ExitStatus, String> {
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Err(error) => return Err(format!("cannot reap child: {error}")),
-            Ok(None) => {}
-        }
-        if past(started.elapsed(), limit) {
-            return Err("child did not exit within the cleanup deadline".to_string());
-        }
-        std::thread::sleep(POLL);
-    }
+    let reaped = || {
+        child
+            .try_wait()
+            .map_err(|error| format!("cannot reap child: {error}"))
+    };
+    poll_until(limit, reaped, || {
+        "child did not exit within the cleanup deadline".to_string()
+    })
 }
 
 fn wait_until(
@@ -685,22 +682,12 @@ fn wait_until(
     limit: std::time::Duration,
     watchdog: &mut dyn Watchdog,
 ) -> Result<(), (Stage, String)> {
-    let started = std::time::Instant::now();
-    loop {
-        if observed_exit(process, watchdog)? {
-            return Ok(());
-        }
-        if past(started.elapsed(), limit) {
-            return Err((
-                Stage::Hung,
-                format!(
-                    "still running after {}s{RAISED}; cleanup requested",
-                    limit.as_secs()
-                ),
-            ));
-        }
-        std::thread::sleep(POLL);
-    }
+    let exited = || observed_exit(process, watchdog).map(|done| done.then_some(()));
+    let late = format!(
+        "still running after {}s{RAISED}; cleanup requested",
+        limit.as_secs()
+    );
+    poll_until(limit, exited, || (Stage::Hung, late))
 }
 
 fn observed_exit(
@@ -957,15 +944,12 @@ mod tests {
 
     #[test]
     fn each_stage_names_the_step_that_failed() {
-        assert_eq!(Stage::Spawn.to_string(), "could not start");
-        assert_eq!(Stage::Capture.to_string(), "could not read the output of");
-        assert_eq!(Stage::Wait.to_string(), "could not collect the exit of");
-        assert_eq!(Stage::Hung.to_string(), "gave up waiting for");
-        assert_eq!(
-            Stage::Offline.to_string(),
-            "could not reach the network for"
-        );
-        assert_eq!(Stage::Memory.to_string(), "stopped");
+        assert_eq!(Stage::Spawn.says(), "could not start");
+        assert_eq!(Stage::Capture.says(), "could not read the output of");
+        assert_eq!(Stage::Wait.says(), "could not collect the exit of");
+        assert_eq!(Stage::Hung.says(), "gave up waiting for");
+        assert_eq!(Stage::Offline.says(), "could not reach the network for");
+        assert_eq!(Stage::Memory.says(), "stopped");
     }
 
     #[test]
@@ -1023,7 +1007,7 @@ mod tests {
         let method = "error[E0599]: no method named `f` found for struct `Ctx`";
         let summary = "error: could not compile `app` (lib test) due to 1 previous error";
         let wild = "wild: error: Input file a.rlib holds LLVM-IR, but no linker plugin was given";
-        let (fatal, cc) = (
+        let (fatal, link) = (
             "fatal: not a git repository",
             "linking with `cc` did not work",
         );
@@ -1046,7 +1030,7 @@ mod tests {
             ("the summary alone", "", built(&[summary]), summary),
             ("a linker", "", built(&[wild, summary]), wild),
             ("a sentence", "", sentence, "fatal: nope"),
-            ("no mark", "", built(&["   Compiling b", cc, ""]), cc),
+            ("no mark", "", built(&["   Compiling b", link, ""]), link),
             (
                 "stdout",
                 "something went wrong\n",
@@ -1168,13 +1152,28 @@ mod tests {
         Process::spawn(Command::new(program).args(args)).unwrap()
     }
 
-    /// `finish_capture` of a fixture's streams, within `limit` and then `drain`.
+    /// `sh -c script` in `dir`, owned by a `Process`, with each stream captured up to 1 KiB.
+    fn piped(script: &str, dir: &Path) -> (Process, Capture, Capture) {
+        let mut child = Process::spawn(
+            Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
+        let stdout = captured(child.child.stdout.take(), 1024);
+        let stderr = captured(child.child.stderr.take(), 1024);
+        (child, stdout, stderr)
+    }
+
+    /// `finish_capture` of a fixture's streams, within a limit and then a drain, in milliseconds.
     fn finished(
         child: &mut Process,
         (stdout, stderr): (&Capture, &Capture),
-        limit: std::time::Duration,
-        drain: std::time::Duration,
+        millis: [u64; 2],
     ) -> Result<Output, ExecError> {
+        let [limit, drain] = millis.map(std::time::Duration::from_millis);
         finish_capture(child, "fixture", stdout, stderr, limit, drain, &mut ())
     }
 
@@ -1267,15 +1266,10 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_timed_out_command_keeps_its_bounded_diagnostics_and_all_it_printed() {
-        let mut child = Process::spawn(Command::new("sh")
-            .args(["-c", "printf 'starting fixture\\n'; printf 'error: fixture stalled\\n' >&2; exec sleep 600"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())).unwrap();
-        let stdout = captured(child.child.stdout.take(), 1024);
-        let stderr = captured(child.child.stderr.take(), 1024);
-        let limit = std::time::Duration::from_millis(200);
-        let drain = std::time::Duration::from_secs(1);
-        let why = finished(&mut child, (&stdout, &stderr), limit, drain).unwrap_err();
+        let script = "printf 'starting fixture\\n'; printf 'error: fixture stalled\\n' >&2; \
+                      exec sleep 600";
+        let (mut child, stdout, stderr) = piped(script, &here());
+        let why = finished(&mut child, (&stdout, &stderr), [200, 1000]).unwrap_err();
         assert_eq!(why.stage, Stage::Hung);
         assert!(why.reason.contains("starting fixture"), "{why}");
         assert!(why.reason.contains("fixture stalled"), "{why}");
@@ -1300,9 +1294,7 @@ mod tests {
         };
         let stderr = captured(None::<std::io::Empty>, 10);
         let mut child = spawned("sh", &["-c", "exit 0"]);
-        let limit = std::time::Duration::from_secs(1);
-        let drain = std::time::Duration::from_millis(1);
-        let why = finished(&mut child, (&stdout, &stderr), limit, drain).unwrap_err();
+        let why = finished(&mut child, (&stdout, &stderr), [1000, 1]).unwrap_err();
         assert_eq!(why.stage, Stage::Capture);
         assert!(why.reason.contains("fixture still owns this pipe"), "{why}");
         assert_eq!(why.printed, None);
@@ -1448,6 +1440,17 @@ mod tests {
         pipe.feed(b'\n');
         assert_eq!(moved.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert!(!never("PASS a"));
+        let mut long = counted(Some(std::io::empty()), whole_start, &moved).unwrap();
+        "x".repeat(LINE_START * 2)
+            .bytes()
+            .chain(*b"\n")
+            .for_each(|byte| long.feed(byte));
+        assert_eq!(
+            moved.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "one long line"
+        );
+        assert_eq!(strip_colour("\u{1b}[1mPASS\u{1b}[0m a\u{1b}["), "PASS a");
     }
 
     /// The wait for a lock and the line that ends it each restart the deadline; no other line does.
@@ -1490,17 +1493,6 @@ mod tests {
             (moving("PASS a"), limit, told),
             (true, wait, "no progress for")
         );
-    }
-
-    #[test]
-    fn a_counted_pipe_keeps_only_the_start_of_a_long_line() {
-        let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let long = format!("{}\n", "x".repeat(LINE_START * 2));
-        let mut pipe = counted(Some(std::io::empty()), whole_start, &moved).unwrap();
-        for byte in long.bytes() {
-            pipe.feed(byte);
-        }
-        assert_eq!(moved.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1656,9 +1648,10 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_wait_kills_at_the_deadline_and_returns_the_exit_of_a_tool_done_before_it() {
-        let secs = std::time::Duration::from_secs;
+        let (secs, killed) = (std::time::Duration::from_secs, cfg!(windows).then_some(1));
         for (program, args, limit, stage, code) in [
-            ("sleep", &["600"][..], secs(0), Some(Stage::Hung), None),
+            // A killed process exits 1 on Windows; on unix a signal ends it, with no code.
+            ("sleep", &["600"][..], secs(0), Some(Stage::Hung), killed),
             ("sh", &["-c", "exit 5"], secs(30), None, Some(5)),
         ] {
             let mut child = spawned(program, args);
@@ -1735,7 +1728,7 @@ mod tests {
                 false,
             ),
         ] {
-            let out = run_capped(program, &args, &here(), cap).unwrap();
+            let out = run_held(program, &args, &here(), Held { cap, keep: None }).unwrap();
             let why = args[1];
             assert_eq!((out.stdout, out.truncated), (stdout, truncated), "{why}");
             assert!(stderr.is_none_or(|stderr| out.stderr == stderr), "{why}");
@@ -1851,22 +1844,12 @@ mod tests {
             fn tree_finished(
                 name: &str,
                 script: &str,
-                limit: std::time::Duration,
-                drain: std::time::Duration,
+                millis: [u64; 2],
             ) -> (Result<Output, ExecError>, Process, Vec<bool>) {
                 let dir = crate::testdir::make(name);
-                let mut child = Process::spawn(
-                    Command::new("sh")
-                        .args(["-c", script])
-                        .current_dir(&dir)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped()),
-                )
-                .unwrap();
-                let stdout = captured(child.child.stdout.take(), 1024);
-                let stderr = captured(child.child.stderr.take(), 1024);
+                let (mut child, stdout, stderr) = piped(script, &dir);
                 let witnesses = ready_children(&dir);
-                let result = finished(&mut child, (&stdout, &stderr), limit, drain);
+                let result = finished(&mut child, (&stdout, &stderr), millis);
                 let stopped = witnesses.iter().map(Witness::await_exit).collect();
                 (result, child, stopped)
             }
@@ -1887,9 +1870,7 @@ mod tests {
             /// it. Gives the failure, and whether each witness the script wrote has exited.
             fn hung_beside_a_sentinel(name: &str, script: &str) -> (ExecError, Vec<bool>) {
                 let mut sentinel = spawned("sleep", &["600"]);
-                let drain = std::time::Duration::from_secs(1);
-                let (result, _, stopped) =
-                    tree_finished(name, script, std::time::Duration::ZERO, drain);
+                let (result, _, stopped) = tree_finished(name, script, [0, 1000]);
                 assert!(
                     !sentinel.exited().unwrap(),
                     "the sentinel outside the tree was killed"
@@ -1910,9 +1891,7 @@ mod tests {
             fn an_exited_leaders_pipe_holder_is_killed_without_claiming_complete_output() {
                 let script =
                     "printf 'before exit\\n'; sleep 600 & printf '%s\\n' \"$!\" > ready; exit 0";
-                let [limit, drain] = [2000, 50].map(std::time::Duration::from_millis);
-                let (result, _, stopped) =
-                    tree_finished("exited-pipe-holder", script, limit, drain);
+                let (result, _, stopped) = tree_finished("exited-pipe-holder", script, [2000, 50]);
                 let failure = result.unwrap_err();
                 assert_eq!(failure.stage, Stage::Capture);
                 assert!(failure.reason.contains("before exit"), "{failure}");
@@ -1923,9 +1902,8 @@ mod tests {
             fn a_successful_leaders_silent_descendant_is_also_killed() {
                 let script = "sleep 600 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > ready; \
                               printf 'complete\\n'; exit 0";
-                let [limit, drain] = [2, 1].map(std::time::Duration::from_secs);
                 let (result, mut child, stopped) =
-                    tree_finished("silent-descendant", script, limit, drain);
+                    tree_finished("silent-descendant", script, [2000, 1000]);
                 let output = result.unwrap();
                 assert_eq!(output.code, Some(0));
                 assert_eq!(output.stdout, "complete\n");

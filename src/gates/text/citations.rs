@@ -52,11 +52,10 @@ pub(crate) fn anywhere(root: &std::path::Path, cited: &str) -> bool {
     if root.join(cited).exists() {
         return true;
     }
-    let ends = format!("/{cited}");
     project::walk(
         root,
         &|name| !project::SKIPPED.contains(&name),
-        &|_, path| path.to_string_lossy().ends_with(&ends),
+        &|_, path| path.ends_with(cited),
     )
     .is_ok_and(|found| !found.is_empty())
 }

@@ -172,9 +172,10 @@ fn schedule(block: &[u8; 64]) -> [u32; 64] {
         *slot = w16;
         let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
         let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        let word = sum(&[w16, s0, w7, s1]);
         window.rotate_left(1);
         let [.., next] = &mut window;
-        *next = sum(&[w16, s0, w7, s1]);
+        *next = word;
     }
     schedule
 }

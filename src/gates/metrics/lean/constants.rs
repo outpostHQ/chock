@@ -243,13 +243,17 @@ impl<'ast> Visit<'ast> for Reader<'_> {
     );
 
     // A declaration is the one place that should write its value.
-    fn visit_item_const(&mut self, _node: &'ast syn::ItemConst) {}
-    fn visit_item_static(&mut self, _node: &'ast syn::ItemStatic) {}
-    fn visit_impl_item_const(&mut self, _node: &'ast syn::ImplItemConst) {}
-    fn visit_trait_item_const(&mut self, _node: &'ast syn::TraitItemConst) {}
-
-    /// An attribute's text is not code.
-    fn visit_attribute(&mut self, _node: &'ast Attribute) {}
+    // An attribute's text is not code.
+    crate::gates::rules::visit_each!(
+        [
+            visit_item_const(ItemConst),
+            visit_item_static(ItemStatic),
+            visit_impl_item_const(ImplItemConst),
+            visit_trait_item_const(TraitItemConst),
+            visit_attribute(Attribute),
+        ],
+        |_me, _node, _| {}
+    );
 
     fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
         if let Lit::Str(text) = &node.lit {
@@ -265,7 +269,6 @@ impl<'ast> Visit<'ast> for Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::report::Grade;
 
     /// Each candidate as `file:line item: message`, its places and its fix.
     fn told(files: &[(&str, &str)]) -> Vec<String> {
@@ -273,20 +276,11 @@ mod tests {
         for (shown, src) in files {
             constants.add(shown, src);
         }
-        let shown = |finding: Finding| {
-            assert_eq!(finding.grade, Grade::Candidate);
-            let places: Vec<String> = finding.places.iter().map(Place::render).collect();
-            let line = finding.line.unwrap_or_default();
-            let item = finding.item.unwrap_or_default();
-            let fix = finding.fix.unwrap_or_default();
-            format!(
-                "{}:{line} {item}: {}; {}; {fix}",
-                finding.file,
-                finding.message,
-                places.join(", ")
-            )
+        let shown = |finding: &Finding| {
+            let fix = finding.fix.as_deref().unwrap_or_default();
+            format!("{}; {fix}", crate::gates::testing::candidate(finding))
         };
-        constants.candidates().into_iter().map(shown).collect()
+        constants.candidates().iter().map(shown).collect()
     }
 
     /// What is told of these files, named `src/a.rs`, `src/b.rs` and `src/c.rs`.

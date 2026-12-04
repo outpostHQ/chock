@@ -67,14 +67,12 @@ impl Tree {
 /// Every `.rs` file and manifest under the root, `None` for one that is not UTF-8. Shared with
 /// `features` so both gates judge the same tree.
 pub(super) fn read(root: &Path) -> Result<BTreeMap<String, Option<String>>, String> {
-    project::read_tree(
+    project::walk(
         root,
         &|name| !project::SKIPPED.contains(&name) && !project::FIXTURE_DIRS.contains(&name),
-        &|name, path| {
-            (name == "Cargo.toml" || Path::new(name).extension().is_some_and(|ext| ext == "rs"))
-                && !project::is_compile_fail_fixture(path)
-        },
+        &|name, path| project::is_manifest_or_rust(name) && !project::is_compile_fail_fixture(path),
     )
+    .and_then(|paths| project::read_tree(root, paths))
 }
 
 /// One `mod` that names a file of its own, and where that file is looked for.
@@ -1149,55 +1147,48 @@ mod tests {
         assert_eq!(found.first().unwrap().line, Some(1));
     }
 
-    /// What the gate finds in a scratch tree of `files`; it must run.
-    fn inspected(files: &[(&str, &str)]) -> Inspection {
-        inspect(&crate::testdir::Held::tree("gate-modcheck", files)).unwrap()
-    }
-
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn modcheck_reads_a_real_tree_and_reports_paths_relative_to_its_root() {
-        let inspection = inspected(&[("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")]);
+        let files = [("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")];
+        let inspection = crate::gates::testing::inspected("gate-modcheck", inspect, &files);
         assert_eq!(inspection.debt, Vec::new());
-        let first = inspection.blockers.first().unwrap();
-        assert_eq!(first.file, "src/lib.rs");
-        assert_eq!(first.item.as_deref(), Some("parser"));
+        crate::gates::testing::first_at(&inspection.blockers, "src/lib.rs", "parser");
     }
 
     /// Every module resolves, and the modules of a fixture directory are not the crate's own.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_real_tree_whose_modules_all_resolve_passes() {
+        let cargo = ("Cargo.toml", "");
+        let fixture = ("src/evals/fixtures/before.rs", "mod nothing_here;\n");
         let trees: [&[(&str, &str)]; 2] = [
             &[
+                cargo,
                 ("src/lib.rs", "mod parser;\n"),
                 ("src/parser.rs", "fn f() {}\n"),
             ],
-            &[
-                ("src/lib.rs", "fn f() {}\n"),
-                ("src/evals/fixtures/before.rs", "mod nothing_here;\n"),
-            ],
+            &[cargo, ("src/lib.rs", "fn f() {}\n"), fixture],
         ];
-        for files in trees {
-            let all = [&[("Cargo.toml", "")], files].concat();
-            assert_eq!(inspected(&all), Inspection::default());
-        }
+        crate::gates::testing::each_clean("gate-modcheck", inspect, &trees);
     }
 
     /// cargo's output is also named `target`, and the walk once passed over this module's files.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_module_named_target_under_src_is_read_and_judged_like_any_other() {
-        let named: Vec<(String, Option<String>)> = inspected(&[
+        let files = [
             ("Cargo.toml", ""),
             ("src/lib.rs", "mod route;\n"),
             ("src/route/mod.rs", "mod target;\n"),
             ("src/route/target/mod.rs", "mod gone;\n"),
-        ])
-        .blockers
-        .into_iter()
-        .map(|found| (found.file, found.item))
-        .collect();
+        ];
+        let named: Vec<(String, Option<String>)> =
+            crate::gates::testing::inspected("gate-modcheck", inspect, &files)
+                .blockers
+                .into_iter()
+                .map(|found| (found.file, found.item))
+                .collect();
         let gone = (
             "src/route/target/mod.rs".to_string(),
             Some("gone".to_string()),

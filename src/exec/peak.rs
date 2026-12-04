@@ -237,19 +237,16 @@ mod tests {
         let past_five = |mb: u64| (mb > 5).then(|| format!("held {mb} MB"));
         let _counted = enter(Some(Arc::new(Peak::default())));
         let mut quiet = ();
-        let mut small = Sampled::with(&mut quiet, 5, held);
-        small.stop = past_five;
-        assert_eq!(small.poll(), Ok(()));
-        assert_eq!(
-            small.stage(),
-            crate::exec::Stage::Hung,
-            "the inner watchdog's stop"
-        );
-        drop(small);
-        let mut large = Sampled::with(&mut quiet, 6, held);
-        large.stop = past_five;
-        assert_eq!(large.poll(), Err("held 6 MB".to_string()));
-        assert_eq!(large.stage(), crate::exec::Stage::Memory);
+        // Under the limit, the stage is the inner watchdog's stop.
+        for (root, polled, stage) in [
+            (5, Ok(()), crate::exec::Stage::Hung),
+            (6, Err("held 6 MB".to_string()), crate::exec::Stage::Memory),
+        ] {
+            let mut sampled = Sampled::with(&mut quiet, root, held);
+            sampled.stop = past_five;
+            assert_eq!(sampled.poll(), polled, "{root} MB");
+            assert_eq!(sampled.stage(), stage, "{root} MB");
+        }
     }
 
     #[cfg(target_os = "linux")]

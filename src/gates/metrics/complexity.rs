@@ -248,18 +248,17 @@ impl<'ast> Collector<'ast, '_> {
 
 impl<'ast> Visit<'ast> for Collector<'ast, '_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if !(self.skip)(&node.attrs) {
-            syn::visit::visit_item_mod(self, node);
-        }
+        let skip = self.skip;
+        super::prodlines::visit_mod_unless(self, node, skip);
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.take(&node.sig, &node.attrs, &node.block, Form::Free);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.take(&node.sig, &node.attrs, &node.block, Form::Method);
-    }
+    crate::gates::rules::visit_each!(
+        [
+            visit_item_fn(ItemFn) as form = Form::Free,
+            visit_impl_item_fn(ImplItemFn) as form = Form::Method,
+        ],
+        |me, node, _| me.take(&node.sig, &node.attrs, &node.block, form)
+    );
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         if let Some(body) = &node.default {
@@ -690,10 +689,13 @@ fn f(a: bool, b: Option<u8>) {
             with_ifs("deep", 20),
             with_ifs("deep", 16)
         );
-        let dir = tree("complexity-detail", &[("src/a.rs", source.as_str())]);
-        let mut read = measure(&Ctx::at(&dir)).unwrap();
-        assert_eq!(read.series.get("src/a.rs#deep"), Some(20));
-        let told = read.details.remove("src/a.rs#deep").unwrap();
+        // A file before it that no crate compiles may fail to parse; the walk goes on past it.
+        let dir = tree(
+            "complexity-detail",
+            &[("a.rs", "fn ("), ("src/a.rs", source.as_str())],
+        );
+        let read = measure(&Ctx::at(&dir)).unwrap();
+        let told = crate::gates::testing::detail(&read, "src/a.rs#deep", 20);
         assert!(told.fix.unwrap().contains("of the 20;"));
     }
 

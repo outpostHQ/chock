@@ -682,11 +682,25 @@ fn msrv(ctx: &Ctx) -> Result<Outcome, String> {
     let Some(version) = rust_version(&manifest) else {
         return Err(NO_MSRV.into());
     };
-    let listed =
-        exec::run("rustup", &["toolchain", "list"], &ctx.root).map_err(|e| e.to_string())?;
-    let toolchain = format!("+{}", tests_the_promise(&listed, &version)?);
-    let read = |name: &str| std::env::var(name).ok();
-    let stable = configured_rustflags(&ctx.root, &read).and_then(stable_only);
+    promised(ctx, &version, &exec::run_env, &|name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// The workspace checked, through `start`, on the installed toolchain that tests `version`; `read`
+/// reads the environment.
+fn promised(
+    ctx: &Ctx,
+    version: &str,
+    start: exec::Start<'_>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Result<Outcome, String> {
+    let run = |program: &str, args: &[&str], env: &[(&str, &str)]| {
+        start(program, args, &ctx.root, env).map_err(|e| e.to_string())
+    };
+    let listed = run("rustup", &["toolchain", "list"], &[])?;
+    let toolchain = format!("+{}", tests_the_promise(&listed, version)?);
+    let stable = configured_rustflags(&ctx.root, read).and_then(stable_only);
     let targets = [
         "target",
         "list",
@@ -696,7 +710,7 @@ fn msrv(ctx: &Ctx) -> Result<Outcome, String> {
     ];
     let listed = stable
         .as_ref()
-        .and_then(|_| exec::run("rustup", &targets, &ctx.root).ok());
+        .and_then(|_| run("rustup", &targets, &[]).ok());
     let triples = listed
         .filter(exec::Output::success)
         .map_or_else(String::new, |out| out.stdout);
@@ -709,24 +723,15 @@ fn msrv(ctx: &Ctx) -> Result<Outcome, String> {
     );
     env.extend(variables.iter().map(|name| (name.as_str(), flags.as_str())));
     // Stop rustup installing a missing toolchain, a large download inside a commit hook.
-    let out = exec::run_env(
-        "cargo",
-        &{
-            let mut args = vec![
-                toolchain.as_str(),
-                "check",
-                "--locked",
-                "--workspace",
-                "--all-targets",
-            ];
-            args.extend(ctx.cargo_args());
-            args
-        },
-        &ctx.root,
-        &env,
-    )
-    .map_err(|e| e.to_string())?;
-    read_msrv(&out, &version, &ctx.root)
+    let mut args = vec![
+        toolchain.as_str(),
+        "check",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+    ];
+    args.extend(ctx.cargo_args());
+    read_msrv(&run("cargo", &args, env.as_slice())?, version, &ctx.root)
 }
 
 /// For each target, the variable whose flags replace the config's `build.rustflags` in a build
@@ -1457,12 +1462,9 @@ mod tests {
         let json = r#"{"success":false,"unused_deps":{"p 0.1.0 (path+file:///w)":
             {"manifest_path":"/w/Cargo.toml","normal":["serde"],"development":["tempfile"],
              "build":[]}},"note":null}"#;
-        let Ok(Outcome {
+        let Outcome {
             passed, findings, ..
-        }) = read_udeps(json, Path::new("/w"))
-        else {
-            panic!("a shape taken from the tool's own source should read")
-        };
+        } = read_udeps(json, Path::new("/w")).unwrap();
         assert!(!passed);
         assert_eq!(
             Finding::rendered(&findings),
@@ -1616,11 +1618,37 @@ mod tests {
         assert!(deep_findings(&ran(json, Some(1)), root()).is_err());
     }
 
+    /// The check asks rustup for the toolchain that keeps the promise, then runs cargo on it with
+    /// rustup's installs off and a nightly's flags cut to stable ones; a clean check passes.
+    #[test]
+    fn the_promise_is_checked_on_the_installed_toolchain_that_keeps_it() {
+        let toolchain = "1.85.0-x86_64-unknown-linux-gnu";
+        let start =
+            |program: &str, args: &[&str], _: &Path, env: &[(&str, &str)]| -> Result<_, _> {
+                let rustup = program == "rustup";
+                if !rustup {
+                    assert_eq!(args.first(), Some(&format!("+{toolchain}").as_str()));
+                    assert!(env.contains(&("RUSTUP_AUTO_INSTALL", "0")), "{env:?}");
+                    assert!(
+                        env.contains(&("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1fmine")),
+                        "{env:?}"
+                    );
+                }
+                Ok(exec::Output::of(
+                    Some(0),
+                    if rustup { toolchain } else { "" },
+                    "",
+                ))
+            };
+        let flags = "-Zshare-generics\x1f--cfg\x1fmine";
+        let read = |name: &str| (name == "CARGO_ENCODED_RUSTFLAGS").then(|| flags.to_string());
+        let promise = promised(&Ctx::at(root()), "1.85", &start, &read);
+        assert_eq!(promise, Ok(Outcome::passed()));
+    }
+
     #[test]
     fn output_udeps_had_cut_short_stops_the_deep_check() {
-        let out = ran("{}", Some(1)).cut_off();
-        let err = read_deep(&out, root()).unwrap_err();
-        assert!(err.contains("more than chock keeps"), "{err}");
+        crate::gates::testing::refuses_cut_off("{}", |out| read_deep(out, root()));
     }
 
     #[test]
@@ -1740,24 +1768,20 @@ mod tests {
         let unformatted = || Outcome::failed(vec![Finding::at("src/a.rs", UNFORMATTED)]);
         let reformat = format!("src/a.rs: {UNFORMATTED}");
         let clippy = Outcome::failed(vec![Finding::at("src/b.rs", "a needless clone")]);
-        let both = linted(unformatted(), clippy.clone());
-        assert_eq!(
-            (both.passed, said(&both)),
+        let found = "src/b.rs: a needless clone".to_string();
+        for (case, lints, after) in [
+            ("a finding", clippy.clone(), Some(found)),
+            ("no finding", Outcome::passed(), None),
             (
-                false,
-                vec![reformat.clone(), "src/b.rs: a needless clone".to_string()]
-            )
-        );
-        let quiet = linted(unformatted(), Outcome::passed());
-        assert_eq!(
-            (quiet.passed, said(&quiet)),
-            (false, vec![reformat.clone()])
-        );
-        let unread = linted(unformatted(), Outcome::failed(Vec::new()));
-        assert_eq!(
-            said(&unread),
-            vec![reformat, format!("clippy: {CLIPPY_UNREAD}")]
-        );
+                "nothing read",
+                Outcome::failed(Vec::new()),
+                Some(format!("clippy: {CLIPPY_UNREAD}")),
+            ),
+        ] {
+            let both = linted(unformatted(), lints);
+            let want: Vec<String> = std::iter::once(reformat.clone()).chain(after).collect();
+            assert_eq!((both.passed, said(&both)), (false, want), "{case}");
+        }
         assert_eq!(linted(Outcome::passed(), clippy.clone()), clippy);
     }
 
@@ -1877,10 +1901,17 @@ mod tests {
         let store = "ws db::tests::a_second_open_reuses_the_file";
         let dir = "ws fs::tests::a_scratch_dir_is_removed";
         let failed = |test: &str, took: &str| format!("        FAIL [   {took}s] {test}\n");
-        let second = exec::Output::of(Some(100), &failed(store, "0.005"), &failed(dir, "1.200"));
-        let findings = failed_twice(&second, Path::new("/w"));
-        let named = crate::gates::testing::items(&findings);
-        assert_eq!(named, [store, dir]);
+        let findings = twice(100, &failed(store, "0.005"), &failed(dir, "1.200"));
+        assert_eq!(crate::gates::testing::items(&findings), [store, dir]);
+    }
+
+    /// What `failed_twice` makes of a second run that printed `stdout` and `stderr` and exited
+    /// with `code`.
+    fn twice(code: i32, stdout: &str, stderr: &str) -> Vec<Finding> {
+        failed_twice(
+            &exec::Output::of(Some(code), stdout, stderr),
+            Path::new("/w"),
+        )
     }
 
     /// A suite that leaves a file behind passes once and fails the second time in the same tree.
@@ -1913,22 +1944,16 @@ mod tests {
     /// A second run that stopped at the compiler is reported at the span, not as a failed suite.
     #[test]
     fn a_second_run_that_would_not_build_is_reported_at_the_span() {
-        let second = exec::Output::of(
-            Some(101),
-            "",
-            "error[E0432]: unresolved import\n --> /w/src/a.rs:3:5\n",
-        );
-        let rendered = Finding::rendered(&failed_twice(&second, Path::new("/w")));
+        let unbuilt = "error[E0432]: unresolved import\n --> /w/src/a.rs:3:5\n";
+        let rendered = Finding::rendered(&twice(101, "", unbuilt));
         assert_eq!(rendered, ["src/a.rs:3: E0432: unresolved import"]);
     }
 
     /// `run` reads a failure with no finding as could-not-run, so the last resort reports one.
     #[test]
     fn a_second_run_that_named_no_test_still_reports_that_it_failed() {
-        let second = exec::Output::of(Some(101), "==> unit\n\n==> e2e\n", "killed");
-        let findings = failed_twice(&second, Path::new("/w"));
-        let named = crate::gates::testing::items(&findings);
-        assert_eq!(named, vec!["idempotent"]);
+        let findings = twice(101, "==> unit\n\n==> e2e\n", "killed");
+        assert_eq!(crate::gates::testing::items(&findings), vec!["idempotent"]);
         assert_eq!(
             findings.first().unwrap().message,
             "the suite passed once and failed the second time in the same tree; stdout ends: \

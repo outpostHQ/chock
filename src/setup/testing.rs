@@ -22,7 +22,7 @@ pub(crate) fn left_unread<T: std::fmt::Debug>(
     let refused = refuse();
     let named = path.display().to_string();
     assert!(
-        matches!(&refused, Err(crate::setup::init::Error::Unreadable { path, .. }) if *path == named),
+        matches!(&refused, Err(crate::setup::init::Error::Unreadable(read)) if read.path == named),
         "{refused:?}"
     );
     assert_eq!(std::fs::read(path).unwrap(), theirs);

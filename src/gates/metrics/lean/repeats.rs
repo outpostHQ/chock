@@ -712,10 +712,7 @@ fn suffixes(symbols: &[u64]) -> Vec<usize> {
 /// For each suffix in sorted order, how many symbols it shares with the one before, by Kasai's
 /// method.
 fn common(symbols: &[u64], order: &[usize]) -> Vec<usize> {
-    let mut rank = vec![0; symbols.len()];
-    for (at, &start) in order.iter().enumerate() {
-        rank.get_mut(start).into_iter().for_each(|slot| *slot = at);
-    }
+    let rank = crate::gates::metrics::splits::ranks(order, symbols.len());
     let mut shared = vec![0; symbols.len()];
     let mut run = 0_usize;
     for (start, &place) in rank.iter().enumerate() {
@@ -932,6 +929,15 @@ mod tests {
         }
     }
 
+    /// Checks that three bodies spread over src/lib.rs make one group that saves `saves` lines and
+    /// differs only in `differs`.
+    #[track_caller]
+    fn merges(bodies: &[String], saves: u32, differs: &[&str]) {
+        let mut one = function(saves, [2, 11, 20], 5);
+        one.differs = differs.iter().map(ToString::to_string).collect();
+        assert_eq!(lib(&spread(bodies, "")).repeats(), [one]);
+    }
+
     fn site(file: &str, line: u32, last: u32) -> Site {
         Site {
             file: file.to_string(),
@@ -995,9 +1001,7 @@ mod tests {
         assert_eq!(lib(&spread(&["a", "b", "c"].map(logged), "")).repeats(), []);
         let named = ["total", "sum", "all"]
             .map(|name| logged(&format!("{{{name}}}")).replace("total", name));
-        let mut same = function(7, [2, 11, 20], 5);
-        same.differs.clear();
-        assert_eq!(lib(&spread(&named, "")).repeats(), [same]);
+        merges(&named, 7, &[]);
     }
 
     #[test]
@@ -1005,9 +1009,7 @@ mod tests {
         let called = ["sum", "product", "count"].map(|method| run("a").replace("sum", method));
         assert_eq!(lib(&spread(&called, "")).repeats(), []);
         let fields = ["size", "len", "weight"].map(|field| run("a").replace("size", field));
-        let mut read = function(6, [2, 11, 20], 5);
-        read.differs = vec!["`size` / `len` / `weight`".to_string()];
-        assert_eq!(lib(&spread(&fields, "")).repeats(), [read]);
+        merges(&fields, 6, &["`size` / `len` / `weight`"]);
     }
 
     /// A method and a trait's default body are bodies like a free function's; a match is read arm
@@ -1042,9 +1044,7 @@ mod tests {
         assert_eq!(lib(&spread(&swapped, "")).repeats(), []);
         let mut renamed = swapped;
         renamed[2] = paired("item", "other").replace("|(item, other)| item.", "|(it, other)| it.");
-        let mut same = function(7, [2, 11, 20], 5);
-        same.differs.clear();
-        assert_eq!(lib(&spread(&renamed, "")).repeats(), [same]);
+        merges(&renamed, 7, &[]);
     }
 
     #[test]

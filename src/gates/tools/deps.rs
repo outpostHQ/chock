@@ -444,15 +444,11 @@ mod tests {
         assert_eq!(calls.get(), 4);
         assert_eq!(found, alone(&asked, crashed(), &deny).unwrap());
         calls.set(0);
-        // The second call of each would answer otherwise, so only one call may happen.
+        // Each call answers; the count after each check shows that only one call happened.
         let first = |answer: fn() -> Outcome| {
             move |_: &[&str]| -> Result<Outcome, String> {
                 calls.set(calls.get() + 1);
-                Ok(if calls.get() == 1 {
-                    answer()
-                } else {
-                    Outcome::passed()
-                })
+                Ok(answer())
             }
         };
         assert_eq!(checked(&asked, &first(advisory)).unwrap(), advisory());

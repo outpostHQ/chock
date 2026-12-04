@@ -43,12 +43,20 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
              this scanner can walk"
         ));
     };
+    walked(ctx, &home, &outpost::spawn)
+}
+
+/// How outpost is run in a repository's home; a test stands in for it.
+type Scanner = dyn Fn(&std::path::Path, &[&str]) -> Result<exec::Output, String>;
+
+/// The history `scan` walks in `home`, with each leak of a shape the project declares.
+fn walked(ctx: &Ctx, home: &std::path::Path, scan: &Scanner) -> Result<Outcome, String> {
     // Read before the expensive walk, so that a tree git does not hold stops first.
     let declared = declared_leaks(ctx)?;
     // Counted before the expensive walk, whose coverage is judged against this count.
     let held = vcs::commits(&ctx.root, ctx.vcs)?;
     let walk = ["scan", "secrets", "--history", "--json"];
-    let mut found = leaks(&outpost::spawn(&home, &walk)?, held, &ctx.accepted)?;
+    let mut found = leaks(&scan(home, &walk)?, held, &ctx.accepted)?;
     found.extend(declared);
     Ok(Outcome::of(found))
 }
@@ -300,6 +308,24 @@ mod tests {
                  scanner can walk"
             )
         );
+    }
+
+    /// The walk counts the commits git holds, then reads outpost's scan of them: a scan that
+    /// found nothing over every commit passes.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_walk_over_every_commit_that_found_nothing_passes() {
+        let root = crate::testdir::repo("history-walk", &[("a.txt", "a\n")]);
+        let ctx = Ctx {
+            vcs: Some(vcs::Kind::Git),
+            ..Ctx::at(&root)
+        };
+        let scan = |_: &std::path::Path, args: &[&str]| {
+            assert_eq!(args, ["scan", "secrets", "--history", "--json"]);
+            Ok(scanned(""))
+        };
+        let passed = walked(&ctx, &root, &scan).map(|outcome| outcome.passed);
+        assert_eq!(passed, Ok(true));
     }
 
     /// A scanner that died partway still prints an envelope.

@@ -687,10 +687,11 @@ mod tests {
         );
         assert_eq!(held, was);
         assert_eq!(held.moved_file(&[], "src/none.rs", "src/d.rs"), Ok(0));
-        held.set("typos", Series::of(&[("src/a.rs", 1), ("src/c.rs", 4)]));
         assert_eq!(held.moved_file(&["typos"], "src/c.rs", "src/e.rs"), Ok(1));
-        let typos = Series::of(&[("src/a.rs", 1), ("src/e.rs", 4)]);
-        assert_eq!(held.gate("typos"), typos);
+        assert_eq!(
+            held.gate("typos"),
+            Series::of(&[("src/b.rs", 1), ("src/e.rs", 4)])
+        );
     }
 
     /// Recording raises and adds, never lowers: a key gone is a fix, not debt. A gate that re-keys
@@ -853,16 +854,13 @@ mod tests {
             (&moved, &serve, along),
         ];
         judged(Series::tightened, Keys::Items, &cases);
-        judged(
-            Series::tightened,
-            Keys::Measures,
-            &[(&[("src/a.rs", 5)], &gone, kept)],
-        );
-        judged(
-            Series::tightened,
-            Keys::Census,
-            &[(&[("src/a.rs", 5)], &gone, None)],
-        );
+        for (keys, want) in [(Keys::Measures, kept), (Keys::Census, None)] {
+            judged(
+                Series::tightened,
+                keys,
+                &[(&[("src/a.rs", 5)], &gone, want)],
+            );
+        }
     }
 
     #[test]
@@ -902,20 +900,28 @@ mod tests {
             basis_points: 100,
             floor: 1_000,
         };
-        for keys in [Keys::Items, Keys::Measures] {
-            let grew = vec![Change::grew("a", 3, 5)];
-            judged(
-                Series::regressions,
-                keys,
-                &[(&[("a", 5)], &[("a", 3)], grew)],
-            );
-        }
-        let shrank = (&[("a", 3), ("b", 1)][..], &[("a", 3), ("b", 9)][..], vec![]);
-        judged(Series::regressions, Keys::Items, &[shrank]);
+        let grew = vec![Change::grew("a", 3, 5)];
         let each = vec![Change::grew("a", 1, 5), Change::grew("b", 1, 5)];
         let ones = [("a", 1), ("b", 1), ("c", 1)];
-        let grown = (&[("a", 5), ("b", 5), ("c", 1)][..], &ones[..], each);
-        judged(Series::regressions, Keys::Measures, &[grown]);
+        let cases = [
+            (Keys::Items, &[("a", 5)][..], &[("a", 3)][..], grew.clone()),
+            (Keys::Measures, &[("a", 5)][..], &[("a", 3)][..], grew),
+            (
+                Keys::Items,
+                &[("a", 3), ("b", 1)][..],
+                &[("a", 3), ("b", 9)][..],
+                vec![],
+            ),
+            (
+                Keys::Measures,
+                &[("a", 5), ("b", 5), ("c", 1)][..],
+                &ones[..],
+                each,
+            ),
+        ];
+        for (keys, now, was, want) in cases {
+            judged(Series::regressions, keys, &[(now, was, want)]);
+        }
         let tool = [("tool", 50_000)];
         let past = vec![Change::grew("tool", 50_000, 51_001)];
         let cases = [
@@ -1145,20 +1151,6 @@ mod tests {
         assert_eq!(
             held(&Err("line 1: expected value".into()), "dupdeps"),
             ["cannot read the baseline to show what it holds: line 1: expected value"]
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_that_keeps_its_own_record_names_what_that_record_holds() {
-        let (dir, file) = crate::testdir::crap_record("held-own-record");
-        assert_eq!(held_at(&dir, "crap"), ["held      src/a.rs: parse: 42"]);
-        assert_eq!(held_at(&dir, "dupdeps"), Vec::<String>::new());
-        std::fs::write(&file, "not json").unwrap();
-        let told = held_at(&dir, "crap").join("\n");
-        assert!(
-            told.starts_with("cannot read the baseline to show what it holds: "),
-            "{told}"
         );
     }
 }

@@ -433,7 +433,7 @@ pub(super) fn hex_id(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::fmt::Write as _;
@@ -441,7 +441,8 @@ mod tests {
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const INSTANCE: &str = "abcdef0123456789abcdef0123456789";
 
-    fn row(event: &str, seq: u64, elapsed: u64, extra: Value) -> Value {
+    /// A progress row of `event`, `seq` and `elapsed` ms into the run, with the `extra` fields.
+    pub(crate) fn row(event: &str, seq: u64, elapsed: u64, extra: Value) -> Value {
         let mut value = json!({"schema":"mutest-progress", "version":1, "event":event,
             "nonce":NONCE, "instance_id":INSTANCE, "seq":seq, "elapsed_ms":elapsed});
         value
@@ -473,32 +474,38 @@ mod tests {
     const EXCEEDED: &str = "invocation 1 exceeded its deadline; test=\"a test\"; mutation_ids=[1]";
 
     /// Invocation 1 is due `ms` into the run: on time a millisecond before, late from then on.
-    fn due_at(progress: &Progress, ms: u64) {
-        assert_eq!(
-            progress.check(Duration::from_millis(ms.checked_sub(1).unwrap())),
-            Ok(())
-        );
-        assert_eq!(
-            progress.check(Duration::from_millis(ms)),
-            Err(EXCEEDED.into())
-        );
+    fn due_at(progress: &Progress, ms: u64, case: &str) {
+        let before = Duration::from_millis(ms.checked_sub(1).unwrap());
+        assert_eq!(progress.check(before), Ok(()), "{case}");
+        let due = Duration::from_millis(ms);
+        assert_eq!(progress.check(due), Err(EXCEEDED.into()), "{case}");
     }
 
-    /// Invocation 1 ends well at `seq` and the run at `seq + 1`, both `elapsed` ms in and read at
-    /// `observed`, and the run is complete.
-    fn finished(progress: &mut Progress, seq: u64, elapsed: u64, observed: u64) {
-        let ends = end(seq, elapsed, 1, "ok", "complete");
-        fed(
-            progress,
-            [
-                (ends, observed),
-                (
-                    terminal(seq.checked_add(1).unwrap(), elapsed, "completed", 0),
-                    observed,
-                ),
-            ],
-        );
+    /// Invocation `id` ends with `result` at `seq` and the run with exit `code` at `seq + 1`, both
+    /// `elapsed` ms in and read at `observed`, and the run is complete.
+    fn finished(
+        progress: &mut Progress,
+        seq: u64,
+        (elapsed, observed): (u64, u64),
+        (id, result, code): (u64, &str, i64),
+    ) {
+        let ends = end(seq, elapsed, id, result, "complete");
+        let last = terminal(seq.checked_add(1).unwrap(), elapsed, "completed", code);
+        fed(progress, [(ends, observed), (last, observed)]);
         assert_eq!(progress.complete(), Ok(()));
+    }
+
+    /// Invocation 1 starts `begins` ms into `phase` and the phase row comes again `again` ms in,
+    /// both read at `observed`.
+    fn restarted(
+        progress: &mut Progress,
+        (phase, timeout): (&str, Option<u64>),
+        (begins, again): (u64, u64),
+        observed: u64,
+    ) {
+        let starts = start(2, begins, 1, phase, timeout);
+        let repeats = row("phase", 3, again, json!({ "phase": phase }));
+        fed(progress, [(starts, observed), (repeats, observed)]);
     }
 
     /// A run in its evaluation whose invocation `id` started 10 ms in, with a 100 ms deadline.
@@ -580,17 +587,28 @@ mod tests {
         )
     }
 
+    /// A terminal row the run refuses stays its failure: each later check and the completion
+    /// repeat it.
     #[test]
-    fn completed_terminals_reject_abnormal_exit_codes() {
-        for code in [i64::MIN, -1, 1, 4, i64::MAX] {
+    fn a_refused_terminal_stays_the_failure_of_the_run() {
+        let unmatched = "terminal exit does not match its status";
+        let codes = [i64::MIN, -1, 1, 4, i64::MAX].map(|code| ("completed", code, unmatched));
+        let statuses = [
+            ("unknown", 0, "unknown terminal status"),
+            ("incomplete", 0, unmatched),
+        ];
+        for (status, code, why) in codes.into_iter().chain(statuses) {
             let mut progress = ready("evaluation");
-            let expected = Err("terminal exit does not match its status".into());
+            let expected = Err(why.into());
+            let case = format!("{status} with exit code {code}");
+            let read = ingest(&mut progress, terminal(2, 0, status, code), 100);
+            assert_eq!(read, expected, "{case}");
             assert_eq!(
-                ingest(&mut progress, terminal(2, 0, "completed", code), 100),
+                progress.check(Duration::from_millis(101)),
                 expected,
-                "exit code {code}"
+                "{case}"
             );
-            assert_eq!(progress.complete(), expected);
+            assert_eq!(progress.complete(), expected, "{case}");
         }
     }
 
@@ -610,14 +628,7 @@ mod tests {
     fn completed_runs_accept_success_and_measured_failure_exit_codes() {
         for (code, result) in [(0, "ok"), (2, "failed"), (3, "timed_out")] {
             let mut progress = started(7);
-            fed(
-                &mut progress,
-                [
-                    (end(3, 20, 7, result, "complete"), 120),
-                    (terminal(4, 30, "completed", code), 130),
-                ],
-            );
-            assert_eq!(progress.complete(), Ok(()));
+            finished(&mut progress, 3, (20, 120), (7, result, code));
             assert_eq!(
                 progress.header(),
                 Some(&Header {
@@ -661,7 +672,7 @@ mod tests {
                 (end(4, 17_999, 2, "ok", "complete"), 18_099),
             ],
         );
-        due_at(&progress, 18_210);
+        due_at(&progress, 18_210, "unrelated activity");
         assert_eq!(
             ingest(&mut progress, end(5, 18_110, 1, "ok", "complete"), 18_210),
             Err("invocation 1 ended after its deadline; test=\"a test\"; mutation_ids=[1]".into())
@@ -740,15 +751,6 @@ mod tests {
                 Err(expected.into())
             );
         }
-        for (status, expected) in [
-            ("unknown", "unknown terminal status"),
-            ("incomplete", "terminal exit does not match its status"),
-        ] {
-            assert_eq!(
-                ingest(&mut ready("evaluation"), terminal(2, 0, status, 0), 100),
-                Err(expected.into())
-            );
-        }
         assert_eq!(
             ready("evaluation").complete(),
             Err("missing completed terminal event".into())
@@ -787,17 +789,9 @@ mod tests {
     #[test]
     fn buffered_timely_completion_is_valid_after_wall_deadlines() {
         let mut progress = ready("simulation");
-        fed(
-            &mut progress,
-            [
-                (start(2, 10, 1, "simulation", Some(100)), 90_000),
-                (row("phase", 3, 11, json!({"phase":"simulation"})), 90_000),
-                (end(4, 20, 1, "ignored", "complete"), 90_000),
-                (terminal(5, 30, "completed", 0), 90_000),
-            ],
-        );
+        restarted(&mut progress, ("simulation", Some(100)), (10, 11), 90_000);
+        finished(&mut progress, 4, (20, 90_000), (1, "ignored", 0));
         assert_eq!(progress.check(Duration::from_secs(90)), Ok(()));
-        assert_eq!(progress.complete(), Ok(()));
     }
 
     #[test]
@@ -818,14 +812,7 @@ mod tests {
             progress.check(Duration::from_millis(1_200)),
             Err(EXCEEDED.into())
         );
-        fed(
-            &mut progress,
-            [
-                (end(3, 20, 1, "ok", "complete"), 120),
-                (terminal(4, 30, "completed", 0), 130),
-            ],
-        );
-        assert_eq!(progress.complete(), Ok(()));
+        finished(&mut progress, 3, (20, 120), (1, "ok", 0));
     }
 
     /// A header off the wire contract is refused for the reason beside it: its schema or version,
@@ -906,14 +893,6 @@ mod tests {
             ingest(&mut progress, terminal(2, 0, "completed", 0), 99),
             Err("observation time moved backwards".into())
         );
-    }
-
-    #[test]
-    fn checks_preserve_the_original_ingest_failure() {
-        let mut progress = ready("evaluation");
-        let error = ingest(&mut progress, terminal(2, 0, "unknown", 0), 100);
-        assert_eq!(error, Err("unknown terminal status".into()));
-        assert_eq!(progress.check(Duration::from_millis(101)), error);
     }
 
     #[test]
@@ -1055,47 +1034,50 @@ mod tests {
             let mut progress = ready(phase);
             ingest(&mut progress, start(2, 0, 1, phase, None), 100).unwrap();
             assert_eq!(progress.check(Duration::from_secs(1_000)), Ok(()));
-            finished(&mut progress, 3, 1_000_000, 1_000_100);
+            finished(&mut progress, 3, (1_000_000, 1_000_100), (1, "ok", 0));
         }
     }
 
+    /// A header read late does not count its delay twice, and a later anchor only shortens a
+    /// deadline that is already set.
     #[test]
-    fn delayed_headers_do_not_double_count_elapsed_time() {
-        let mut progress = begun("evaluation", 60_000, 60_000);
-        ingest(
-            &mut progress,
-            start(2, 60_000, 1, "evaluation", Some(100)),
-            60_000,
-        )
-        .unwrap();
-        due_at(&progress, 78_100);
-    }
-
-    #[test]
-    fn anchor_refinement_only_shortens_existing_deadlines() {
-        let mut progress = begun("evaluation", 0, 60_000);
-        fed(
-            &mut progress,
-            [
-                (start(2, 0, 1, "evaluation", Some(60_000)), 60_000),
-                (start(3, 60_000, 2, "evaluation", Some(100)), 61_000),
-            ],
-        );
-        due_at(&progress, 79_000);
+    fn anchors_never_lengthen_a_deadline() {
+        let soon = |seq: u64, at: u64| {
+            start(
+                seq,
+                at,
+                seq.checked_sub(1).unwrap(),
+                "evaluation",
+                Some(100),
+            )
+        };
+        let late = (start(2, 0, 1, "evaluation", Some(60_000)), 60_000);
+        for (case, at, rows, due) in [
+            (
+                "a delayed header",
+                60_000,
+                vec![(soon(2, 60_000), 60_000)],
+                78_100,
+            ),
+            (
+                "a refined anchor",
+                0,
+                vec![late, (soon(3, 60_000), 61_000)],
+                79_000,
+            ),
+        ] {
+            let mut progress = begun("evaluation", at, 60_000);
+            fed(&mut progress, rows);
+            due_at(&progress, due, case);
+        }
     }
 
     #[test]
     fn anchor_refinement_preserves_explicit_outer_budget_invocations() {
         let mut progress = begun("reference", 0, 1000);
-        fed(
-            &mut progress,
-            [
-                (start(2, 0, 1, "reference", None), 1000),
-                (row("phase", 3, 1000, json!({"phase":"reference"})), 1000),
-            ],
-        );
+        restarted(&mut progress, ("reference", None), (0, 1000), 1000);
         assert_eq!(progress.check(Duration::from_secs(10)), Ok(()));
-        finished(&mut progress, 4, 1000, 1000);
+        finished(&mut progress, 4, (1000, 1000), (1, "ok", 0));
     }
 
     #[test]

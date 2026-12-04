@@ -78,13 +78,8 @@ pub fn render(owed: &[Debt]) -> String {
             debt.unit,
             debt.items.len()
         );
-        for held in debt.items.iter().take(SHOWN) {
-            let _ = writeln!(out, "  {}: {}", held.key, held.count);
-        }
-        let more = debt.items.len().saturating_sub(SHOWN);
-        if more > 0 {
-            let _ = writeln!(out, "  and {more} more");
-        }
+        let said = |held: &Held| format!("{}: {}", held.key, held.count);
+        out.push_str(&crate::run::report::listed(&debt.items, SHOWN, said, ""));
         if let Some(fix) = debt.fix {
             let _ = writeln!(out, "  fix: {fix}");
         }
@@ -203,8 +198,9 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_gate_that_keeps_its_own_record_has_its_debt_shown_with_the_rest() {
+    fn a_gate_that_keeps_its_own_record_has_its_debt_shown_with_the_rest_and_names_it() {
         let (dir, file) = crate::testdir::crap_record("debt-own-record");
+        let held_at = |name: &str| crate::run::baseline::held_at(&dir, name);
         let told = shown(&dir, Format::Text).unwrap();
         assert!(
             told.contains(
@@ -212,9 +208,16 @@ mod tests {
             ),
             "{told}"
         );
+        assert_eq!(held_at("crap"), ["held      src/a.rs: parse: 42"]);
+        assert_eq!(held_at("dupdeps"), Vec::<String>::new());
         std::fs::write(&file, "not json").unwrap();
         let why = shown(&dir, Format::Text).unwrap_err();
         assert!(why.contains("a report chock cannot read"), "{why}");
+        let unread = held_at("crap").join("\n");
+        assert!(
+            unread.starts_with("cannot read the baseline to show what it holds: "),
+            "{unread}"
+        );
     }
 
     #[test]

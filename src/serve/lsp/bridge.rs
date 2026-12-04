@@ -132,7 +132,10 @@ fn started(mut answer: Value) -> Value {
         .pointer_mut("/result/capabilities")
         .and_then(Value::as_object_mut);
     let Some(theirs) = caps else { return answer };
-    let ours = able()["capabilities"].as_object().cloned();
+    let ours = able()
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .cloned();
     for (name, value) in ours.unwrap_or_default() {
         let held = theirs.get(&name).is_some_and(|held| held != &json!(false));
         if name == "textDocumentSync" || !held {

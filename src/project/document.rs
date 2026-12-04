@@ -25,16 +25,29 @@ struct Declared {
     version: u32,
 }
 
+/// A file the system would not read or write, and what it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    /// The file, as a message shows it.
+    pub path: String,
+    /// What the system said.
+    pub reason: String,
+}
+
+impl Refused {
+    /// What the system said of `path`.
+    #[must_use]
+    pub fn of(path: &Path, said: &std::io::Error) -> Self {
+        let (path, reason) = (path.display().to_string(), said.to_string());
+        Self { path, reason }
+    }
+}
+
 /// Why a document could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The file does not read, for a reason other than its absence.
-    Unreadable {
-        /// The file, as a message shows it.
-        path: String,
-        /// What the system said.
-        reason: String,
-    },
+    Unreadable(Refused),
     /// The file is not the JSON the document needs.
     Unparsable {
         /// The file, as a message shows it.
@@ -58,7 +71,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreadable { path, reason } => write!(f, "cannot read {path}: {reason}"),
+            Self::Unreadable(Refused { path, reason }) => write!(f, "cannot read {path}: {reason}"),
             Self::Unparsable {
                 path,
                 reason,
@@ -116,10 +129,7 @@ pub fn read<T: Versioned>(root: &Path) -> Result<Option<T>, Error> {
     match std::fs::read_to_string(&path) {
         Ok(text) => parse::<T>(&text, &shown).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Unreadable {
-            path: shown,
-            reason: e.to_string(),
-        }),
+        Err(e) => Err(Error::Unreadable(Refused::of(&path, &e))),
     }
 }
 
@@ -128,6 +138,22 @@ pub(crate) fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or_default(|since| since.as_nanos())
+}
+
+/// A path under `root`'s `target/test-scratch`, made first, that no other run takes:
+/// `{stem}-{pid}-{stamp}{suffix}`.
+/// # Errors
+/// When `root` is relative, or the directory cannot be made.
+pub(crate) fn scratch_path(
+    root: &Path,
+    stem: &str,
+    suffix: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let parent = root.join("target/test-scratch");
+    rooted(&parent)?;
+    std::fs::create_dir_all(&parent)?;
+    let pid = std::process::id();
+    Ok(parent.join(format!("{stem}-{pid}-{}{suffix}", stamp())))
 }
 
 /// Refuses a relative path: every path chock writes hangs off an absolute project root.
@@ -568,12 +594,7 @@ mod tests {
                 tail: 32,
             }]),
             history: Some(crate::project::config::History {
-                accepted: vec![crate::project::config::Accepted {
-                    commit: "a389111".to_string(),
-                    path: "tests/fixtures/assertion.jwt".to_string(),
-                    rule: "jwt".to_string(),
-                    reason: "signed by the throwaway key beside it".to_string(),
-                }],
+                accepted: vec![crate::project::config::Accepted::fixture()],
             }),
             ..crate::project::config::Config::of(["slop"])
                 .with_coverage(["make", "coverage", "{lcov}"])

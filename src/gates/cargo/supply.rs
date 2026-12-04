@@ -81,19 +81,21 @@ mod tests {
         )
     }
 
+    /// A build script and a proc macro each count under the dependency's own name, and a crate
+    /// that is both counts once under each kind.
     #[test]
     fn a_dependency_with_a_build_script_is_counted_under_its_own_name() {
-        let json = graph(&package("serde 1.0", "serde", &["lib", "custom-build"]), "");
-        let found = running_code(&json).unwrap();
-        assert_eq!(found.get("serde#build-script"), Some(1));
-        assert_eq!(found.get("serde#proc-macro"), None);
-    }
-
-    #[test]
-    fn a_proc_macro_dependency_is_counted_under_its_own_kind() {
-        let json = graph(&package("sd 1.0", "serde_derive", &["proc-macro"]), "");
-        let found = running_code(&json).unwrap();
-        assert_eq!(found.get("serde_derive#proc-macro"), Some(1));
+        let cases: [(&str, &[&str], _); 3] = [
+            ("serde", &["lib", "custom-build"], [Some(1_u64), None]),
+            ("serde_derive", &["proc-macro"], [None, Some(1)]),
+            ("both", &["proc-macro", "custom-build"], [Some(1), Some(1)]),
+        ];
+        for (name, kinds, counts) in cases {
+            let json = graph(&package(&format!("{name} 1.0"), name, kinds), "");
+            let found = running_code(&json).unwrap();
+            let keys = [format!("{name}#build-script"), format!("{name}#proc-macro")];
+            assert_eq!(keys.map(|key| found.get(&key)), counts, "{name}");
+        }
     }
 
     #[test]
@@ -109,17 +111,6 @@ mod tests {
             r#""mine 0.1""#,
         );
         assert_eq!(running_code(&json).unwrap(), Series::new());
-    }
-
-    #[test]
-    fn a_crate_that_is_both_is_counted_once_under_each_kind() {
-        let json = graph(
-            &package("b 1.0", "both", &["proc-macro", "custom-build"]),
-            "",
-        );
-        let found = running_code(&json).unwrap();
-        assert_eq!(found.get("both#proc-macro"), Some(1));
-        assert_eq!(found.get("both#build-script"), Some(1));
     }
 
     #[test]

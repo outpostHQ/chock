@@ -101,7 +101,6 @@ fn site(details: &mut Details, key: String, found: &Found) {
 mod tests {
     use super::*;
     use crate::gates::outpost::untested;
-    use crate::run::report::Place;
 
     fn scanned(files: u64, findings: &str) -> exec::Output {
         flowed(files, findings, "")
@@ -131,11 +130,15 @@ mod tests {
         found_at(file, rule, 1)
     }
 
+    /// The count of the `unwrap` rule in `src/a.rs`, as a read gives it.
+    fn unwraps(read: Result<Measurement, String>) -> Option<u64> {
+        read.unwrap().series.get("src/a.rs#unwrap")
+    }
+
     #[test]
     fn a_finding_in_test_code_of_a_production_file_is_left_out() {
         let tested = |file: &str, line: usize| file == "src/a.rs" && (8..=10).contains(&line);
-        let series = read_scan(&two("unwrap", 3, 9), &tested).unwrap().series;
-        assert_eq!(series.get("src/a.rs#unwrap"), Some(1));
+        assert_eq!(unwraps(read_scan(&two("unwrap", 3, 9), &tested)), Some(1));
     }
 
     #[test]
@@ -163,8 +166,7 @@ mod tests {
         assert!(!tested("src/a.rs", 1) && tested("src/a.rs", 3) && tested("src/a.rs", 6));
         assert!(!tested("src/a.rs", 7) && !tested("src/lib.rs", 1));
         assert!(tested("src/law.rs", 1) && tested("src/law/deep.rs", 1) && tested("src/own.rs", 2));
-        let series = judged(&held, &two("unwrap", 1, 3)).unwrap().series;
-        assert_eq!(series.get("src/a.rs#unwrap"), Some(1));
+        assert_eq!(unwraps(judged(&held, &two("unwrap", 1, 3))), Some(1));
     }
 
     /// Two findings of one rule in one file count twice under one key, findings in different files
@@ -223,40 +225,28 @@ mod tests {
         }
     }
 
+    /// A finding keeps the line Outpost gave it, and every hit under one key past the first is a
+    /// place beside that line, however many there are.
     #[test]
-    fn a_finding_keeps_the_line_outpost_gave_it() {
-        let out = scanned(51, &found_at("src/a.rs", "interpolated-command", 7));
-        let read = read_scan(&out, &untested).unwrap();
-        let detail = read.details.get("src/a.rs#interpolated-command").unwrap();
-        assert_eq!(detail.line, Some(7));
-    }
-
-    #[test]
-    fn a_second_hit_under_one_key_is_a_place_beside_the_first_line() {
-        let read = read_scan(&two("discarded-result", 3, 9), &untested).unwrap();
-        let detail = read.details.get("src/a.rs#discarded-result").unwrap();
-        assert_eq!(detail.line, Some(3));
-        assert_eq!(detail.places, [Place::at("hit", "src/a.rs", 9)]);
-    }
-
-    #[test]
-    fn every_hit_under_one_key_past_the_first_is_a_place() {
-        let hits: Vec<String> = (0..23)
-            .map(|n| {
-                found_at(
-                    "src/a.rs",
-                    "discarded-result",
-                    3 + u32::try_from(n).unwrap(),
-                )
-            })
-            .collect();
-        let read = read_scan(&scanned(51, &hits.join(",")), &untested).unwrap();
-        let detail = read.details.get("src/a.rs#discarded-result").unwrap();
-        let places: Vec<Place> = (1..23)
-            .map(|n| Place::at("hit", "src/a.rs", 3 + n))
-            .collect();
-        assert_eq!(detail.line, Some(3));
-        assert_eq!(detail.places, places);
+    fn a_finding_keeps_its_line_and_every_later_hit_under_its_key_is_a_place() {
+        let cases = [
+            ("interpolated-command", vec![7]),
+            ("discarded-result", vec![3, 9]),
+            ("discarded-result", (3..26).collect()),
+        ];
+        for (rule, lines) in cases {
+            let hits: Vec<String> = (lines.iter())
+                .map(|&at| found_at("src/a.rs", rule, at))
+                .collect();
+            let read = read_scan(&scanned(51, &hits.join(",")), &untested).unwrap();
+            let detail = read.details.get(&format!("src/a.rs#{rule}"));
+            crate::gates::testing::assert_hits(
+                detail,
+                "src/a.rs",
+                &lines,
+                &format!("{rule} {lines:?}"),
+            );
+        }
     }
 
     #[test]

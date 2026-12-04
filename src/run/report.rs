@@ -582,6 +582,19 @@ pub(crate) fn plural(count: usize, noun: &str) -> String {
     }
 }
 
+/// The first `most` of `all` as `said` says each, a line apiece and indented, then how many more.
+pub(crate) fn listed<T>(all: &[T], most: usize, said: fn(&T) -> String, then: &str) -> String {
+    let mut out = String::new();
+    for one in all.iter().take(most) {
+        let _ = writeln!(out, "  {}", said(one));
+    }
+    let more = all.len().saturating_sub(most);
+    if more > 0 {
+        let _ = writeln!(out, "  and {more} more{then}");
+    }
+    out
+}
+
 /// Every gate a run touched, in the order it ran them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
@@ -920,7 +933,7 @@ mod tests {
     /// and `?` where it has neither a file nor an item.
     #[test]
     fn a_finding_renders_the_form_an_editor_can_follow() {
-        let at = |file: &str, line: Option<u32>, item: Option<&str>| {
+        let rendered = |file: &str, line: Option<u32>, item: Option<&str>| {
             let found = Finding::at(file, "4 moved");
             let finding = line.into_iter().fold(found, Finding::line);
             item.into_iter().fold(finding, Finding::item).render()
@@ -937,7 +950,7 @@ mod tests {
             ("", None, None, "?: 4 moved"),
             ("Cargo.toml", None, None, "Cargo.toml: 4 moved"),
         ] {
-            assert_eq!(at(file, line, item), shown, "{shown}");
+            assert_eq!(rendered(file, line, item), shown, "{shown}");
         }
     }
 
@@ -1089,47 +1102,53 @@ mod tests {
         );
     }
 
-    fn tripped_and_advised() -> Run {
+    /// A run where `slop` tripped and `profile` passed with two findings, as `leaves` render it.
+    fn tripped_and_advised(leaves: Leaves) -> String {
         let mut advised = GateReport::passing("profile");
         advised.findings = vec![
             Finding::at("Cargo.toml", "opt-level is z").line(9),
             Finding::at("Cargo.toml", "no lto").line(12),
         ];
-        run_of(vec![slop_tripped(), advised])
+        run_of(vec![slop_tripped(), advised]).render(Rows::NotPassed, leaves)
     }
 
-    /// Progress put the tripped block on the reader's stream, so the report keeps its row and the
-    /// advisories. Mutants: `said` ignored; every block left out.
+    /// Progress said the tripped block, so the report keeps its row and the advisories; a hook
+    /// counts a passing gate's findings. Mutants: `said` ignored; no block; a tripped gate counted.
     #[test]
-    fn a_report_on_the_progress_stream_leaves_out_the_blocks_progress_printed() {
-        let said = Leaves {
+    fn progress_leaves_out_the_blocks_it_printed_and_a_hook_counts_the_advisories() {
+        let counted = "profile — advisory, and it passed — chock run profile\n  2 findings not \
+                       shown in a hook, since this gate passed: `chock explain profile` lists \
+                       each one\n";
+        let progress = Leaves {
             said: true,
             advisories: false,
         };
-        let rendered = tripped_and_advised().render(Rows::NotPassed, said);
-        assert!(rendered.contains("  slop       TRIPPED\n"), "{rendered}");
-        assert!(!rendered.contains("slop — chock run slop"), "{rendered}");
-        assert!(rendered.contains("  Cargo.toml:12: no lto\n"), "{rendered}");
-    }
-
-    /// A hook counts a passing gate's findings in one line, and still lists a tripped gate's.
-    /// Mutant: the count takes a tripped gate's findings too.
-    #[test]
-    fn a_hook_counts_the_advisories_and_lists_what_tripped() {
         let hook = Leaves {
             said: false,
             advisories: true,
         };
-        let rendered = tripped_and_advised().render(Rows::NotPassed, hook);
-        assert!(
-            rendered.contains("slop — chock run slop\n  src/a.rs:4: block of 5 lines\n"),
-            "{rendered}"
-        );
-        let counted = "profile — advisory, and it passed — chock run profile\n  2 findings not \
-                       shown in a hook, since this gate passed: `chock explain profile` lists \
-                       each one\n";
-        assert!(rendered.contains(counted), "{rendered}");
-        assert!(!rendered.contains("no lto"), "{rendered}");
+        let cases = [
+            (
+                progress,
+                ["  slop       TRIPPED\n", "  Cargo.toml:12: no lto\n"],
+                "slop — chock run slop",
+            ),
+            (
+                hook,
+                [
+                    "slop — chock run slop\n  src/a.rs:4: block of 5 lines\n",
+                    counted,
+                ],
+                "no lto",
+            ),
+        ];
+        for (leaves, says, leaves_out) in cases {
+            let rendered = tripped_and_advised(leaves);
+            for part in says {
+                assert!(rendered.contains(part), "{leaves:?} {part:?}: {rendered}");
+            }
+            assert!(!rendered.contains(leaves_out), "{leaves:?}: {rendered}");
+        }
     }
 
     #[test]
@@ -1502,18 +1521,16 @@ mod tests {
     fn remembering_no_report_leaves_the_record_exactly_as_it_was() {
         let dir = crate::testdir::make("report-remember-nothing");
         let report = GateReport::cannot_run("probe", "chock run probe", "specific failure");
+        let last_run = || std::fs::read_to_string(dir.join(LAST_RUN)).unwrap();
         remember(&dir, std::slice::from_ref(&report), "0.1.0").unwrap();
-        let content = std::fs::read_to_string(dir.join(LAST_RUN)).unwrap();
+        let content = last_run();
         let gates = remembered(&dir).gates;
         assert_eq!(
             gates.first().unwrap().cannot_run_reason.as_deref(),
             Some("specific failure")
         );
         remember(&dir, &[], "0.1.0").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.join(LAST_RUN)).unwrap(),
-            content
-        );
+        assert_eq!(last_run(), content);
     }
 
     /// A record with nowhere to go, or with a directory in its place, is an error and not a
@@ -1612,18 +1629,38 @@ mod tests {
         );
     }
 
+    /// A repository holding an empty record and `more`, and what `git` prints there.
+    fn recorded_repo(
+        name: &str,
+        more: &[(&str, &str)],
+    ) -> (crate::testdir::Scratch, impl Fn(&[&str]) -> String) {
+        let files = [&[(crate::run::baseline::FILE, "{}\n")][..], more].concat();
+        let root = crate::testdir::repo(name, &files);
+        let at = root.to_path_buf();
+        let git = move |args: &[&str]| crate::exec::run("git", args, &at).unwrap().stdout;
+        (root, git)
+    }
+
+    /// What writing the first record of `typos` in `root` says, staged into `index`.
+    fn typos_written(
+        root: &std::path::Path,
+        committing: Gating,
+        index: Option<&std::path::Path>,
+    ) -> String {
+        let first = [tightened("typos", &[("src/a.rs", 2)])];
+        let settled = locked_in(&Baseline::empty("0.0.9"), &first, committing).unwrap();
+        settled.written_into(root, "0.1.0", committing, &[], index)
+    }
+
     /// At a commit the record goes into the commit, unless the file held a change nobody staged.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_commit_stages_the_record_it_wrote_unless_the_file_held_an_unstaged_change() {
         let file = crate::run::baseline::FILE;
-        let root = crate::testdir::repo("report-staged", &[(file, "{}\n")]);
-        let git = |args: &[&str]| crate::exec::run("git", args, &root).unwrap().stdout;
-        let held = Baseline::empty("0.0.9");
-        let first = tightened("typos", &[("src/a.rs", 2)]);
-        let written = |committing: Gating| {
-            let settled = locked_in(&held, std::slice::from_ref(&first), committing).unwrap();
-            settled.written(&root, "0.1.0", committing, &[])
+        let (root, git) = recorded_repo("report-staged", &[]);
+        let written = |committing| {
+            let index = crate::project::vcs::commit_index(&root);
+            typos_written(&root, committing, index.as_deref())
         };
         let said = "wrote the first record for typos";
         let (staged, unstaged) = (
@@ -1648,17 +1685,14 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_commit_of_named_files_also_stages_the_record_into_the_index_it_leaves_behind() {
         let file = crate::run::baseline::FILE;
-        let root = crate::testdir::repo("report-only", &[(file, "{}\n")]);
+        let (root, _) = recorded_repo("report-only", &[]);
         let (dir, git_on) = (root.join(".git"), crate::project::vcs::git_on);
         let (next, real) = (dir.join("next-index-1.lock"), dir.join("index.lock"));
         let holds_the_file =
             |index: &std::path::Path| git_on(&root, Some(index), &["diff", "--quiet", "--", file]);
-        let held = Baseline::empty("0.0.9");
-        let first = tightened("typos", &[("src/a.rs", 2)]);
         let written = || {
             std::fs::copy(dir.join("index"), &next).unwrap();
-            let settled = locked_in(&held, std::slice::from_ref(&first), Gating::Commit).unwrap();
-            settled.written_into(&root, "0.1.0", Gating::Commit, &[], Some(&next))
+            typos_written(&root, Gating::Commit, Some(&next))
         };
         let said = "wrote the first record for typos";
         assert_eq!(
@@ -1706,9 +1740,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_commit_that_leaves_out_a_change_in_the_work_tree_lowers_no_record() {
         let file = crate::run::baseline::FILE;
-        let files = [(file, "{}\n"), ("src/a.rs", "fn a() {}\n")];
-        let root = crate::testdir::repo("report-left-out", &files);
-        let git = |args: &[&str]| crate::exec::run("git", args, &root).unwrap().stdout;
+        let (root, git) = recorded_repo("report-left-out", &[("src/a.rs", "fn a() {}\n")]);
         let mut held = record_of("slop", &[("src/a.rs", 4)]);
         let gained = tightened("slop", &[("src/a.rs", 2)]);
         let lower = Series::of(&[("src/a.rs", 2)]);
@@ -1824,13 +1856,7 @@ mod tests {
             let text = std::fs::read_to_string(dir.join(crate::run::baseline::FILE)).unwrap();
             crate::project::document::parse(&text, "baseline").unwrap()
         };
-        settle(
-            &dir,
-            &held,
-            std::slice::from_ref(&gained),
-            "0.1.0",
-            Gating::Other,
-        );
+        settle(&dir, &held, &run_of(vec![gained.clone()]), Gating::Other);
         assert!(
             !dir.join(crate::run::baseline::FILE).exists(),
             "a gain outside a commit waits for the pre-commit hook"
@@ -1841,21 +1867,17 @@ mod tests {
         settle(
             &dir,
             &held,
-            &[first.clone(), gained],
-            "0.1.0",
+            &run_of(vec![first.clone(), gained]),
             Gating::Other,
         );
         assert_eq!(written().chock, "0.1.0", "the chock that wrote the file");
         assert_eq!(written().gate("typos"), lower);
         assert_eq!(written().unit("typos"), Some("typo(s)"));
         assert_eq!(written().gate("slop"), Series::of(&[("src/a.rs", 4)]));
-        let blocked = crate::testdir::make("report-settle-blocked");
-        std::fs::write(blocked.join(".chock"), "not a directory").unwrap();
-        settle(&blocked, &held, &[first], "0.1.0", Gating::Other);
-        assert_eq!(
-            std::fs::read_to_string(blocked.join(".chock")).unwrap(),
-            "not a directory"
-        );
+        let blocked = crate::testdir::tree("report-settle-blocked", &[(".chock", "x")]);
+        settle(&blocked, &held, &run_of(vec![first]), Gating::Other);
+        let kept = std::fs::read_to_string(blocked.join(".chock")).unwrap();
+        assert_eq!(kept, "x", "a file where the record goes stays as it was");
     }
 
     /// A commit's run writes an old `crap` record again in the compact layout.
@@ -1867,9 +1889,9 @@ mod tests {
                    \"crap\": 2.0\n    }\n  ]\n}\n";
         let root = crate::testdir::repo("report-settle-relaid", &[(name, old)]);
         let held = crate::run::baseline::Baseline::empty("0.0.9");
-        settle(&root, &held, &[], "0.1.0", Gating::Other);
+        settle(&root, &held, &run_of(Vec::new()), Gating::Other);
         assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), old);
-        settle(&root, &held, &[], "0.1.0", Gating::Commit);
+        settle(&root, &held, &run_of(Vec::new()), Gating::Commit);
         assert_eq!(
             std::fs::read_to_string(root.join(name)).unwrap(),
             "{\n  \"version\": 1,\n  \"entries\": [\n    {\"crap\":2.0}\n  ]\n}\n"

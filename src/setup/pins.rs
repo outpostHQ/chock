@@ -725,14 +725,6 @@ mod tests {
         );
     }
 
-    fn pin(key: &str, crate_name: &str, command: &str, want: &str) -> Pin {
-        Pin {
-            key: key.to_string(),
-            command: command.to_string(),
-            ..version_pinned(crate_name, want)
-        }
-    }
-
     #[test]
     fn a_git_pin_names_one_commit_of_one_https_repository() {
         let rev = "0123456789abcdef0123456789ABCDEF01234567";
@@ -767,12 +759,7 @@ mod tests {
     fn a_version_key_becomes_a_pin_whose_crate_is_the_key_lowercased() {
         assert_eq!(
             parse("CARGO_NEXTEST_VERSION=0.9.143").unwrap(),
-            vec![pin(
-                "CARGO_NEXTEST_VERSION",
-                "cargo-nextest",
-                "cargo-nextest",
-                "0.9.143"
-            )]
+            vec![version_pinned("cargo-nextest", "0.9.143")]
         );
     }
 
@@ -780,12 +767,10 @@ mod tests {
     fn a_bin_override_changes_the_command_and_leaves_the_crate_alone() {
         assert_eq!(
             parse("ARBORIST_CLI_VERSION=0.2.1\nARBORIST_CLI_BIN=arborist").unwrap(),
-            vec![pin(
-                "ARBORIST_CLI_VERSION",
-                "arborist-cli",
-                "arborist",
-                "0.2.1"
-            )]
+            vec![Pin {
+                command: "arborist".to_string(),
+                ..version_pinned("arborist-cli", "0.2.1")
+            }]
         );
     }
 
@@ -816,7 +801,7 @@ mod tests {
                 "whitespace around the key and the version",
             ),
         ] {
-            let want = vec![pin("TOOL_VERSION", "tool", "tool", "1.58.0")];
+            let want = vec![version_pinned("tool", "1.58.0")];
             assert_eq!(parse(text).unwrap(), want, "{why}");
         }
     }
@@ -859,7 +844,7 @@ mod tests {
     #[test]
     fn a_value_containing_an_equals_sign_is_kept_whole() {
         let got = parse("X_VERSION=1.0.0+build=2").unwrap();
-        assert_eq!(got, vec![pin("X_VERSION", "x", "x", "1.0.0+build=2")]);
+        assert_eq!(got, vec![version_pinned("x", "1.0.0+build=2")]);
     }
 
     /// A line that is not `key=value` names its line number; a version key with no value is an
@@ -960,12 +945,7 @@ mod tests {
         let text = "CARGO_MUTEST_VERSION=0.0.0\nMUTEST_NIGHTLY=nightly-2026-09-26\n";
         assert_eq!(
             parse(text).unwrap(),
-            vec![pin(
-                "CARGO_MUTEST_VERSION",
-                "cargo-mutest",
-                "cargo-mutest",
-                "0.0.0"
-            )]
+            vec![version_pinned("cargo-mutest", "0.0.0")]
         );
         assert_eq!(
             additional(text).unwrap(),

@@ -22,6 +22,7 @@ use syn::{
 
 use crate::gates::metrics::prodlines::Code;
 use crate::gates::metrics::{prodlines, splits};
+use crate::gates::rules::line_of;
 use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::baseline::Series;
@@ -208,6 +209,9 @@ pub fn scan(src: &str, shown: &str, below: &dyn Fn(&str) -> bool) -> Read {
     }
     let mut uses = Uses::default();
     uses.visit_file(&file);
+    let mut sites = Sites::default();
+    sites.visit_file(&file);
+    (sites.0.into_iter()).for_each(|(called, _)| bump(&mut uses.calls, called));
     let mut lean = walk::Lean {
         shown,
         widths: src.lines().map(|line| line.chars().count()).collect(),
@@ -238,20 +242,6 @@ fn bump(map: &mut HashMap<String, usize>, word: String) {
 impl<'ast> Visit<'ast> for Uses {
     fn visit_ident(&mut self, node: &'ast Ident) {
         bump(&mut self.words, node.to_string());
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        if let Expr::Path(path) = &*node.func
-            && let Some(last) = path.path.segments.last()
-        {
-            bump(&mut self.calls, last.ident.to_string());
-        }
-        visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-        bump(&mut self.calls, node.method.to_string());
-        visit::visit_expr_method_call(self, node);
     }
 
     fn visit_signature(&mut self, node: &'ast Signature) {
@@ -296,11 +286,34 @@ impl<'ast> Visit<'ast> for Uses {
     }
 }
 
+/// The name and line of each call a file makes: a call through a path, or a method call.
+#[derive(Default)]
+pub(crate) struct Sites(pub(crate) Vec<(String, u32)>);
+
+impl<'ast> Visit<'ast> for Sites {
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(path) = &*node.func
+            && let Some(last) = path.path.segments.last()
+        {
+            self.0
+                .push((last.ident.to_string(), line_of(last.ident.span())));
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        self.0
+            .push((node.method.to_string(), line_of(node.method.span())));
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::gates::testing::detail;
     use crate::run::report::Grade;
     use crate::testdir::Held;
 
@@ -574,7 +587,7 @@ mod tests {
     fn the_gate_counts_forwarders_by_file_and_carries_candidates_as_notes() {
         let src = "fn a(x: u8) { b(x) }\nfn c(x: u8) { b(x) }\npub fn b(_x: u8) {}\n\
                    pub fn entry() { a(1); c(2); }\nfn d(x: u8) { b(x) }\n";
-        let mut read = measure(&Held::tree(
+        let read = measure(&Held::tree(
             "lean-gate",
             &[
                 ("src/lib.rs", src),
@@ -582,8 +595,7 @@ mod tests {
             ],
         ))
         .unwrap();
-        assert_eq!(read.series.get("src/lib.rs"), Some(2));
-        let told = read.details.remove("src/lib.rs").unwrap();
+        let told = detail(&read, "src/lib.rs", 2);
         assert_eq!(told.line, Some(1));
         assert_eq!(
             told.places,
@@ -688,9 +700,8 @@ mod tests {
             ],
         ))
         .unwrap();
-        let (lib, b) = (read.series.get("src/lib.rs"), read.series.get("src/b.rs"));
-        assert_eq!((lib, b), (Some(4), Some(2)));
-        let told = read.details.get("src/lib.rs").unwrap();
+        assert_eq!(read.series.get("src/b.rs"), Some(2));
+        let told = detail(&read, "src/lib.rs", 4);
         assert_eq!(told.line, Some(2));
         assert_eq!(
             told.places,

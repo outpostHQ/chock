@@ -3,7 +3,7 @@
 
 use crate::gates::metrics::prodlines::for_each_source;
 use crate::gates::rules::{Aliases, leaves, line_of, segments, walk_production};
-use crate::gates::text::phrases::globbed;
+use crate::gates::text::phrases::{globbed, in_scope};
 use crate::project::config::Seam;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
@@ -193,19 +193,17 @@ fn depending(metadata: &str, seams: &[&Seam]) -> Result<Vec<Finding>, String> {
 
 /// The workspace members and every package by id, from `cargo metadata` with its resolved graph.
 fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), String> {
-    let read: serde_json::Value = serde_json::from_str(metadata)
-        .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))?;
-    let unread = || "cargo metadata printed no resolved dependency graph".to_string();
+    let read = printed_graph(metadata)?;
     let pointed = |pointer: &str| read.pointer(pointer);
     let text = |pointer: &str| {
         pointed(pointer)
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(unread)
+            .ok_or_else(unresolved)
     };
     let array = |pointer: &str| {
         pointed(pointer)
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(unread)
+            .ok_or_else(unresolved)
     };
     let root = text("/workspace_root")?;
     let nodes = array("/resolve/nodes")?;
@@ -226,7 +224,7 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
     let mut graph = BTreeMap::new();
     for package in array("/packages")? {
         let (Some(id), Some(name)) = (package["id"].as_str(), package["name"].as_str()) else {
-            return Err(unread());
+            return Err(unresolved());
         };
         let manifest = package["manifest_path"].as_str().unwrap_or_default();
         let shown = crate::project::relative(Path::new(root), Path::new(manifest));
@@ -273,15 +271,24 @@ fn route(from: &str, krate: &str, graph: &BTreeMap<String, Package>) -> Option<S
     None
 }
 
+/// The graph that `cargo metadata` printed, read as JSON.
+pub(crate) fn printed_graph(metadata: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(metadata)
+        .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))
+}
+
+/// Why a part of that graph is missing: `cargo metadata` resolved no dependencies.
+pub(crate) fn unresolved() -> String {
+    "cargo metadata printed no resolved dependency graph".to_string()
+}
+
 /// The path seams that apply to one file, for the editor hook: those whose `only` does not name it.
 #[must_use]
 pub fn applying(seams: &[Seam], shown: &str) -> Vec<Seam> {
-    seams
-        .iter()
-        .filter(|seam| seam.krate.is_none() && seam.path.is_some())
-        .filter(|seam| !seam.only.iter().any(|place| globbed(place, shown)))
-        .cloned()
-        .collect()
+    let applies = |seam: &&Seam| {
+        seam.krate.is_none() && seam.path.is_some() && in_scope(&[], &seam.only, shown)
+    };
+    seams.iter().filter(applies).cloned().collect()
 }
 
 /// The uses of `seams` in one file, as the gate finds them. A file that does not parse has none.

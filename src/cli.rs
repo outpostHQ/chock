@@ -152,6 +152,14 @@ fn cannot_run(message: &str) -> ExitCode {
     ExitCode::from(refused(message))
 }
 
+/// What `then` makes of what was read, or the refusal of why it could not be.
+fn or_refused<T>(read: Result<T, String>, then: impl FnOnce(T) -> ExitCode) -> ExitCode {
+    match read {
+        Ok(value) => then(value),
+        Err(e) => cannot_run(&e),
+    }
+}
+
 /// The refusal as a `u8`, for callers that return a code.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn refused(message: &str) -> u8 {
@@ -479,14 +487,12 @@ fn run_gates_code(names: &[&str], tier: Tier, how: How<'_>) -> u8 {
 /// `chock cache clear`. It takes the run lock, since a run in this tree keeps a verdict as each
 /// gate ends.
 fn clear_cache() -> ExitCode {
-    let kept = match cleared() {
-        Ok(kept) => kept,
-        Err(e) => return cannot_run(&e),
-    };
-    emit(&format!(
-        "chock: removed {kept} kept verdict(s); the next run judges every gate again\n"
-    ));
-    ExitCode::SUCCESS
+    or_refused(cleared(), |kept| {
+        emit(&format!(
+            "chock: removed {kept} kept verdict(s); the next run judges every gate again\n"
+        ));
+        ExitCode::SUCCESS
+    })
 }
 
 /// The count of kept verdicts removed, with the run lock held.
@@ -523,10 +529,7 @@ fn skipping(
     if let Some(name) = skip.iter().find(|name| gates::find(name).is_none()) {
         return Err(unknown_gate(name));
     }
-    Ok(kept
-        .into_iter()
-        .filter(|gate| !skip.contains(&gate.name))
-        .collect())
+    Ok(kept_where(kept, |gate| !skip.contains(&gate.name)))
 }
 
 /// Refuses when a filter, or the system `os`, drops a gate the caller named.
@@ -589,9 +592,15 @@ fn for_tier(
     tier: Tier,
     config: Option<&Config>,
 ) -> Vec<&'static run::Gate> {
-    kept.into_iter()
-        .filter(|gate| tier.runs(&placed_of(gate, config)))
-        .collect()
+    kept_where(kept, |gate| tier.runs(&placed_of(gate, config)))
+}
+
+/// The gates of `from` that `keep` takes, in their order.
+fn kept_where<'g>(
+    from: impl IntoIterator<Item = &'g run::Gate>,
+    keep: impl Fn(&run::Gate) -> bool,
+) -> Vec<&'g run::Gate> {
+    from.into_iter().filter(|gate| keep(gate)).collect()
 }
 
 /// The steps that run a gate: the config's, else its default; less CI for a `local_only` tool.
@@ -635,10 +644,9 @@ fn unknown_gate(name: &str) -> String {
 /// Registry order, not config order, so a cheap failure always reports first.
 fn enabled_by(config: &Config) -> Result<Vec<&'static run::Gate>, String> {
     skip_unknown(config)?;
-    Ok(gates::registry()
-        .iter()
-        .filter(|gate| config.is_on(gate.name))
-        .collect())
+    Ok(kept_where(gates::registry(), |gate| {
+        config.is_on(gate.name)
+    }))
 }
 
 /// The names the config holds that this chock has no gate for. One near a gate's name is a typo and
@@ -759,18 +767,16 @@ fn composed_message(here: &std::path::Path) -> ExitCode {
 /// Checks a commit message before the commit exists, while a fix costs nothing.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn check_message(file: &str) -> ExitCode {
-    let (stored, limits) = match message_and_limits(file) {
-        Ok(read) => read,
-        Err(e) => return cannot_run(&e),
-    };
-    let found = commits::faults("this message", stored.trim(), limits);
-    if found.is_empty() {
-        return ExitCode::SUCCESS;
-    }
-    for finding in &found {
-        eprintln!("  {}", finding.render());
-    }
-    ExitCode::from(1)
+    or_refused(message_and_limits(file), |(stored, limits)| {
+        let found = commits::faults("this message", stored.trim(), limits);
+        if found.is_empty() {
+            return ExitCode::SUCCESS;
+        }
+        for finding in &found {
+            eprintln!("  {}", finding.render());
+        }
+        ExitCode::from(1)
+    })
 }
 
 /// The message as git stores it, and the limits the project sets for the commit-msg hook.
@@ -914,41 +920,38 @@ fn recordable(config: Option<&Config>) -> Vec<&'static run::Gate> {
 
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn run_doctor(format: Format) -> ExitCode {
-    let root = match root() {
-        Ok(r) => r,
-        Err(e) => return cannot_run(&e),
-    };
-    let pin_file = root.join(project::PIN_FILE);
-    let text = match std::fs::read_to_string(&pin_file) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("chock: cannot read {}: {e}", pin_file.display());
-            eprintln!("       run `chock init --local` to write one");
-            return ExitCode::from(2);
+    or_refused(root(), |root| {
+        let pin_file = root.join(project::PIN_FILE);
+        let text = match std::fs::read_to_string(&pin_file) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("chock: cannot read {}: {e}", pin_file.display());
+                eprintln!("       run `chock init --local` to write one");
+                return ExitCode::from(2);
+            }
+        };
+        let (pins, extra) = match pins::parse(&text)
+            .and_then(|pins| pins::additional(&text).map(|extra| (pins, extra)))
+        {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                eprintln!("chock: {}: {e}", pin_file.display());
+                return ExitCode::from(2);
+            }
+        };
+        let rows = doctor::gathered(&root, &pins, &extra);
+        if format == Format::Json {
+            emit(&format!("{}\n", doctor::render_json(&rows, VERSION)));
+        } else {
+            emit(&doctor::render(&rows));
         }
-    };
-    let (pins, extra) = match pins::parse(&text)
-        .and_then(|pins| pins::additional(&text).map(|extra| (pins, extra)))
-    {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            eprintln!("chock: {}: {e}", pin_file.display());
-            return ExitCode::from(2);
-        }
-    };
-    let rows = doctor::gathered(&root, &pins, &extra);
-    if format == Format::Json {
-        emit(&format!("{}\n", doctor::render_json(&rows, VERSION)));
-    } else {
-        emit(&doctor::render(&rows));
-    }
-    ExitCode::from(doctor::verdict(&rows).code())
+        ExitCode::from(doctor::verdict(&rows).code())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::{coverage_for, runner_for};
     use std::fmt::Write as _;
 
     /// A shared unit would let a gate that changed kind raise the old numbers.
@@ -982,105 +985,6 @@ mod tests {
             ago(Some(1_000_000), now - std::time::Duration::from_secs(60)),
             None
         );
-    }
-
-    #[test]
-    fn a_project_that_names_its_own_coverage_command_gets_that_one() {
-        let config = Config::of(["coverage"]).with_coverage(["bin/coverage", "--lcov", "{lcov}"]);
-        assert_eq!(
-            coverage_for(Some(&config)).argv,
-            vec![
-                "bin/coverage".to_string(),
-                "--lcov".to_string(),
-                "{lcov}".to_string()
-            ]
-        );
-        assert_eq!(coverage_for(None).argv, crate::run::default_coverage().argv);
-    }
-
-    #[test]
-    fn a_target_and_profile_reach_the_runner_in_its_own_spelling_and_default_coverage_refuses() {
-        let config = Config::targeting(["test", "coverage"], "wasm32-wasip1", "dist");
-        let mut runner = crate::run::default_runner().argv;
-        runner.extend(["--target", "wasm32-wasip1", "--cargo-profile", "dist"].map(String::from));
-        assert_eq!(runner_for(Some(&config)).argv, runner);
-        let refused = coverage_for(Some(&config));
-        let why = refused
-            .report
-            .get()
-            .and_then(|report| report.as_ref().err());
-        assert_eq!(
-            why.map(String::as_str),
-            Some(
-                "the default coverage command cannot be told the configured target or profile; \
-                 name the command that writes the report in `coverage`"
-            )
-        );
-        let named = config.with_coverage(["bin/coverage-rust", "{lcov}"]);
-        assert!(coverage_for(Some(&named)).report.get().is_none());
-    }
-
-    #[test]
-    fn default_compiler_commands_receive_features_without_rewriting_custom_commands() {
-        let config = Config {
-            no_default_features: Some(true),
-            ..Config::featuring(["test", "coverage"], &["testkit"])
-        };
-        let flags = ["--no-default-features", "--features", "testkit"];
-        let mut runner = crate::run::default_runner().argv;
-        runner.extend(flags.map(String::from));
-        assert_eq!(runner_for(Some(&config)).argv, runner);
-        let mut coverage = crate::run::default_coverage().argv;
-        coverage.extend(flags.map(String::from));
-        assert_eq!(coverage_for(Some(&config)).argv, coverage);
-        let custom = config.own_commands();
-        assert_eq!(runner_for(Some(&custom)).argv, ["bin/test-rust"]);
-        assert_eq!(
-            coverage_for(Some(&custom)).argv,
-            ["bin/coverage-rust", "{lcov}"]
-        );
-        assert_eq!(
-            coverage_for(Some(&Config {
-                coverage: Some(Vec::new()),
-                ..custom
-            }))
-            .argv,
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_project_that_names_no_runner_gets_the_default_one() {
-        assert_eq!(runner_for(None), crate::run::default_runner());
-        assert_eq!(
-            runner_for(Some(&Config::of(["test"]))),
-            crate::run::default_runner()
-        );
-    }
-
-    #[test]
-    fn a_project_that_names_its_own_runner_gets_that_command() {
-        let config = Config {
-            runner: Some(vec!["bin/test-rust".to_string(), "--tap".to_string()]),
-            ..Config::of(["test"])
-        };
-        assert_eq!(
-            runner_for(Some(&config)),
-            crate::run::Runner {
-                argv: vec!["bin/test-rust".to_string(), "--tap".to_string()],
-                tools: Vec::new(),
-            }
-        );
-    }
-
-    /// Falling back here would run `cargo nextest` and report the answer as the project's own.
-    #[test]
-    fn a_runner_naming_no_command_is_carried_through_rather_than_replaced() {
-        let config = Config {
-            runner: Some(Vec::new()),
-            ..Config::of(["test"])
-        };
-        assert_eq!(runner_for(Some(&config)).argv, Vec::<String>::new());
     }
 
     #[test]
@@ -1443,15 +1347,15 @@ mod tests {
             ..Config::of(["slop"])
         };
         let from = |stage| staged(&["slop"], stage);
-        let at = |stages: &[Stage]| placed(&["slop"], &Placed::At(stages.to_vec()));
+        let placed_at = |stages: &[Stage]| placed(&["slop"], &Placed::At(stages.to_vec()));
         for (config, want) in [
             (local, "commit push run"),
             (from(Stage::Ci), "ci run"),
             (from(Stage::Manual), "run"),
-            (at(&[Stage::Commit]), "commit run"),
-            (at(&[Stage::Push]), "push run"),
-            (at(&[Stage::Commit, Stage::Ci]), "commit fast ci run"),
-            (at(&[Stage::Ci]), "ci run"),
+            (placed_at(&[Stage::Commit]), "commit run"),
+            (placed_at(&[Stage::Push]), "push run"),
+            (placed_at(&[Stage::Commit, Stage::Ci]), "commit fast ci run"),
+            (placed_at(&[Stage::Ci]), "ci run"),
         ] {
             assert_eq!(runs(&config), want, "{config:?}");
         }

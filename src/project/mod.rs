@@ -175,6 +175,11 @@ pub fn is_compile_fail_fixture(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "rs") && path.with_extension("stderr").is_file()
 }
 
+/// Whether the file `name` is a manifest or a Rust source.
+pub fn is_manifest_or_rust(name: &str) -> bool {
+    name == "Cargo.toml" || Path::new(name).extension().is_some_and(|ext| ext == "rs")
+}
+
 /// Directories no gate looks inside. Matched by name at any depth, so only names never used for
 /// a project's own source; cargo's `target` is [`BUILD_DIR`], since a module can take that name.
 pub const SKIPPED: [&str; 11] = [
@@ -429,16 +434,15 @@ pub fn walk(root: &Path, enter: EnterDir<'_>, keep: KeepFile<'_>) -> Result<Vec<
     Ok(found)
 }
 
-/// `walk`, with every file read and keyed relative to the root.
+/// Each of `paths`, as a walk under `root` found them, read and keyed relative to the root.
 /// # Errors
-/// When a directory cannot be listed, or a file does not read for a reason other than its bytes.
+/// When a file does not read for a reason other than its bytes.
 pub fn read_tree(
     root: &Path,
-    enter: EnterDir<'_>,
-    keep: KeepFile<'_>,
+    paths: Vec<PathBuf>,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>, String> {
     let mut tree = std::collections::BTreeMap::new();
-    for path in walk(root, enter, keep)? {
+    for path in paths {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
@@ -622,8 +626,7 @@ mod tests {
         let rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
         let digest = || digest(&dir, |listing| listing.digest_of(&rust));
         let first = digest();
-        std::fs::write(dir.join("notes.md"), "2").unwrap();
-        std::fs::write(dir.join("more.md"), "1").unwrap();
+        crate::testdir::put(&dir, &[("notes.md", "2"), ("more.md", "1")]);
         assert_eq!(digest(), first, "a file it does not take moved it");
         std::fs::rename(dir.join("a.rs"), dir.join("b.rs")).unwrap();
         assert_ne!(
@@ -636,9 +639,8 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_a_gate_produced_leaves_the_digest_where_it_was() {
-        let dir = crate::testdir::make("project-digest");
+        let dir = crate::testdir::tree("project-digest", &[("a.rs", "fn a() {}\n")]);
         let digest = || digest(&dir, Listing::digest).unwrap();
-        std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
         let first = digest();
         for produced in PRODUCED {
             std::fs::write(dir.join(produced), "whatever a gate wrote").unwrap();
@@ -646,7 +648,7 @@ mod tests {
         assert_eq!(digest(), first, "a gate's own output moved the digest");
 
         // A source file still moves it.
-        std::fs::write(dir.join("a.rs"), "fn a() { }\n").unwrap();
+        crate::testdir::put(&dir, &[("a.rs", "fn a() { }\n")]);
         assert_ne!(digest(), first);
     }
 
@@ -723,7 +725,6 @@ mod tests {
         let found = walk(dir, enter, &rust_source).unwrap();
         found.iter().map(|p| relative(dir, p)).collect()
     }
-
     /// The `.rs` files the walk reaches in a scratch tree of `files`.
     fn reached_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
         reached(&crate::testdir::tree(name, files))
@@ -846,22 +847,17 @@ mod tests {
         );
     }
 
+    /// A link to its own parent is walked once and not forever; a link to a file is a file the walk
+    /// keeps, and a link to nothing stops a read.
     #[cfg(unix)]
     #[test]
-    fn a_directory_link_pointing_at_its_own_parent_is_walked_once_and_not_forever() {
-        let dir = crate::testdir::tree("project-walk-symlink-loop", &[("src/one.rs", "")]);
-        std::os::unix::fs::symlink(&dir, dir.join("src/back")).unwrap();
-        assert_eq!(reached(&dir), ["src/one.rs"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_to_a_file_is_still_a_file_the_walk_keeps_and_a_link_to_nothing_stops_a_read() {
-        let dir = crate::testdir::tree("project-walk-symlink-file", &[("real.rs", "")]);
-        std::os::unix::fs::symlink(dir.join("real.rs"), dir.join("linked.rs")).unwrap();
-        assert_eq!(reached(&dir), ["linked.rs", "real.rs"]);
+    fn a_link_to_a_directory_is_walked_once_and_a_link_to_a_file_is_that_file() {
+        let files = [("src/one.rs", ""), ("real.rs", "")];
+        let links = [("..", "src/back"), ("real.rs", "linked.rs")];
+        let dir = crate::testdir::linked("project-walk-symlinks", &files, &links);
+        assert_eq!(reached(&dir), ["linked.rs", "real.rs", "src/one.rs"]);
         std::os::unix::fs::symlink(dir.join("gone.rs"), dir.join("dangling.rs")).unwrap();
-        let err = read_tree(&dir, &|_| true, &rust_source).unwrap_err();
+        let err = read_tree(&dir, walk(&dir, &|_| true, &rust_source).unwrap()).unwrap_err();
         assert!(err.starts_with("cannot read "), "{err}");
     }
 
@@ -940,10 +936,6 @@ mod tests {
         );
     }
 
-    fn dirs(of: &[&str]) -> Vec<String> {
-        of.iter().map(|d| (*d).to_string()).collect()
-    }
-
     /// A crate under another crate's `tests`, `examples` or `benches` is that crate's material; a
     /// member beside the others, or a crate named `tests` with nothing above it, is not.
     #[test]
@@ -966,7 +958,9 @@ mod tests {
             ),
             (&["tests"], &[], "nothing above it"),
         ] {
-            let found: Vec<String> = fixture_crates(&dirs(crates)).into_iter().collect();
+            let found: Vec<String> = fixture_crates(&crate::testdir::owned::<Vec<String>>(crates))
+                .into_iter()
+                .collect();
             assert_eq!(found, want, "{why}");
         }
     }
@@ -976,7 +970,7 @@ mod tests {
     fn a_file_that_does_not_decode_is_held_as_a_path_with_nothing_to_say() {
         let dir = crate::testdir::tree("project-undecodable", &[("good.rs", "fn f() {}\n")]);
         std::fs::write(dir.join("bad.rs"), [0xff, 0xfe, 0x00]).unwrap();
-        let tree = read_tree(&dir, &|_| true, &rust_source).unwrap();
+        let tree = read_tree(&dir, walk(&dir, &|_| true, &rust_source).unwrap()).unwrap();
         assert_eq!(tree.get("good.rs"), Some(&Some("fn f() {}\n".to_string())));
         assert_eq!(tree.get("bad.rs"), Some(&None));
     }

@@ -40,13 +40,9 @@ pub(super) fn all_written(
         })
         .filter(|at| !written.contains(at) && !named(at))
         .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "mutest wrote no results for {}, so their mutations were never evaluated",
-        missing.join(", ")
-    ))
+    crate::gates::none_missing(&missing, |names| {
+        format!("mutest wrote no results for {names}, so their mutations were never evaluated")
+    })
 }
 
 /// Where mutest writes a target's results, or `None` when none are required: `test = false`,
@@ -94,19 +90,17 @@ mod tests {
       {"id": "b 0.1.0", "name": "not-built", "targets": [
         {"name": "not-built", "kind": ["lib"], "test": true}]}]}"#;
 
-    fn set(items: &[&str]) -> BTreeSet<String> {
-        items.iter().map(|item| (*item).to_string()).collect()
-    }
+    use crate::testdir::owned;
 
     #[test]
     fn every_target_cargo_tests_is_named_where_mutest_writes_it() {
-        let written = set(&[
+        let dirs = owned(&[
             "my-app/lib",
             "my-app/bin",
             "my-app/bins/tool_two",
             "my-app/tests/cli_flow",
         ]);
-        assert_eq!(all_written(METADATA, &written, &set(&["commands"])), Ok(()));
+        assert_eq!(all_written(METADATA, &dirs, &owned(&["commands"])), Ok(()));
     }
 
     #[test]
@@ -122,8 +116,8 @@ mod tests {
 
     #[test]
     fn a_target_with_no_results_and_no_word_from_mutest_is_refused() {
-        let written = set(&["my-app/lib", "my-app/bin", "my-app/tests/cli_flow"]);
-        let refused = all_written(METADATA, &written, &set(&[])).unwrap_err();
+        let written = owned(&["my-app/lib", "my-app/bin", "my-app/tests/cli_flow"]);
+        let refused = all_written(METADATA, &written, &owned(&[])).unwrap_err();
         assert_eq!(
             refused,
             "mutest wrote no results for my-app/bins/tool_two, my-app/tests/commands, so their \
@@ -137,7 +131,7 @@ mod tests {
             (r#"{"packages": []}"#, "workspace_default_members"),
             ("{", "JSON chock cannot read"),
         ] {
-            let refused = all_written(metadata, &set(&[]), &set(&[])).unwrap_err();
+            let refused = all_written(metadata, &owned(&[]), &owned(&[])).unwrap_err();
             assert!(refused.contains(said), "{metadata}: {refused}");
         }
     }

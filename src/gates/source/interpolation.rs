@@ -115,7 +115,7 @@ pub(super) fn fields(layout: &str) -> Vec<String> {
     out
 }
 
-pub(super) fn bare(expr: &Expr) -> &Expr {
+pub(crate) fn bare(expr: &Expr) -> &Expr {
     if let Expr::Paren(syn::ExprParen { expr: inner, .. })
     | Expr::Reference(syn::ExprReference { expr: inner, .. }) = expr
     {
@@ -160,6 +160,7 @@ mod tests {
             r#"format!("ls {}", "here")"#,
             r#"format!("ls {n}", n = "here")"#,
             r#"format!("ls {{user}}")"#,
+            r#"format!("{n} {}", "x", n = "here")"#,
             r#""ls -l""#,
         ] {
             assert!(!dynamic(&expr(written)), "{written}");

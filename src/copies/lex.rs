@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_one_token() {
+    fn a_text_a_pattern_a_number_and_a_name_are_each_one_token() {
         for (lang, source, found) in [
             (Lang::Rust, "\"a\" b", "|\"a\"| b"),
             (Lang::Rust, "\"a\\\"b\" c", "|\"a\\\"b\"| c"),
@@ -402,54 +402,43 @@ mod tests {
             (Lang::Php, "<? 'a\nb' \"c\" d", "|'a\nb'| |\"c\"| d"),
             (Lang::C, "\"a\n b", "|\"a| b"),
             (Lang::C, "L'a'", "L |'a'|"),
+            (Lang::Php, "<? <<<A\nb\nA; c", "|<<<A\nb\nA| ; c"),
+            (Lang::Php, "<? <<<'A'\nb\n  A; c", "|<<<'A'\nb\n  A| ; c"),
+            (
+                Lang::Php,
+                "<? <<< \"A\"\nAb\n\tA\nc",
+                "|<<< \"A\"\nAb\n\tA| c",
+            ),
+            (Lang::Php, "<? <<<A\nb", "< < < A b"),
+            (Lang::Php, "<? <<<;\nb\n;", "< < < ; b ;"),
+            (Lang::Js, "/a\\/b/ c", "|/a\\/b/| c"),
+            (Lang::Js, "x = /a/;", "x = |/a/| ;"),
+            (Lang::Js, "return /a/;", "RETURN |/a/| ;"),
+            (Lang::Js, "f(/a/)", "f ( |/a/| )"),
+            (Lang::Js, "a / b / c", "a / b / c"),
+            (Lang::Js, "(a) / b / c", "( a ) / b / c"),
+            (Lang::Js, "a[0] / b / c", "a [ #0 ] / b / c"),
+            (Lang::Js, "{} / b / c", "{ } / b / c"),
+            (Lang::Js, "1 / b / c", "#1 / b / c"),
+            (Lang::Js, "x = / b\n/ c", "x = / b / c"),
+            (Lang::Js, "x = /", "x = /"),
+            (Lang::C, "x = /a/", "x = / a /"),
+            (Lang::Rust, "1", "#1"),
+            (Lang::Rust, "0x1f_u8", "#0x1f_u8"),
+            (Lang::Rust, "1.5e3 a", "#1.5e3 a"),
+            (Lang::Rust, "1..2", "#1 . . #2"),
+            (Lang::Rust, "1.max", "#1 . max"),
+            (Lang::Rust, "1.", "#1 ."),
+            (Lang::Rust, "1-2", "#1 - #2"),
+            (Lang::Rust, "a1", "a1"),
+            (Lang::Rust, "a_1 _b é日本 c-d", "a_1 _b é日本 c - d"),
+            (Lang::Php, "<? $a b", "$a b"),
+            (Lang::Js, "$a $", "$a $"),
+            (Lang::Rust, "$a", "$ a"),
+            (Lang::CSharp, "@a", "@ a"),
         ] {
             assert_eq!(read(lang, source), found, "{lang:?} {source}");
         }
-    }
-
-    #[test]
-    fn a_slash_opens_a_pattern_only_where_a_value_can_start() {
-        for (source, found) in [
-            ("/a\\/b/ c", "|/a\\/b/| c"),
-            ("x = /a/;", "x = |/a/| ;"),
-            ("return /a/;", "RETURN |/a/| ;"),
-            ("f(/a/)", "f ( |/a/| )"),
-            ("a / b / c", "a / b / c"),
-            ("(a) / b / c", "( a ) / b / c"),
-            ("a[0] / b / c", "a [ #0 ] / b / c"),
-            ("{} / b / c", "{ } / b / c"),
-            ("1 / b / c", "#1 / b / c"),
-            ("x = / b\n/ c", "x = / b / c"),
-            ("x = /", "x = /"),
-        ] {
-            assert_eq!(read(Lang::Js, source), found, "{source}");
-        }
-        assert_eq!(read(Lang::C, "x = /a/"), "x = / a /");
-    }
-
-    #[test]
-    fn a_number_is_one_token() {
-        for (source, found) in [
-            ("1", "#1"),
-            ("0x1f_u8", "#0x1f_u8"),
-            ("1.5e3 a", "#1.5e3 a"),
-            ("1..2", "#1 . . #2"),
-            ("1.max", "#1 . max"),
-            ("1.", "#1 ."),
-            ("1-2", "#1 - #2"),
-            ("a1", "a1"),
-        ] {
-            assert_eq!(read(Lang::Rust, source), found, "{source}");
-        }
-    }
-
-    #[test]
-    fn a_name_holds_letters_digits_lines_and_every_letter_that_is_not_ascii() {
-        assert_eq!(read(Lang::Rust, "a_1 _b é日本 c-d"), "a_1 _b é日本 c - d");
-        assert_eq!(read(Lang::Php, "<? $a b"), "$a b");
-        assert_eq!(read(Lang::Js, "$a $"), "$a $");
-        assert_eq!(read(Lang::Rust, "$a"), "$ a");
-        assert_eq!(read(Lang::CSharp, "@a"), "@ a");
     }
 
     #[test]
@@ -459,19 +448,6 @@ mod tests {
         assert_eq!(read(Lang::Php, "no code"), "");
         let lines: Vec<u32> = tokens(page, Lang::Php).iter().map(|t| t.line).collect();
         assert_eq!(lines, [2, 2, 2, 2, 2, 4]);
-    }
-
-    #[test]
-    fn a_heredoc_ends_at_its_name() {
-        for (source, found) in [
-            ("<? <<<A\nb\nA; c", "|<<<A\nb\nA| ; c"),
-            ("<? <<<'A'\nb\n  A; c", "|<<<'A'\nb\n  A| ; c"),
-            ("<? <<< \"A\"\nAb\n\tA\nc", "|<<< \"A\"\nAb\n\tA| c"),
-            ("<? <<<A\nb", "< < < A b"),
-            ("<? <<<;\nb\n;", "< < < ; b ;"),
-        ] {
-            assert_eq!(read(Lang::Php, source), found, "{source}");
-        }
     }
 
     /// Every text in every language: the tokens are in order, each is on its right line, and
