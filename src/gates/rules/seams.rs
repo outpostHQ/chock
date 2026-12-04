@@ -298,6 +298,7 @@ pub fn found(path: &str, src: &str, seams: &[Seam]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::text::phrases::applying;
 
     fn seam(path: &str, only: &[&str]) -> Seam {
         Seam {
@@ -364,7 +365,6 @@ mod tests {
             hits("fn broken( {", &[seam("iroh", &[])]),
             Vec::<String>::new()
         );
-        let applying = crate::gates::text::phrases::applying::<Seam>;
         let applies = applying(&[seam("iroh", &["src/net/**"])], "src/net/api.rs");
         assert_eq!(applies, []);
         let elsewhere = applying(&[seam("iroh", &["src/net/**"])], "src/lib.rs");
@@ -386,6 +386,7 @@ mod tests {
             why: " ".to_string(),
             ..seam("iroh", &[])
         };
+        assert_eq!(applying(&[both.clone(), crate_only.clone()], "a.rs"), []);
         assert_eq!(
             split(&[]).unwrap_err(),
             "no seam is listed under `seams` in .chock/config.json"
