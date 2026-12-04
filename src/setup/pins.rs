@@ -210,11 +210,14 @@ pub fn additional(text: &str) -> Result<AdditionalPins, ParseError> {
         downloads: crate::setup::downloads::parse(text)?,
         ..AdditionalPins::default()
     };
+    let unknown = |key: &str| {
+        let known = key.ends_with(VERSION_SUFFIX) || qualifier(key).is_some();
+        !known && !crate::setup::downloads::is_download_key(key)
+    };
     for each in numbered(text) {
         let (line, key, value) = each?;
         if !key.ends_with(NIGHTLY_SUFFIX) {
-            let known = key.ends_with(VERSION_SUFFIX) || qualifier(key).is_some();
-            if !known && !crate::setup::downloads::is_download_key(key) {
+            if unknown(key) {
                 found.unchecked.push(format!("line {line}: {key}"));
             }
             continue;
@@ -899,26 +902,23 @@ mod tests {
         assert_eq!(commands, SHIPPED);
     }
 
+    /// Each refusal says in words what it found and where, and a lone key names the version key it
+    /// wanted; a value with spaces and no quotes is refused rather than parsed.
     #[test]
-    fn an_unreadable_line_says_what_it_found_and_where() {
-        let err = parse("oops\n").unwrap_err();
-        assert_eq!(err.to_string(), "line 1: expected KEY=VALUE, found `oops`");
-    }
-
-    #[test]
-    fn an_orphan_bin_error_names_the_version_key_it_wanted() {
-        let err = parse("X_BIN=y\n").unwrap_err();
-        assert_eq!(err.to_string(), "line 1: X_BIN has no matching X_VERSION");
-    }
-
-    #[test]
-    fn a_value_with_spaces_and_no_quotes_is_refused_rather_than_parsed() {
-        let err = parse("X_VERSION=1.0.0\nX_SETUP=cargo kani --version\n").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "line 2: X_SETUP has spaces in its value and no quotes; a shell sourcing this file \
-             would run it instead of assigning it"
-        );
+    fn each_refusal_says_in_words_what_it_found_and_where() {
+        let spaced = "line 2: X_SETUP has spaces in its value and no quotes; a shell sourcing this \
+             file would run it instead of assigning it";
+        let orphan = "X_SETUP=\"cargo x --version\"\n";
+        for (text, said) in [
+            ("oops\n", "line 1: expected KEY=VALUE, found `oops`"),
+            ("X_BIN=y\n", "line 1: X_BIN has no matching X_VERSION"),
+            ("X_VERSION=1.0.0\nX_SETUP=cargo kani --version\n", spaced),
+            (orphan, "line 1: X_SETUP has no matching X_VERSION"),
+            ("TOOL_VERSION=\n", "line 1: TOOL_VERSION pins no version"),
+        ] {
+            let err = parse(text).unwrap_err();
+            assert_eq!(err.to_string(), said, "{text:?}");
+        }
     }
 
     /// The shortest thing that is still a quoted value, which is where the length check lives.
@@ -928,45 +928,31 @@ mod tests {
         assert_eq!(unquote("\""), "\"");
     }
 
+    /// A tool that fetches the rest of itself carries the command its setup line names, without
+    /// the quotes, and a tool with no setup line carries none.
     #[test]
-    fn a_quoted_value_is_stored_without_the_quotes() {
-        let pins = parse("X_VERSION=1.0.0\nX_SETUP=\"cargo x --version\"\n").unwrap();
-        let setup = pins.first().and_then(|pin| pin.setup.as_deref());
-        assert_eq!(setup, Some("cargo x --version"));
-        let single = parse("X_VERSION=1.0.0\nX_SETUP='cargo x --version'\n").unwrap();
-        let setup = single.first().and_then(|pin| pin.setup.as_deref());
-        assert_eq!(setup, Some("cargo x --version"));
+    fn a_tool_carries_the_command_its_setup_line_names_without_the_quotes() {
+        let kani = "KANI_VERIFIER_VERSION=0.68.0\nKANI_VERIFIER_SETUP=\"cargo kani --version\"\n";
+        let double = "X_VERSION=1.0.0\nX_SETUP=\"cargo x --version\"\n";
+        let single = double.replace('"', "'");
+        for (text, want) in [
+            (double, Some("cargo x --version")),
+            (single.as_str(), Some("cargo x --version")),
+            (kani, Some("cargo kani --version")),
+            ("TOOL_VERSION=1.58.0\n", None),
+        ] {
+            let pins = parse(text).unwrap();
+            let setup = pins.first().and_then(|pin| pin.setup.as_deref());
+            assert_eq!(setup, want, "{text:?}");
+        }
     }
 
     #[test]
-    fn an_orphan_setup_error_names_the_version_key_it_wanted() {
-        let err = parse("X_SETUP=\"cargo x --version\"\n").unwrap_err();
-        assert_eq!(err.to_string(), "line 1: X_SETUP has no matching X_VERSION");
-    }
-
-    #[test]
-    fn a_tool_that_fetches_the_rest_of_itself_carries_the_command_that_does_it() {
-        let pins =
-            parse("KANI_VERIFIER_VERSION=0.68.0\nKANI_VERIFIER_SETUP=\"cargo kani --version\"\n")
-                .unwrap();
-        let setup = pins.first().and_then(|pin| pin.setup.as_deref());
-        assert_eq!(setup, Some("cargo kani --version"));
-    }
-
-    #[test]
-    fn empty_pin_values_and_additional_comments_have_explicit_results() {
-        let empty = parse("TOOL_VERSION=\n").unwrap_err();
-        assert_eq!(empty.to_string(), "line 1: TOOL_VERSION pins no version");
+    fn a_file_of_only_comments_adds_nothing() {
         assert_eq!(
             additional("# only a comment\n\n").unwrap(),
             AdditionalPins::default()
         );
-    }
-
-    #[test]
-    fn a_tool_with_no_setup_line_carries_none() {
-        let pins = parse("TOOL_VERSION=1.58.0\n").unwrap();
-        assert_eq!(pins.first().unwrap().setup, None);
     }
 
     #[test]

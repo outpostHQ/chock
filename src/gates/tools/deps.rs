@@ -24,8 +24,7 @@ pub(super) fn check(ctx: &Ctx) -> Result<Outcome, String> {
         let out = exec::tool(&ctx.root, "cargo", &args)?;
         let mut outcome = with_unplaced(verdict(&out, &ctx.root), &out);
         let said = format!("{}{}", out.stderr, out.stdout);
-        let read = |file: &str| std::fs::read_to_string(ctx.root.join(file)).ok();
-        relocated(&mut outcome.findings, &said, &read);
+        relocated(&mut outcome.findings, &said, &ctx.root);
         Ok(outcome)
     };
     let outcome = checked(&asked, &deny)?;
@@ -139,12 +138,13 @@ const LOCK: &str = "Cargo.lock";
 
 /// Each finding on a lock file, moved from a line of cargo-deny's own list of crates to the line of
 /// the file that names the same crate; to no line where the file has none, not to a wrong one.
-fn relocated(findings: &mut [Finding], said: &str, read: &dyn Fn(&str) -> Option<String>) {
+fn relocated(findings: &mut [Finding], said: &str, root: &Path) {
     let drawn = drawn(said);
     let mut locks: BTreeMap<&str, Option<String>> = BTreeMap::new();
     let on_lock = findings.iter().filter(|found| is_lock(&found.file));
     let lines: Vec<Option<u32>> = (on_lock.map(|found| {
-        let lock = (locks.entry(found.file.as_str())).or_insert_with(|| read(&found.file));
+        let read = || std::fs::read_to_string(root.join(&found.file)).ok();
+        let lock = (locks.entry(found.file.as_str())).or_insert_with(read);
         let entry = drawn.iter().find(|(line, ..)| Some(*line) == found.line);
         let line = |&(_, name, version): &(u32, &str, &str)| named(lock.as_deref()?, name, version);
         entry.and_then(line)
@@ -251,13 +251,14 @@ mod tests {
                           [[package]]\nname = \"getrandom\"\nversion = \"0.3.4\"\n";
 
     #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_finding_on_the_lock_file_is_at_the_line_that_names_its_crate() {
-        let lines = |said: &str, lock: &'static str| {
+        let dir = crate::testdir::make("deps-lock-lines");
+        let lines = |said: &str, lock: &str| {
+            std::fs::write(dir.join(LOCK), lock).unwrap();
             let out = exec::Output::of(Some(0), "", said);
             let mut found = verdict(&out, Path::new("/w/proj")).findings;
-            relocated(&mut found, said, &|file| {
-                (file == LOCK).then(|| lock.to_string())
-            });
+            relocated(&mut found, said, &dir);
             found.iter().map(|found| found.line).collect::<Vec<_>>()
         };
         assert_eq!(lines(DUPLICATE, LOCKED), [Some(4)]);

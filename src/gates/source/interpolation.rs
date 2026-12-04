@@ -152,6 +152,7 @@ mod tests {
             r#"format!("ls {}", name)"#,
             r#"format!("ls {0}", name)"#,
             r#"format!("ls {n}", n = name)"#,
+            r#"format!("{{ls}} {user}")"#,
         ] {
             assert!(dynamic(&expr(built)), "{built}");
         }

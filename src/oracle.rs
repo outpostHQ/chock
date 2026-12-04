@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::copy as placed;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -259,10 +259,9 @@ impl Plan {
         for rule in own.iter().chain(&self.rules) {
             let (next, hits) = applied(rule, &text);
             // `Plan::of` counts every token from the start: the rules', and the directory's.
-            let mut all = self.hits.lock();
-            if let Some(counted) = (all.as_mut().ok()).and_then(|all| all.get_mut(&rule.token)) {
-                *counted = counted.saturating_add(hits);
-            }
+            let mut all = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
+            let counted = all.get_mut(&rule.token).into_iter();
+            counted.for_each(|counted| *counted = counted.saturating_add(hits));
             text = next;
         }
         text

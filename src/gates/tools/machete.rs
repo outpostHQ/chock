@@ -41,8 +41,9 @@ pub(super) fn unified(resolved: &str, root: &Path) -> Result<BTreeSet<String>, S
     let read: serde_json::Value = serde_json::from_str(resolved)
         .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))?;
     let unread = || "cargo metadata printed no resolved dependency graph".to_string();
-    let field = |pointer: &str| read.pointer(pointer).ok_or_else(unread);
-    let nodes = field("/resolve/nodes")?.as_array().ok_or_else(unread)?;
+    let array = |pointer: &str| (read.pointer(pointer)).and_then(serde_json::Value::as_array);
+    let field = |pointer: &str| array(pointer).ok_or_else(unread);
+    let nodes = field("/resolve/nodes")?;
     let edges: BTreeMap<&str, Vec<&str>> = nodes
         .iter()
         .filter_map(|node| {
@@ -53,14 +54,12 @@ pub(super) fn unified(resolved: &str, root: &Path) -> Result<BTreeSet<String>, S
             ))
         })
         .collect();
-    let packages = field("/packages")?.as_array().ok_or_else(unread)?;
+    let packages = field("/packages")?;
     let name_of: BTreeMap<&str, &str> = packages
         .iter()
         .filter_map(|package| Some((package["id"].as_str()?, package["name"].as_str()?)))
         .collect();
     let members: BTreeSet<&str> = field("/workspace_members")?
-        .as_array()
-        .ok_or_else(unread)?
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
@@ -463,12 +462,11 @@ mod tests {
             without_unified(ghost.clone(), root()).is_err(),
             "/w/proj holds no project"
         );
-        let manifest = "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\n\
-                        edition = \"2021\"\n[workspace]\n";
-        let tree = crate::testdir::tree(
-            "machete-without-unified",
-            &[("Cargo.toml", manifest), ("src/lib.rs", "")],
-        );
+        let files = [
+            ("Cargo.toml", crate::gates::testing::FIXTURE),
+            ("src/lib.rs", ""),
+        ];
+        let tree = crate::testdir::tree("machete-without-unified", &files);
         assert_eq!(without_unified(ghost.clone(), &tree), Ok(ghost));
     }
 
@@ -505,5 +503,6 @@ mod tests {
         // No features: the entry adds nothing, and `memchr` has features but nothing else reaches it.
         assert!(unified(&graph("", "null"), root()).unwrap().is_empty());
         assert!(unified("{}", root()).is_err());
+        assert!(unified("{", root()).is_err_and(|why| why.contains("a graph chock cannot read")));
     }
 }

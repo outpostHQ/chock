@@ -283,19 +283,22 @@ fn run_hook(args: &[&str]) -> ExitCode {
     };
     match asked(&args) {
         Asked::Committing => hooked(Tier::Committing, "pre-commit", EXPLAIN),
-        Asked::Pushing if pushes_nothing(&args) => ExitCode::SUCCESS,
+        Asked::Pushing
+            if pushes_nothing(
+                &args,
+                root().ok().as_deref(),
+                std::io::stdin(),
+                &mut std::io::stderr(),
+            ) =>
+        {
+            ExitCode::SUCCESS
+        }
         Asked::Pushing => hooked(Tier::Pushing, "pre-push", NO_VERIFY),
         Asked::Message(file) => check_message(message.as_deref().unwrap_or(file)),
         Asked::MessageGitIsComposing => {
             // A hook runs in the tree it gates, so the current directory is the fallback root.
             let here = root().unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
-            match vcs::message_being_composed(&here) {
-                Some(path) => check_message(&path.to_string_lossy()),
-                None => cannot_run(
-                    "chock hook commit-msg was given no file and git names no message being \
-                     composed, so there is nothing to check",
-                ),
-            }
+            composed_message(&here)
         }
         Asked::Unnamed => {
             cannot_run("chock hook needs a hook name: pre-commit, pre-push or commit-msg")
@@ -317,34 +320,37 @@ fn in_project<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, Option<String>), St
         None
     };
     let here = std::env::current_dir().map_err(|e| format!("chock hook: {e}"))?;
-    let found = here
-        .ancestors()
+    // A directory chock cannot enter holds no project it can gate.
+    let entered =
+        |at: &PathBuf| at.join("Cargo.toml").is_file() && std::env::set_current_dir(at).is_ok();
+    here.ancestors()
         .map(|at| at.join(dir))
-        .find(|at| at.join("Cargo.toml").is_file())
+        .find(entered)
         .ok_or_else(|| {
             format!(
                 "chock hook --project {dir}: no Cargo.toml there, from {}",
                 here.display()
             )
         })?;
-    std::env::set_current_dir(&found)
-        .map_err(|e| format!("cannot enter {}: {e}", found.display()))?;
     Ok((args, message.map(|path| path.display().to_string())))
 }
 
-/// Whether this pre-push publishes no commit the remote lacks, as for a tag on a pushed commit:
-/// git names the remote and lists the refs on stdin, which a terminal does not give.
-#[expect(clippy::print_stderr, reason = "the hook tells the user on stderr")]
-fn pushes_nothing(args: &[&str]) -> bool {
-    use std::io::IsTerminal as _;
-    let (Some(remote), Ok(here)) = (args.get(1), root()) else {
+/// Whether this pre-push from `here` publishes no commit the remote lacks, as for a tag on a pushed
+/// commit: git names the remote and lists the refs on `input`, which a terminal does not give.
+fn pushes_nothing(
+    args: &[&str],
+    here: Option<&std::path::Path>,
+    input: impl std::io::Read + std::io::IsTerminal,
+    told: &mut dyn std::io::Write,
+) -> bool {
+    let (Some(remote), Some(here)) = (args.get(1), here) else {
         return false;
     };
-    let stdin = std::io::stdin();
-    let pushed = (!stdin.is_terminal()).then(|| std::io::read_to_string(stdin).ok());
-    let nothing = vcs::publishes_nothing(&here, remote, &pushed.flatten().unwrap_or_default());
+    let pushed = (!input.is_terminal()).then(|| std::io::read_to_string(input).ok());
+    let nothing = vcs::publishes_nothing(here, remote, &pushed.flatten().unwrap_or_default());
     if nothing {
-        eprintln!("chock: this push publishes no commit that {remote} lacks, so no gate runs");
+        let said = format!("this push publishes no commit that {remote} lacks, so no gate runs");
+        let _ = writeln!(told, "chock: {said}");
     }
     nothing
 }
@@ -442,7 +448,7 @@ fn run_gates_code(names: &[&str], tier: Tier, how: How<'_>) -> u8 {
         ),
         Err(e) => return refused(&e),
     };
-    let chosen = match skipping(selection(names, tier, config.as_ref()), how.skip) {
+    let chosen = match skipping(selection(names, tier, config.as_ref(), OS), how.skip) {
         Ok(gates) => gates,
         Err(e) => return refused(&e),
     };
@@ -523,14 +529,15 @@ fn skipping(
         .collect())
 }
 
-/// Refuses when a filter drops a gate the caller named.
+/// Refuses when a filter, or the system `os`, drops a gate the caller named.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn selection(
     names: &[&str],
     tier: Tier,
     config: Option<&Config>,
+    os: &str,
 ) -> Result<Vec<&'static run::Gate>, String> {
-    let (kept, elsewhere) = here(for_tier(select(names, config)?, tier, config), OS);
+    let (kept, elsewhere) = here(for_tier(select(names, config)?, tier, config), os);
     if let Some(said) = &elsewhere {
         eprintln!("{said}");
     }
@@ -738,6 +745,17 @@ fn configure(names: &[&str], change: &Change<'_>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Checks the message git is composing in `here`, since git hands a declared hook no file.
+fn composed_message(here: &std::path::Path) -> ExitCode {
+    match vcs::message_being_composed(here) {
+        Some(path) => check_message(&path.to_string_lossy()),
+        None => cannot_run(
+            "chock hook commit-msg was given no file and git names no message being composed, so \
+             there is nothing to check",
+        ),
+    }
+}
+
 /// Checks a commit message before the commit exists, while a fix costs nothing.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn check_message(file: &str) -> ExitCode {
@@ -834,10 +852,7 @@ fn record_baseline(asked: &[&str]) -> ExitCode {
         Err(code) => return code,
     };
     recorded.chock = recorded.stamp(VERSION, &whole);
-    let dir = ctx.root.join(".chock");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return cannot_run(&format!("cannot create {}: {e}", dir.display()));
-    }
+    // The lock is a file in `.chock`, so holding it means the directory is there.
     let path = ctx.root.join(crate::run::baseline::FILE);
     if let Err(e) = document::write(&path, &document::render(&recorded)) {
         return cannot_run(&format!("cannot write {}: {e}", path.display()));
@@ -1101,11 +1116,39 @@ mod tests {
         gates.iter().map(|gate| gate.name).collect()
     }
 
-    /// A pre-push that names no remote has nothing to compare, so the gates run.
+    /// A push that only deletes a branch publishes nothing; no ref, no remote or no project
+    /// publishes something, so the gates run.
     #[test]
-    fn a_push_with_no_remote_named_runs_the_gates() {
-        assert!(!pushes_nothing(&["pre-push"]));
-        assert!(!pushes_nothing(&[]));
+    #[cfg_attr(miri, ignore = "Miri cannot ask whether a file is a terminal")]
+    fn a_push_publishes_nothing_only_where_each_ref_it_names_is_deleted() {
+        let dir = crate::testdir::make("cli-pushes-nothing");
+        let gone = "0".repeat(40);
+        let (deleted, empty) = (dir.join("deleted"), dir.join("empty"));
+        std::fs::write(
+            &deleted,
+            format!("refs/heads/a {gone} refs/heads/a {gone}\n"),
+        )
+        .unwrap();
+        std::fs::write(&empty, "").unwrap();
+        let (args, here): (_, Option<&std::path::Path>) =
+            (["pre-push", "origin", "url"], Some(&dir));
+        let cases = [
+            (&args[..], here, &deleted, true),
+            (&args[..], here, &empty, false),
+        ];
+        let unnamed = [
+            (&args[..1], here, &deleted, false),
+            (&args[..], None, &deleted, false),
+        ];
+        for (args, here, refs, nothing) in cases.into_iter().chain(unnamed) {
+            let (input, mut told) = (std::fs::File::open(refs).unwrap(), Vec::new());
+            let pushed = pushes_nothing(args, here, input, &mut told);
+            assert_eq!(
+                (pushed, !told.is_empty()),
+                (nothing, nothing),
+                "{args:?} {refs:?}"
+            );
+        }
     }
 
     /// A closed pipe and any other refusal both end the output without a panic.
@@ -1124,18 +1167,25 @@ mod tests {
         }
     }
 
+    /// Git hands a declared `commit-msg` hook no file, so it checks the message git is composing.
     #[test]
-    fn a_project_that_has_not_run_init_gets_the_enforced_set() {
-        assert_eq!(
-            names(&select(&[], None).unwrap()),
-            names(&gates::enforced())
-        );
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_hook_given_no_file_checks_the_message_git_is_composing() {
+        let root = crate::testdir::repo("cli-composing", &[("a.txt", "a\n")]);
+        let composing = root.join(".git/COMMIT_EDITMSG");
+        let fine = "Add a function nothing calls yet".to_string();
+        for (message, code) in [("x".repeat(90), 1), (fine, 0)] {
+            std::fs::write(&composing, &message).unwrap();
+            assert_eq!(composed_message(&root), ExitCode::from(code), "{message}");
+        }
     }
 
-    /// A configured project runs exactly what it switched on, a named gate runs even when the
-    /// config leaves it off, and an empty config runs nothing rather than quietly everything.
+    /// A project with no init gets the enforced set; a configured one runs what it switched on and
+    /// what it named, and an empty config runs nothing rather than quietly everything.
     #[test]
     fn a_configured_project_runs_exactly_what_it_switched_on_and_what_it_named() {
+        let unset = names(&select(&[], None).unwrap());
+        assert_eq!(unset, names(&gates::enforced()));
         let cases: [(&[&str], &[&str], &[&str]); 3] = [
             (&[], &["slop", "lint"], &["lint", "slop"]),
             (&["mutest"], &["lint"], &["mutest"]),
@@ -1143,11 +1193,8 @@ mod tests {
         ];
         for (named, on, runs) in cases {
             let config = Config::of(on.iter().copied());
-            assert_eq!(
-                names(&select(named, Some(&config)).unwrap()),
-                runs,
-                "{on:?}"
-            );
+            let chosen = names(&select(named, Some(&config)).unwrap());
+            assert_eq!(chosen, runs, "{on:?}");
         }
     }
 
@@ -1292,6 +1339,8 @@ mod tests {
                 "chock: left out on windows, where its tool does not run: acl; a Linux run enforces it"
             )
         );
+        let refused = selection(&["acl"], Tier::Everything, None, "windows").unwrap_err();
+        assert!(refused.contains("what you named: acl;"), "{refused}");
     }
 
     /// Each change says what it set, or that the gate had it already, and what to do next.
@@ -1370,47 +1419,42 @@ mod tests {
         assert_eq!(tier_for(Pace::Fast, Host::Ci), Tier::Ci { fast: true });
     }
 
-    /// The hooks still run `local_only` checks, so the option cannot hide a red check.
+    /// Where `slop` runs: `local_only` keeps it in the hooks, only CI's full job runs a gate staged
+    /// at CI, a manual one runs in `chock run` alone, and a list runs it at its steps alone.
     #[test]
-    fn a_check_ci_cannot_run_is_still_run_by_the_hooks() {
+    fn each_stage_runs_a_gate_at_its_steps_and_at_no_other() {
+        let every = gates::enforced();
+        let steps = [
+            ("commit", Tier::Committing),
+            ("push", Tier::Pushing),
+            ("fast", Tier::Ci { fast: true }),
+            ("ci", Tier::Ci { fast: false }),
+            ("run", Tier::Everything),
+        ];
+        let runs = |config: &Config| {
+            let ran = steps.iter().filter(|(_, tier)| {
+                names(&for_tier(every.clone(), *tier, Some(config))).contains(&"slop")
+            });
+            ran.map(|(step, _)| *step).collect::<Vec<_>>().join(" ")
+        };
         // `slop`, because outpost gates are opt-in and `enforced` does not hold them.
-        let config = Config {
+        let local = Config {
             local_only: Some(vec!["slop".to_string()]),
             ..Config::of(["slop"])
         };
-        slop_runs(
-            &config,
-            [
-                (Tier::Ci { fast: false }, false),
-                (Tier::Ci { fast: true }, false),
-                (Tier::Everything, true),
-                (Tier::Pushing, true),
-                (Tier::Committing, true),
-            ],
-        );
-    }
-
-    /// Asserts, for each of `tiers`, whether `slop` runs under `config` at that tier.
-    fn slop_runs<const N: usize>(config: &Config, tiers: [(Tier, bool); N]) {
-        for (tier, runs) in tiers {
-            let named = names(&for_tier(gates::enforced(), tier, Some(config)));
-            assert_eq!(named.contains(&"slop"), runs, "{tier:?}: {named:?}");
+        let from = |stage| staged(&["slop"], stage);
+        let at = |stages: &[Stage]| placed(&["slop"], &Placed::At(stages.to_vec()));
+        for (config, want) in [
+            (local, "commit push run"),
+            (from(Stage::Ci), "ci run"),
+            (from(Stage::Manual), "run"),
+            (at(&[Stage::Commit]), "commit run"),
+            (at(&[Stage::Push]), "push run"),
+            (at(&[Stage::Commit, Stage::Ci]), "commit fast ci run"),
+            (at(&[Stage::Ci]), "ci run"),
+        ] {
+            assert_eq!(runs(&config), want, "{config:?}");
         }
-    }
-
-    /// CI's fast job mirrors the commit, so only its full job runs a gate staged at CI.
-    #[test]
-    fn a_check_deferred_to_ci_is_run_by_ci_and_by_no_hook() {
-        let config = staged(&["slop"], Stage::Ci);
-        slop_runs(
-            &config,
-            [
-                (Tier::Ci { fast: false }, true),
-                (Tier::Committing, false),
-                (Tier::Pushing, false),
-                (Tier::Ci { fast: true }, false),
-            ],
-        );
     }
 
     /// "32 gates ok" at the commit read as a pass, and the push then tripped coverage.
@@ -1456,42 +1500,6 @@ mod tests {
             all.contains(&"binsize") && all.contains(&"duplication"),
             "{all:?}"
         );
-    }
-
-    #[test]
-    fn a_manual_check_is_run_by_chock_run_alone() {
-        let every = gates::enforced();
-        let config = staged(&["binsize"], Stage::Manual);
-        for tier in [Tier::Committing, Tier::Pushing, Tier::Ci { fast: false }] {
-            let named = names(&for_tier(every.clone(), tier, Some(&config)));
-            assert!(!named.contains(&"binsize"), "{tier:?}: {named:?}");
-        }
-        let all = names(&for_tier(every, Tier::Everything, Some(&config)));
-        assert!(all.contains(&"binsize"), "{all:?}");
-    }
-
-    /// A list runs a gate at its steps alone: a commit-only check is in no later step, and a
-    /// check kept from CI by a list still runs at the push.
-    #[test]
-    fn a_list_runs_a_gate_at_its_steps_and_at_no_other() {
-        let every = gates::enforced();
-        let run = |config: &Config, tier| names(&for_tier(every.clone(), tier, Some(config)));
-        let commit = placed(&["slop"], &Placed::At(vec![Stage::Commit]));
-        let tiers = [
-            Tier::Committing,
-            Tier::Pushing,
-            Tier::Ci { fast: true },
-            Tier::Ci { fast: false },
-            Tier::Everything,
-        ];
-        let runs = |config: &Config| tiers.map(|tier| run(config, tier).contains(&"slop"));
-        assert_eq!(runs(&commit), [true, false, false, false, true]);
-        let push = placed(&["slop"], &Placed::At(vec![Stage::Push]));
-        assert_eq!(runs(&push), [false, true, false, false, true]);
-        let both = placed(&["slop"], &Placed::At(vec![Stage::Commit, Stage::Ci]));
-        assert_eq!(runs(&both), [true, false, true, true, true]);
-        let ci = placed(&["slop"], &Placed::At(vec![Stage::Ci]));
-        assert_eq!(runs(&ci), [false, false, false, true, true]);
     }
 
     /// A gate that builds the project a second way, or runs the suite again, starts in CI.

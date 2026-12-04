@@ -684,6 +684,7 @@ mod tests {
                 ("src/lib.rs", lib.as_str()),
                 ("src/b.rs", &copy("c", "3")),
                 ("src/generated/d.rs", &copy("d", "4")),
+                ("tests/generated/e.rs", &copy("e", "5")),
             ],
         ))
         .unwrap();

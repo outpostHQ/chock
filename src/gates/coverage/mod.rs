@@ -685,10 +685,18 @@ mod tests {
         );
     }
 
+    /// A context at a fresh scratch directory, set again by hand: a mutant that loses the root
+    /// would have the scripts below written at the repository's root.
     fn held(name: &str) -> crate::testdir::Held {
         let dir = crate::testdir::make(name);
-        let ctx = Ctx::at(&dir);
+        let mut ctx = Ctx::at(&dir);
+        ctx.root = dir.to_path_buf();
         crate::testdir::Held::new(dir, ctx)
+    }
+
+    /// What the coverage scripts below wrote to `calls`, one line a run.
+    fn calls(dir: &Ctx) -> String {
+        std::fs::read_to_string(dir.root.join("calls")).unwrap()
     }
 
     fn writer(dir: &mut Ctx, body: &str) {
@@ -709,12 +717,24 @@ mod tests {
         dir.coverage.serves_tests = true;
         assert!(write_report(&dir).is_ok());
         assert!(crate::gates::tools::suite::first_run(&dir).is_ok());
-        let calls = std::fs::read_to_string(dir.root.join("calls")).unwrap();
-        assert_eq!(calls, "--no-tests=fail\n", "one run, which wants a test");
+        assert_eq!(calls(&dir), "--no-tests=fail\n", "one run, with a test");
         dir.coverage = vec!["chock-no-such-command".to_string()].into();
         let said = run_command(&dir).unwrap_err();
         let needs = format!("this gate needs a command that writes {FILE}");
         assert!(said.ends_with(&needs), "{said}");
+    }
+
+    /// A coverage run that broke before any test is kept for this gate, and the runner runs the
+    /// suite for the `test` gate.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_coverage_run_that_broke_before_a_test_leaves_the_suite_to_the_runner() {
+        let mut dir = held("coverage-broke");
+        writer(&mut dir, "echo 'error: could not compile' >&2; exit 101");
+        dir.coverage.serves_tests = true;
+        let (ran, _) = crate::gates::tools::suite::first_run(&dir).unwrap();
+        assert_eq!(ran.code, Some(9), "the runner ran the suite");
+        assert_eq!(dir.covered.get().and_then(|kept| kept.code), Some(101));
     }
 
     const WRITE: &str = "printf 'measured\\n' >> calls; printf 'SF:src/lib.rs\\nDA:1,0\\nend_of_record\\n' > lcov.info";
@@ -784,10 +804,7 @@ mod tests {
         std::fs::write(dir.root.join(FILE), TWO).unwrap();
         writer(&mut dir, WRITE);
         assert_eq!(measure(&dir).unwrap().series.get("src/lib.rs"), Some(1));
-        assert_eq!(
-            std::fs::read_to_string(dir.root.join("calls")).unwrap(),
-            "measured\n"
-        );
+        assert_eq!(calls(&dir), "measured\n");
     }
 
     #[test]
@@ -799,10 +816,7 @@ mod tests {
         let cloned = (*dir).clone();
         assert_eq!(measure(&cloned).unwrap().series.get("src/lib.rs"), Some(1));
         assert_eq!(ensure(&dir).unwrap(), dir.root.join(FILE));
-        assert_eq!(
-            std::fs::read_to_string(dir.root.join("calls")).unwrap(),
-            "measured\n"
-        );
+        assert_eq!(calls(&dir), "measured\n");
     }
 
     #[test]
@@ -813,10 +827,27 @@ mod tests {
         assert_eq!(measure(&dir).unwrap().series.get("src/lib.rs"), Some(1));
         writer(&mut dir, &WRITE.replace("DA:1,0", "DA:1,1"));
         assert_eq!(measure(&dir).unwrap().series.get("src/lib.rs"), Some(0));
-        assert_eq!(
-            std::fs::read_to_string(dir.root.join("calls")).unwrap(),
-            "measured\nmeasured\n"
-        );
+        assert_eq!(calls(&dir), "measured\nmeasured\n");
+    }
+
+    /// A cargo-llvm-cov run that failed on the nested build's missing profiler runs once more
+    /// without the wrapper; one that passed, or failed for another reason, runs once.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn only_a_run_failing_for_the_nested_build_runs_again_without_the_wrapper() {
+        for (said, exit, runs) in [(NESTED, 1, 2), ("other", 1, 1), (NESTED, 0, 1)] {
+            let mut dir = held("coverage-again");
+            std::fs::write(dir.root.join("said"), said).unwrap();
+            let script = format!("echo \"$*\" >> calls; cat said >&2; exit {exit}");
+            writer(&mut dir, &script);
+            dir.coverage.argv.push("llvm-cov".to_string());
+            run_command(&dir).unwrap();
+            let calls = calls(&dir);
+            let unwrapped = |run: &str| run.contains("--no-rustc-wrapper");
+            let wanted: Vec<bool> = (1..=runs).map(|run| run == 2).collect();
+            let found: Vec<bool> = calls.lines().map(unwrapped).collect();
+            assert_eq!(found, wanted, "{said}, exit {exit}: {calls}");
+        }
     }
 
     #[test]
@@ -824,17 +855,17 @@ mod tests {
     fn a_failed_measurement_is_shared_instead_of_retried() {
         let mut dir = held("coverage-shared-failure");
         std::fs::write(dir.root.join(FILE), TWO).unwrap();
+        let said = format!("fixture failed: {NESTED}\n");
+        std::fs::write(dir.root.join("said"), said).unwrap();
         writer(
             &mut dir,
-            "printf 'attempted\\n' >> calls; printf 'fixture failed\\n' >&2; exit 1",
+            "printf 'attempted\\n' >> calls; cat said >&2; exit 1",
         );
         let why = ensure(&dir).unwrap_err();
         assert!(why.contains("fixture failed"), "{why}");
+        assert!(why.ends_with(NESTED_FIX), "{why}");
         assert_eq!(ensure(&dir), Err(why));
-        assert_eq!(
-            std::fs::read_to_string(dir.root.join("calls")).unwrap(),
-            "attempted\n"
-        );
+        assert_eq!(calls(&dir), "attempted\n");
         assert!(!dir.root.join(FILE).exists());
     }
 
@@ -866,10 +897,7 @@ mod tests {
         );
         std::fs::remove_file(dir.root.join(FILE)).unwrap();
         assert!(ensure(&dir).unwrap_err().contains("cannot read lcov.info"));
-        assert_eq!(
-            std::fs::read_to_string(dir.root.join("calls")).unwrap(),
-            "measured\n"
-        );
+        assert_eq!(calls(&dir), "measured\n");
     }
 
     #[test]

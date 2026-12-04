@@ -877,6 +877,10 @@ mod tests {
         );
         results.accept().unwrap();
         assert!(!directory.exists(), "accepted results outlived their run");
+        let gone = Results::create(&root).unwrap();
+        std::fs::remove_dir(flagged(&gone)).unwrap();
+        let refused = gone.accept().unwrap_err();
+        assert!(refused.contains("cannot remove mutest's"), "{refused}");
     }
 
     /// Each evaluated mutation is one kill under its strongest verdict, survivors too, and names

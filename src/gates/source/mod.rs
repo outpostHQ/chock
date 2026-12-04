@@ -263,27 +263,18 @@ pub fn judged(
 
 /// What the crate that owns a file tells the rules: which features are test-only, and the
 /// `rust-version` it promises.
-pub struct Owner<'a> {
+struct Owner<'a> {
     /// Whether a feature of that name is one only tests turn on.
-    pub test_only: &'a dyn Fn(&str) -> bool,
+    test_only: &'a dyn Fn(&str) -> bool,
     /// The crate's `rust-version`, where its manifest names one.
-    pub promise: Option<Release>,
-}
-
-impl std::fmt::Debug for Owner<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // A closure has no `Debug`, so `test_only` is left out.
-        f.debug_struct("Owner")
-            .field("promise", &self.promise)
-            .finish_non_exhaustive()
-    }
+    promise: Option<Release>,
 }
 
 /// `judged`, given whether a parent's `mod x;` already made this file test code (`gated`), and what
 /// its `owner` tells.
 /// # Errors
 /// When `src` does not parse as Rust.
-pub fn judged_with(
+fn judged_with(
     path: &str,
     src: &str,
     delivery: Delivery,
@@ -476,9 +467,7 @@ pub(crate) fn unread(root: &Path, shown: &str) -> bool {
 /// file, or a target subdirectory's `main.rs`.
 fn is_target(rest: &str) -> bool {
     let mut parts = rest.split('/');
-    let Some(head) = parts.next() else {
-        return false;
-    };
+    let head = parts.next().unwrap_or_default();
     if head == "build.rs" {
         return true;
     }
@@ -530,62 +519,30 @@ mod tests {
         Finding::rendered(&found)
     }
 
+    /// A blanket allow over a file or an inline module is reported whatever its reason, and an
+    /// inner attribute that is no allow does not hide the blanket behind it.
     #[test]
-    fn a_blanket_allow_over_a_whole_file_is_reported_whatever_its_reason() {
-        assert_eq!(
-            only_rule(
-                CRATE_LEVEL,
-                "#![allow(clippy::unwrap_used)]\nfn free() {}\n"
-            ),
-            [
-                "src/lib.rs:1: crate_level_allow: #![allow(clippy::unwrap_used)] covers this whole file"
-            ]
-        );
-        assert_eq!(
-            only_rule(
-                CRATE_LEVEL,
-                "#![allow(dead_code, reason = \"scope is what is judged\")]\n"
-            ),
-            ["src/lib.rs:1: crate_level_allow: #![allow(dead_code)] covers this whole file"]
-        );
+    fn a_blanket_allow_over_a_whole_file_or_an_inline_module_is_reported_whatever_its_reason() {
+        let blanket = |line: u8, lints: &str, scope: &str| {
+            format!("src/lib.rs:{line}: {CRATE_LEVEL}: #![allow({lints})] covers {scope}")
+        };
+        let (lints, file) = ("clippy::unwrap_used", "this whole file");
+        let src = "#![allow(clippy::unwrap_used)]\nfn free() {}\n";
+        assert_eq!(only_rule(CRATE_LEVEL, src), [blanket(1, lints, file)]);
+        let src = "#![allow(dead_code, reason = \"scope is what is judged\")]\n";
+        assert_eq!(only_rule(CRATE_LEVEL, src), [blanket(1, "dead_code", file)]);
+        let src = "#![deny(dead_code)]\n#![allow(clippy::unwrap_used)]\n";
+        assert_eq!(only_rule(CRATE_LEVEL, src), [blanket(2, lints, file)]);
+        let src = "mod imports {\n    #![allow(unused_imports)]\n    pub use std::fs;\n}\n";
+        let module = blanket(2, "unused_imports", "the whole module `imports`");
+        assert_eq!(only_rule(CRATE_LEVEL, src), [module]);
     }
 
-    #[test]
-    fn a_blanket_allow_over_an_inline_module_names_that_module() {
-        assert_eq!(
-            only_rule(
-                CRATE_LEVEL,
-                "mod imports {\n    #![allow(unused_imports)]\n    pub use std::fs;\n}\n"
-            ),
-            [
-                "src/lib.rs:2: crate_level_allow: #![allow(unused_imports)] covers the whole module `imports`"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_inner_attribute_that_is_no_allow_does_not_hide_the_blanket_behind_it() {
-        assert_eq!(
-            only_rule(
-                CRATE_LEVEL,
-                "#![deny(dead_code)]\n#![allow(clippy::unwrap_used)]\n"
-            ),
-            [
-                "src/lib.rs:2: crate_level_allow: #![allow(clippy::unwrap_used)] covers this whole file"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_inner_allow_narrower_than_a_module_exempts_one_item_and_is_not_a_blanket() {
-        assert_eq!(
-            only_rule(CRATE_LEVEL, "fn free() {\n    #![allow(dead_code)]\n}\n"),
-            Vec::<String>::new()
-        );
-    }
-
+    /// An inner allow over test code, or over one item, is not a blanket.
     #[test]
     fn a_blanket_allow_over_test_code_asks_for_a_scope_that_does_not_exist() {
+        let one_item = "fn free() {\n    #![allow(dead_code)]\n}\n";
+        assert_eq!(only_rule(CRATE_LEVEL, one_item), Vec::<String>::new());
         let gated = "#[cfg(test)]\nmod tests {\n    #![allow(clippy::unwrap_used)]\n}\n";
         assert_eq!(only_rule(CRATE_LEVEL, gated), Vec::<String>::new());
         let narrowed = "#[cfg(all(test, unix))]\nmod tests {\n    #![allow(dead_code)]\n}\n";
@@ -658,7 +615,6 @@ mod tests {
     #[test]
     fn allows_stack_where_one_item_carries_more_than_three_suppressions() {
         let stack = |what: &str| format!("src/lib.rs:1: {STACKED}: {what} on one item");
-        let comment = |between: &str| format!("#[allow(a)]\n{between}\n#[allow(b)]\nfn f() {{}}\n");
         let cases = [
             (
                 "#[allow(dead_code)]\n#[allow(unused_variables)]\nfn f() {}\n".to_string(),
@@ -691,31 +647,6 @@ mod tests {
                 "two different items on one line",
             ),
             (
-                comment("#[cfg(unix)]"),
-                vec![stacked(1)],
-                "an unrelated attribute between",
-            ),
-            (
-                comment("// why"),
-                vec![stacked(1)],
-                "a line comment between",
-            ),
-            (
-                comment("/* why */"),
-                vec![stacked(1)],
-                "a block comment between",
-            ),
-            (
-                comment("/* /* nested */ */"),
-                vec![stacked(1)],
-                "a nested comment between",
-            ),
-            (
-                comment("/// why"),
-                vec![stacked(1)],
-                "a doc comment between",
-            ),
-            (
                 "#[allow(a)]\n#[allow(a)]\nfn f() {}\n".to_string(),
                 vec![stack("2 allow attributes stack 1 suppressions")],
                 "the same lint written twice",
@@ -733,6 +664,16 @@ mod tests {
         ];
         for (src, want, why) in cases {
             assert_eq!(only_rule(STACKED, &src), want, "{why}: {src}");
+        }
+        for (between, why) in [
+            ("#[cfg(unix)]", "an unrelated attribute"),
+            ("// why", "a line comment"),
+            ("/* why */", "a block comment"),
+            ("/* /* nested */ */", "a nested comment"),
+            ("/// why", "a doc comment"),
+        ] {
+            let src = format!("#[allow(a)]\n{between}\n#[allow(b)]\nfn f() {{}}\n");
+            assert_eq!(only_rule(STACKED, &src), [stacked(1)], "{why}: {src}");
         }
     }
 
@@ -834,7 +775,7 @@ mod tests {
 
     #[test]
     fn a_shell_command_built_by_concatenation_is_reported() {
-        let src = "fn run(name: &str) {\n    let _ = std::process::Command::new(\"bash\")\n        \
+        let src = "fn run(name: &str) {\n    let _ = ::std::process::Command::new(\"bash\")\n        \
                    .arg(\"-c\")\n        .arg(\"ls \".to_string() + name);\n}\n";
         assert_eq!(
             only_rule(DYNAMIC_SHELL, src),
@@ -857,6 +798,12 @@ mod tests {
              .arg(\"-c\")\n        .arg(format!(\"user.name={key}\"));\n}\n",
             "fn run(f: &str) {\n    let _ = std::process::Command::new(\"sh\")\n        \
              .arg(\"-x\")\n        .arg(format!(\"{f}\"));\n}\n",
+            "fn run(c: C, f: &str) { c.arg(format!(\"{f}\")); c.arg(\"-c\").arg(format!(\"{f}\")); }\n",
+            "fn run(f: &str) { Other::new(\"sh\").arg(\"-c\").arg(format!(\"{f}\")); }\n",
+            "fn run(f: &str) { (make)(\"sh\").arg(\"-c\").arg(format!(\"{f}\")); }\n",
+            "fn run(f: &str) { <Command>::new(\"sh\").arg(\"-c\").arg(format!(\"{f}\")); }\n",
+            "fn run(f: &str) { Command::<X>::new(\"sh\").arg(\"-c\").arg(format!(\"{f}\")); }\n",
+            "fn run(f: &str) { crate::Command::new(\"sh\").arg(\"-c\").arg(format!(\"{f}\")); }\n",
         ] {
             let found = only_rule(DYNAMIC_SHELL, quiet);
             assert_eq!(found, Vec::<String>::new(), "{quiet}");
@@ -1105,6 +1052,9 @@ mod tests {
     fn a_cfg_attr_gated_on_test_is_left_alone() {
         let gated = "#![cfg_attr(test, allow(unsafe_code))]\npub fn f() {}\n";
         assert_eq!(rules("crates/a/src/lib.rs", gated), Vec::<String>::new());
+        // One that names no predicate, or whose arguments do not parse, switches nothing off.
+        let broken = "#[cfg_attr()]\n#[cfg_attr(not(test) allow(unsafe_code))]\npub fn f() {}\n";
+        assert_eq!(rules("crates/a/src/lib.rs", broken), Vec::<String>::new());
     }
 
     #[test]
@@ -1261,6 +1211,13 @@ mod tests {
             let named = test_modules(src, "src/lib.rs", &|_| true);
             assert_eq!(named, Vec::<String>::new(), "{src}");
         }
+        // The file it names is test code, so its suppressions are excused.
+        let src = "#[allow(clippy::panic, reason = \"deliberate\")]\nfn f() {}\n";
+        let owner = features(&|_| false);
+        let judged = |code| judged_with("src/helpers.rs", src, Delivery::Shipped, code, &owner);
+        let shipped = testing::items(&judged(Code::Production).unwrap());
+        assert_eq!(shipped, [SHIPPED_SAFETY]);
+        assert_eq!(judged(Code::Test).unwrap(), Vec::new());
     }
 
     #[test]
@@ -1567,11 +1524,21 @@ mod tests {
         testing::items(&faults(path, src).unwrap())
     }
 
+    /// A target or a module it declares that is not text is stepped over; a file that cannot be
+    /// read at all is an error.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_source_file_that_is_not_text_is_stepped_over_rather_than_ending_the_gate() {
-        let ctx = crate_of(MANIFEST, &[("src/lib.rs", "#![allow(dead_code)]\n")]);
-        std::fs::write(ctx.root.join("src/binary.rs"), [0xff, 0xfe, 0x00]).unwrap();
+        let err = readable(Path::new("/nonexistent-chock-root/a.rs"), "a.rs").unwrap_err();
+        assert!(err.starts_with("a.rs: "), "{err}");
+        let nowhere = crate::run::Ctx::at(Path::new("/nonexistent-chock-root"));
+        assert!(sources(&nowhere).is_err());
+        let lib = ("src/lib.rs", "#![allow(dead_code)]\n");
+        let it = ("tests/it.rs", "mod common;\n");
+        let ctx = crate_of(MANIFEST, &[lib, it, ("tests/common/mod.rs", "")]);
+        for binary in ["src/binary.rs", "tests/common/mod.rs"] {
+            std::fs::write(ctx.root.join(binary), [0xff, 0xfe, 0x00]).unwrap();
+        }
         let series = measure(&ctx).unwrap();
         assert_eq!(series.get(&format!("src/lib.rs#{CRATE_LEVEL}")), Some(1));
         assert_eq!(series.get(&format!("src/binary.rs#{CRATE_LEVEL}")), None);

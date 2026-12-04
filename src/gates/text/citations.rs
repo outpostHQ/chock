@@ -139,6 +139,21 @@ mod tests {
         absent(src, &|cited| tree.contains(&cited))
     }
 
+    /// A file counts each citation no path in the tree ends in; one that is not text is skipped.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn the_gate_counts_per_file_each_citation_no_path_in_the_tree_ends_in() {
+        use crate::testdir::{Held, rows};
+        let lib = "//! See `src/held.rs`, `docs/kept.md` and `docs/gone.md`.\n";
+        let held = ("src/held.rs", "//! See `docs/kept.md`.\n");
+        let tree = [("src/lib.rs", lib), held, ("deep/docs/kept.md", "")];
+        let ctx = Held::tree("citations-gate", &tree);
+        std::fs::write(ctx.root.join("src/binary.rs"), [0xff, 0xfe]).unwrap();
+        assert_eq!(rows(&measure(&ctx).unwrap()), [("src/lib.rs", 1)]);
+        let nowhere = crate::run::Ctx::at(Path::new("/nonexistent-chock-root"));
+        assert!(measure(&nowhere).is_err());
+    }
+
     #[test]
     fn a_comment_naming_a_file_the_repository_has_counts_nothing() {
         assert_eq!(

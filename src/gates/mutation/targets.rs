@@ -133,7 +133,12 @@ mod tests {
 
     #[test]
     fn metadata_that_does_not_say_what_cargo_builds_is_refused_rather_than_passed() {
-        let refused = all_written(r#"{"packages": []}"#, &set(&[]), &set(&[])).unwrap_err();
-        assert!(refused.contains("workspace_default_members"), "{refused}");
+        for (metadata, said) in [
+            (r#"{"packages": []}"#, "workspace_default_members"),
+            ("{", "JSON chock cannot read"),
+        ] {
+            let refused = all_written(metadata, &set(&[]), &set(&[])).unwrap_err();
+            assert!(refused.contains(said), "{metadata}: {refused}");
+        }
     }
 }

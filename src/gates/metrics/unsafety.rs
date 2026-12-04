@@ -128,7 +128,10 @@ mod tests {
 
     #[test]
     fn a_file_with_no_unsafe_in_it_counts_none() {
-        assert_eq!(count("fn f() -> u8 { 1 }\n"), 0);
+        assert_eq!(
+            count("trait T {}\nimpl T for S {}\nfn f() -> u8 { 1 }\n"),
+            0
+        );
     }
 
     #[test]

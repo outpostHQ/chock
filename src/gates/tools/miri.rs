@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::exec;
+use crate::project::workspace::Metadata;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
@@ -51,23 +52,27 @@ impl Part {
 
 fn checked(ctx: &Ctx) -> Result<Outcome, String> {
     let prepared = asked(ctx).and_then(|asked| limited(ctx, &asked).map(|made| (asked, made)));
-    // A run of the packages the project named takes only the features they can.
-    let named = ctx
-        .miri
-        .packages
-        .as_ref()
-        .is_some_and(|named| !named.is_empty());
-    let members = named
-        .then(|| crate::project::metadata(&ctx.root).ok())
-        .flatten();
-    let members = members.and_then(|text| serde_json::from_str(&text).ok());
+    let members = named_members(ctx);
     let nightly = crate::gates::cargo::toolchain::nightly(&ctx.root);
-    let run = |argv: &[String], idle| {
-        let argv: Vec<String> = argv.iter().map(|word| on(word, &nightly)).collect();
-        let argv = super::suite::for_named(&argv, members.as_ref());
-        interpret(ctx, &argv, idle)
-    };
+    let run =
+        |argv: &[String], idle| interpret(ctx, &argued(argv, &nightly, members.as_ref()), idle);
     prepared.and_then(|(asked, (_limit, args))| suite(ctx, &asked, &args, &run))
+}
+
+/// `argv` on the nightly the project pins, taking only the features of the members it named.
+fn argued(argv: &[String], nightly: &str, members: Option<&Metadata>) -> Vec<String> {
+    let argv: Vec<String> = argv.iter().map(|word| on(word, nightly)).collect();
+    super::suite::for_named(&argv, members)
+}
+
+/// The workspace's metadata where the project named the packages miri runs, which take only the
+/// features they can; `None` where it named none.
+fn named_members(ctx: &Ctx) -> Option<Metadata> {
+    let packages = ctx.miri.packages.as_ref();
+    let named = packages.is_some_and(|named| !named.is_empty());
+    let text = named.then(|| crate::project::metadata(&ctx.root).ok());
+    text.flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
 }
 
 /// The word, with `+nightly` as the nightly the project pins where it pins one.
@@ -428,7 +433,7 @@ fn miriflags(scope: &crate::project::config::Scope) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::testing::said;
+    use crate::gates::testing::{FIXTURE, said};
 
     #[test]
     fn a_target_reaches_the_interpreter_and_a_profile_is_refused() {
@@ -442,6 +447,7 @@ mod tests {
             ["--all-features", "--target", "x86_64-unknown-linux-gnu"]
         );
         ctx.build.extend(["--profile", "dist"].map(String::from));
+        ctx.miri.packages = Some(vec!["fixture".to_string()]);
         assert_eq!(
             asked(&ctx).unwrap_err(),
             "miri interprets its own build and cannot be told a cargo profile"
@@ -451,6 +457,27 @@ mod tests {
             "miri interprets its own build and cannot be told a cargo profile",
             "refused before the interpreter starts"
         );
+    }
+
+    /// Only a project that names its packages has the workspace read for their features.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn only_named_packages_have_the_workspace_read() {
+        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "")];
+        let dir = crate::testdir::tree("miri-members", &files);
+        let mut ctx = Ctx::at(&dir);
+        let fixture = Some(vec!["fixture".to_string()]);
+        for (packages, read) in [(None, false), (Some(Vec::new()), false), (fixture, true)] {
+            ctx.miri.packages = packages.clone();
+            assert_eq!(named_members(&ctx).is_some(), read, "{packages:?}");
+        }
+    }
+
+    #[test]
+    fn the_nightly_word_becomes_the_pinned_nightly_and_no_other_word_changes() {
+        let night = "+nightly-2026-11-17";
+        let argv = ["+nightly".to_string(), "miri".to_string()];
+        assert_eq!(argued(&argv, night, None), [night, "miri"]);
     }
 
     #[test]
@@ -619,14 +646,14 @@ mod tests {
         nextest: &exec::Output,
     ) -> (Result<Outcome, String>, Vec<Vec<String>>) {
         let group = group.ok_or(stopped(exec::Stage::Hung, "stopped"));
-        suite_as(list, &group, nextest)
+        suite_as(list, &group, &Ok(nextest))
     }
 
-    /// `suite_with`, where a group may also end as a run chock could not finish.
+    /// `suite_with`, where a group or nextest's run may also end as a run chock could not finish.
     fn suite_as(
         list: &exec::Output,
         group: &Result<&exec::Output, exec::ExecError>,
-        nextest: &exec::Output,
+        nextest: &Result<&exec::Output, exec::ExecError>,
     ) -> (Result<Outcome, String>, Vec<Vec<String>>) {
         let asked = std::sync::Mutex::new(Vec::new());
         let run = |argv: &[String], idle: Duration| {
@@ -636,7 +663,7 @@ mod tests {
             match (word(2), word(3)) {
                 ("nextest", "list") => Ok(list.clone()),
                 ("test", _) => group.clone().cloned(),
-                _ => Ok(nextest.clone()),
+                _ => nextest.clone().cloned(),
             }
         };
         let args = invocation(&crate::project::config::Scope::default(), &[]);
@@ -691,7 +718,7 @@ mod tests {
     #[test]
     fn a_group_chock_stopped_names_its_test_and_nextest_runs_only_the_rest() {
         let hung = stopped(exec::Stage::Hung, IN_B);
-        let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(hung), &said(0, "", ""));
+        let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(hung), &Ok(&said(0, "", "")));
         // The rest passed, and one test never ended.
         assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")]);
         assert_eq!(verbs(&asked), ["list", "-p", "run"]);
@@ -699,11 +726,24 @@ mod tests {
         assert_eq!(tail(&asked, 2), ["-E", rest]);
     }
 
+    /// nextest's run of a failed group that hangs, or that miri never ran, says why as a first run
+    /// would.
+    #[test]
+    fn a_rerun_that_hangs_or_never_runs_says_why() {
+        let crash = said(101, "", "error: internal compiler error: boom\n");
+        let hung = stopped(exec::Stage::Hung, "stopped");
+        for (rerun, why) in [(Err(hung), "terminate-after"), (Ok(&crash), "miri crashed")] {
+            let (outcome, _) = suite_as(&said(0, LISTED, ""), &Ok(&said(1, "", "")), &rerun);
+            let refused = outcome.unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
     #[test]
     fn a_group_stopped_in_its_only_test_names_it_and_nextest_never_starts() {
         let one = LISTED.replace("\"a\": {\"ignored\": false,", "\"a\": {\"ignored\": true,");
         let hung = stopped(exec::Stage::Hung, IN_B);
-        let (outcome, asked) = suite_as(&said(0, &one, ""), &Err(hung), &said(0, "", ""));
+        let (outcome, asked) = suite_as(&said(0, &one, ""), &Err(hung), &Ok(&said(0, "", "")));
         assert_eq!(failed(outcome), [format!("chock b: {STOPPED}")]);
         assert_eq!(verbs(&asked), ["list", "-p"]);
     }
@@ -711,7 +751,7 @@ mod tests {
     #[test]
     fn a_group_that_ended_some_other_way_runs_whole_under_nextest() {
         let lost = stopped(exec::Stage::Wait, IN_B);
-        let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(lost), &said(0, "", ""));
+        let (outcome, asked) = suite_as(&said(0, LISTED, ""), &Err(lost), &Ok(&said(0, "", "")));
         assert!(outcome.unwrap().passed, "nextest ran both, and both passed");
         let whole = "(binary_id(=chock) & (test(=a) | test(=b)))";
         assert_eq!(tail(&asked, 2), ["-E", whole]);

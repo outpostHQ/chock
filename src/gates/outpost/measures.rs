@@ -86,15 +86,14 @@ fn judged(
 #[cfg(test)]
 mod tests {
     use super::{counted, judged};
-    use crate::gates::outpost::checked_from;
+    use crate::gates::outpost::{checked_from, checked_with};
     use crate::run::baseline::{Keys, Series};
 
     #[test]
     fn a_measure_at_zero_holds_a_row_like_any_other() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "dead_items", "verdict": "passed", "measured": 0},
-              {"measure": "sparse", "verdict": "passed", "measured": 122}]}"#,
+        let check = checked_with(
+            r#"{"measure": "dead_items", "verdict": "passed", "measured": 0},
+              {"measure": "sparse", "verdict": "passed", "measured": 122}"#,
         );
         let (series, withheld) = counted(&check).unwrap();
         assert_eq!(series.get("dead_items"), Some(0));
@@ -157,25 +156,26 @@ mod tests {
             ["sparse"]
         );
         assert_eq!(now.stopped_measuring(&held), Vec::<String>::new());
+        // A withheld row the record lacks stays out, rather than reading as zero.
+        let only = Series([("sparse".to_string(), 6)].into());
+        let judged = judged_withheld(Some(&only)).unwrap();
+        assert_eq!(judged.get("commit_message_faults"), None);
     }
 
     #[test]
     fn the_gate_counts_the_check_the_run_already_holds() {
         let ctx = crate::run::Ctx::at(std::path::Path::new("/nowhere"));
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [{"measure": "sparse", "verdict": "passed", "measured": 9}]}"#,
-        );
+        let check = checked_with(r#"{"measure": "sparse", "verdict": "passed", "measured": 9}"#);
         assert!(ctx.checked.set(Ok(check)).is_ok());
         assert_eq!(super::measure(&ctx).unwrap().get("sparse"), Some(9));
     }
 
     #[test]
     fn rows_after_a_withheld_row_are_still_counted() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "commit_message_faults", "verdict": "cannot_run",
+        let check = checked_with(
+            r#"{"measure": "commit_message_faults", "verdict": "cannot_run",
                "cannot_run_reason": "no remote named `origin`"},
-              {"measure": "sparse", "verdict": "passed", "measured": 9}]}"#,
+              {"measure": "sparse", "verdict": "passed", "measured": 9}"#,
         );
         let (ran, withheld) = counted(&check).unwrap();
         assert_eq!(ran.get("sparse"), Some(9));
@@ -191,9 +191,7 @@ mod tests {
 
     #[test]
     fn a_passing_measure_with_no_number_is_a_gate_that_could_not_measure() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [{"measure": "sparse", "verdict": "passed"}]}"#,
-        );
+        let check = checked_with(r#"{"measure": "sparse", "verdict": "passed"}"#);
         let why = counted(&check).unwrap_err();
         assert!(why.contains("sparse"), "{why}");
         assert!(why.contains("no number"), "{why}");

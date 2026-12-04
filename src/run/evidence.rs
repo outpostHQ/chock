@@ -86,6 +86,10 @@ mod tests {
         assert_eq!(Tree::of(&root), Tree::Recording);
         // A recorder that cannot start is told on stderr, and the run goes on.
         assert!(!recorded("chock-no-such-recorder", &root, "chock run", 0));
+        assert!(
+            recorded("true", &root, "chock run", 0),
+            "a recorder that took it"
+        );
     }
 
     #[test]

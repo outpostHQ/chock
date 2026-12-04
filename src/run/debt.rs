@@ -167,6 +167,11 @@ mod tests {
         assert!(render_json(&owed).starts_with(
             r#"{"debt":[{"gate":"slop","unit":"over-long comment block(s)","total":9"#
         ));
+        let unfixed: Vec<Debt> = owed
+            .into_iter()
+            .map(|debt| Debt { fix: None, ..debt })
+            .collect();
+        assert!(!render(&unfixed).contains("fix:"), "no advice, no fix");
     }
 
     #[test]

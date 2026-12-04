@@ -415,15 +415,14 @@ fn attach(nodes: &mut Vec<Node>, types: &[usize], block: &ItemImpl) {
     };
     let mut uses = Names::default();
     uses.visit_item_impl(block);
-    let Some(node) = nodes.get_mut(index) else {
-        return;
-    };
-    node.uses.extend(uses.0);
-    node.spans.push(span_of(block));
-    if block.trait_.is_none() {
-        node.names
-            .extend(block.items.iter().filter_map(impl_method));
-    }
+    nodes.get_mut(index).into_iter().for_each(|node| {
+        node.uses.extend(std::mem::take(&mut uses.0));
+        node.spans.push(span_of(block));
+        if block.trait_.is_none() {
+            node.names
+                .extend(block.items.iter().filter_map(impl_method));
+        }
+    });
 }
 
 fn self_name(ty: &Type) -> Option<String> {
@@ -520,10 +519,10 @@ fn targets(node: &Node, index: usize, named: &HashMap<&str, Vec<usize>>) -> Vec<
 /// it calls in the file.
 fn reach_all(edges: &mut [Vec<usize>], root: usize) {
     let reached: HashSet<usize> = postorder(edges, root).into_iter().collect();
-    let missed = (0..edges.len()).filter(|node| !reached.contains(node));
-    if let Some(outside) = edges.get_mut(root) {
-        outside.extend(missed);
-    }
+    let missed: Vec<usize> = (0..edges.len())
+        .filter(|node| !reached.contains(node))
+        .collect();
+    (edges.get_mut(root).into_iter()).for_each(|outside| outside.extend(&missed));
 }
 
 fn postorder(edges: &[Vec<usize>], root: usize) -> Vec<usize> {
@@ -866,6 +865,10 @@ mod tests {
         assert_eq!(postorder(&[vec![1], vec![0]], 0), [1, 0]);
         let diamond = [vec![1, 2], vec![3], vec![3], vec![]];
         assert_eq!(postorder(&diamond, 0), [3, 1, 2, 0]);
+        // A node the root cannot reach becomes an edge of the root, and no node past the last.
+        let mut cut = [vec![1], vec![], vec![1]];
+        reach_all(&mut cut, 0);
+        assert_eq!(cut, [vec![1, 2], vec![], vec![1]]);
     }
 
     #[test]

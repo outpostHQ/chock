@@ -581,7 +581,7 @@ pub fn unpushed(root: &Path, held: Option<Kind>) -> Result<Vec<(String, String)>
         held,
         NO_REPOSITORY,
         || git_unpushed(root),
-        || outpost_unpushed(root),
+        || outpost_unpushed(root, remote_tip(root)),
     )
 }
 
@@ -659,7 +659,8 @@ pub fn changed(root: &Path, held: Option<Kind>, host: Host) -> Result<Vec<String
         Host::Ci => git_committed(root),
         Host::Local => git_local(root),
     };
-    by_holder(held, NO_REPOSITORY, git, || outpost_changed(root))
+    let outpost = || outpost_changed(root, || remote_tip(root));
+    by_holder(held, NO_REPOSITORY, git, outpost)
 }
 
 /// The files the repository holds that differ from its last commit, relative to the root: edited,
@@ -789,10 +790,10 @@ fn read_changed(out: &exec::Output) -> Result<Vec<String>, String> {
     enumerated(nul_paths(&answered(out, why)?.stdout))
 }
 
-/// The working tree against HEAD, and HEAD against the remote's tip where a remote is set.
-fn outpost_changed(root: &Path) -> Result<Vec<String>, String> {
+/// The working tree against HEAD, and HEAD against the remote's `tip` where a remote is set.
+fn outpost_changed(root: &Path, tip: impl FnOnce() -> Tip) -> Result<Vec<String>, String> {
     let mut found = outpost_diff(root, None)?;
-    if let Some(tip) = remote_tip(root)? {
+    if let Some(tip) = tip()? {
         found.extend(outpost_diff(root, Some(&tip))?);
     }
     Ok(found)
@@ -824,9 +825,9 @@ fn split_git_log(log: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Outpost's unpushed commits, without agent turns, which Outpost wrote and nobody can rewrite.
-fn outpost_unpushed(root: &Path) -> Result<Vec<(String, String)>, String> {
-    let Some(tip) = remote_tip(root)? else {
+/// Outpost's commits since `tip`, without agent turns, which Outpost wrote and nobody can rewrite.
+fn outpost_unpushed(root: &Path, tip: Tip) -> Result<Vec<(String, String)>, String> {
+    let Some(tip) = tip? else {
         return Ok(Vec::new());
     };
     let depth = HISTORY.to_string();
@@ -852,8 +853,11 @@ fn read_outpost_log(
 /// How far back to look for the remote's tip; past it, `since` is an error rather than a prefix.
 const HISTORY: usize = 200;
 
+/// The commit the remote's branch is at, or `None` when no remote is configured.
+type Tip = Result<Option<String>, String>;
+
 /// The tip of the same-named remote branch, or `None` when no remote is configured.
-fn remote_tip(root: &Path) -> Result<Option<String>, String> {
+fn remote_tip(root: &Path) -> Tip {
     let current = exec::tool(root, "outpost", &["branch", "--show-current"])?;
     let listed = exec::tool(root, "outpost", &["branch", "-r", REMOTE, "--json"])?;
     read_remote_tip(&current, &listed)
@@ -866,10 +870,7 @@ const NO_REMOTE: &str = "No remote named";
 
 /// `None` when no remote is configured. Any other failure is an error, since chock then cannot
 /// tell what is published.
-fn read_remote_tip(
-    current: &exec::Output,
-    listed: &exec::Output,
-) -> Result<Option<String>, String> {
+fn read_remote_tip(current: &exec::Output, listed: &exec::Output) -> Tip {
     let current = answered(current, "outpost could not name the current branch")?;
     if !listed.success() {
         if listed.stderr.contains(NO_REMOTE) {
@@ -1120,6 +1121,18 @@ mod tests {
             None,
             "the hooks directory was taken over"
         );
+        let declared = git_hook_declarations(&root).ok();
+        let hook = pre_commit(".chock/hooks/pre-commit");
+        assert_eq!(declared, runs_declared_hooks(&root).then(|| vec![hook]));
+    }
+
+    /// chock's pre-commit hook as git config declares it, running `command`.
+    fn pre_commit(command: &str) -> GitHook {
+        GitHook {
+            name: "chock-pre-commit".to_string(),
+            events: vec!["pre-commit".to_string()],
+            command: Some(command.to_string()),
+        }
     }
 
     #[test]
@@ -1510,6 +1523,9 @@ mod tests {
         outpost_commit(&root, "", "first");
         let first = tips(&root).unwrap();
         assert!(first.ends_with(" none"), "{first}");
+        let log = exec::run("outpost", &["log", "--json", "-n", "1"], &root).unwrap();
+        let mut log: Vec<Commit> = serde_json::from_str(&log.stdout).unwrap();
+        let base = log.pop().unwrap().id;
         put(&root, &[("a.rs", "fn f() {}\n")]);
         assert_eq!(
             changed(&root, Some(Kind::Outpost), Host::Local).unwrap(),
@@ -1518,6 +1534,12 @@ mod tests {
         outpost_commit(&root, "fn f() {}\n", "second");
         let second = tips(&root).unwrap();
         assert_ne!(second, first, "a new outpost commit moves its own head");
+        // No remote can be made here, so the first commit stands in for the remote's tip.
+        let tip = || Ok(Some(base.clone()));
+        assert_eq!(outpost_changed(&root, tip).unwrap(), ["a.rs"]);
+        let unpushed = outpost_unpushed(&root, tip()).unwrap();
+        let said: Vec<String> = unpushed.into_iter().map(|(_, said)| said).collect();
+        assert_eq!(said, ["second"]);
     }
 
     #[test]
@@ -1873,11 +1895,7 @@ mod tests {
 
     #[test]
     fn declarations_require_version_support_but_empty_lists_do_not_query_it() {
-        let hook = GitHook {
-            name: "chock-pre-commit".into(),
-            events: vec!["pre-commit".into()],
-            command: Some("chock hook pre-commit".into()),
-        };
+        let hook = pre_commit("chock hook pre-commit");
         assert_eq!(
             confirm_declared_hooks(Vec::new(), || Err("must not query".into())),
             Ok(Vec::new())
@@ -1910,11 +1928,7 @@ mod tests {
         );
         assert_eq!(
             read_git_hook_declarations(&out).unwrap(),
-            vec![GitHook {
-                name: "chock-pre-commit".to_string(),
-                events: vec!["pre-commit".to_string()],
-                command: Some("chock hook pre-commit".to_string()),
-            }]
+            vec![pre_commit("chock hook pre-commit")]
         );
         let out = said("hook.chock-pre-push.command\nfirst\nsecond\0");
         assert_eq!(
@@ -2065,13 +2079,15 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_that_could_not_be_reached_is_refused_rather_than_read_as_no_remote() {
+    fn a_remote_that_could_not_be_reached_or_read_is_refused_rather_than_read_as_no_remote() {
         let err = read_remote_tip(
             &said("main"),
             &refused("Network error: error sending request"),
         )
         .unwrap_err();
         assert!(err.contains("could not reach the remote"), "{err}");
+        let err = read_remote_tip(&said("main"), &said("{")).unwrap_err();
+        assert!(err.contains("printed branches chock cannot read"), "{err}");
     }
 
     /// Commits as a log reader answers them: each id with its message.
@@ -2158,9 +2174,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tip_beyond_the_history_read_is_refused_rather_than_reported_as_a_prefix() {
+    fn a_tip_beyond_the_history_read_or_a_log_that_does_not_parse_is_refused() {
         let all = log(&[("ccc", &["bbb"], "third"), ("bbb", &["aaa"], "second")]);
         assert!(since(&all, "[]", "zzz").is_err());
+        let unread = "outpost printed a log chock cannot read";
+        assert!(since("{", "[]", "zzz").unwrap_err().starts_with(unread));
+        assert!(since(&all, "{", "zzz").unwrap_err().starts_with(unread));
     }
 
     #[test]

@@ -292,11 +292,8 @@ fn only_trivia(text: &str) -> bool {
                 .trim_start();
             continue;
         }
-        let Some(tail) = rest.strip_prefix("/*") else {
+        let Some(after) = rest.strip_prefix("/*").and_then(past_block) else {
             return rest.is_empty();
-        };
-        let Some(after) = past_block(tail) else {
-            return false;
         };
         rest = after.trim_start();
     }
@@ -452,9 +449,7 @@ fn line_of(at: LineColumn) -> u32 {
 
 /// A span's byte offset. The column counts characters, not bytes, so its line is walked.
 fn offset(src: &str, starts: &[usize], at: LineColumn) -> usize {
-    let Some(&from) = starts.get(at.line.saturating_sub(1)) else {
-        return src.len();
-    };
+    let from = (starts.get(at.line.saturating_sub(1)).copied()).unwrap_or(src.len());
     let to = starts.get(at.line).copied().unwrap_or(src.len());
     let line = src.get(from..to).unwrap_or_default();
     let within = line.char_indices().nth(at.column);

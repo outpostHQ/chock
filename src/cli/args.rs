@@ -778,7 +778,7 @@ mod tests {
             parse(&["doctor", "--global"]),
             usage("doctor takes no argument `--global`")
         );
-        let survey = json_only("survey", &["--json"], |json| Command::Survey { json });
+        let survey = parse(&["survey", "--json"]);
         assert_eq!(survey, Command::Survey { json: Format::Json });
     }
 
@@ -790,6 +790,8 @@ mod tests {
             usage("unknown command `doctr`; did you mean `chock doctor`?")
         );
         assert_eq!(parse(&["deploy"]), usage("unknown command `deploy`"));
+        let one = usage("message takes exactly one file");
+        assert_eq!(parse(&["message", "a", "b"]), one);
     }
 
     #[test]

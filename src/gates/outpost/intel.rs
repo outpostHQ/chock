@@ -95,8 +95,8 @@ fn hazards(ctx: &Ctx) -> Result<Series, String> {
 /// Its own `outpost measure dead` call: the shared check's `dead_items` is a different analysis
 /// and does not set apart the entities whose callers the graph cannot know.
 fn unreferenced(ctx: &Ctx) -> Result<Series, String> {
-    let out = super::spawn(&ctx.root, &["measure", "dead", "--json"])?;
-    read_unreferenced(&out, ctx)
+    let dead = ["measure", "dead", "--json"];
+    read_unreferenced(&super::spawn(&ctx.root, &dead)?, ctx)
 }
 
 /// One row per lens, with the sites of any lens counted past its record.
@@ -333,6 +333,7 @@ fn keyed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::outpost::{checked_from, checked_with};
     use crate::gates::testing::assert_rendered;
     use crate::run::baseline::Keep;
     use crate::testdir::Held;
@@ -542,10 +543,6 @@ mod tests {
         Ctx::at(nowhere())
     }
 
-    fn checked_from(json: &str) -> super::super::Check {
-        super::super::checked(&said(json)).unwrap()
-    }
-
     #[test]
     fn a_region_outpost_read_around_is_no_part_of_the_hazard_count() {
         let check = checked_from(
@@ -579,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_tree_with_no_unread_region_reports_nothing() {
-        let check = checked_from(r#"{"contract": 1, "measures": []}"#);
+        let check = checked_with("");
         let outcome = gaps(&check);
         assert!(outcome.passed);
         assert_eq!(outcome.findings, Vec::new());
@@ -587,10 +584,9 @@ mod tests {
 
     #[test]
     fn a_lens_that_could_not_run_refuses_rather_than_counting_zero() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_interpolated_command", "verdict": "cannot_run",
-               "cannot_run_reason": "the grammar could not open the tree", "findings": []}]}"#,
+        let check = checked_with(
+            r#"{"measure": "hazard_interpolated_command", "verdict": "cannot_run",
+               "cannot_run_reason": "the grammar could not open the tree", "findings": []}"#,
         );
         assert_eq!(
             read_hazards(&check).unwrap_err(),
@@ -602,12 +598,11 @@ mod tests {
 
     #[test]
     fn the_roster_carries_a_row_for_every_lens_including_the_quiet_ones() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_half_an_inverse", "verdict": "passed", "findings": []},
+        let check = checked_with(
+            r#"{"measure": "hazard_half_an_inverse", "verdict": "passed", "findings": []},
               {"measure": "hazard_flag_never_read", "verdict": "passed",
                "findings": [{"file": "a.rs"}, {"file": "b.rs"}]},
-              {"measure": "duplicate_groups", "verdict": "passed", "findings": [{"file": "c.rs"}]}]}"#,
+              {"measure": "duplicate_groups", "verdict": "passed", "findings": [{"file": "c.rs"}]}"#,
         );
         let series = read_lenses(&check).unwrap();
         assert_eq!(series.get("hazard_half_an_inverse"), Some(0));
@@ -618,12 +613,11 @@ mod tests {
 
     #[test]
     fn a_note_is_advice_and_no_part_of_a_lens_count() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_expensive_call_in_loop", "verdict": "passed", "findings": [
+        let check = checked_with(
+            r#"{"measure": "hazard_expensive_call_in_loop", "verdict": "passed", "findings": [
                 {"file": "src/a.rs", "severity": "warn"},
                 {"file": "src/a.rs", "severity": "note"},
-                {"file": "src/b.rs"}]}]}"#,
+                {"file": "src/b.rs"}]}"#,
         );
         let series = read_lenses(&check).unwrap();
         assert_eq!(series.get("hazard_expensive_call_in_loop"), Some(2));
@@ -633,11 +627,10 @@ mod tests {
     #[test]
     fn a_lens_past_its_record_names_where_its_findings_sit() {
         let ctx = Ctx::at(std::path::Path::new("/nowhere"));
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_expensive_call_in_loop", "verdict": "passed", "findings": [
+        let check = checked_with(
+            r#"{"measure": "hazard_expensive_call_in_loop", "verdict": "passed", "findings": [
                 {"file": "src/a.rs", "line": 4, "message": "sync_all per item", "severity": "warn"},
-                {"file": "src/a.rs", "line": 9, "severity": "note"}]}]}"#,
+                {"file": "src/a.rs", "line": 9, "severity": "note"}]}"#,
         );
         assert!(ctx.checked.set(Ok(check)).is_ok());
         let measured = lenses(&ctx).unwrap();
@@ -653,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_response_with_no_lens_in_it_is_a_gate_that_could_not_run() {
-        let check = checked_from(r#"{"contract": 1, "measures": []}"#);
+        let check = checked_with("");
         assert_eq!(
             read_lenses(&check).unwrap_err(),
             "outpost read no files, so no lens ran"
@@ -670,10 +663,9 @@ mod tests {
 
     #[test]
     fn a_hazard_is_counted_against_the_file_that_holds_it() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_half_an_inverse", "verdict": "passed", "findings": [
-                {"file": "src/a.rs", "item": "f"}, {"file": "src/b.rs", "item": "g"}]}]}"#,
+        let check = checked_with(
+            r#"{"measure": "hazard_half_an_inverse", "verdict": "passed", "findings": [
+                {"file": "src/a.rs", "item": "f"}, {"file": "src/b.rs", "item": "g"}]}"#,
         );
         let found = read_hazards(&check).unwrap();
         assert_eq!(found.get("src/a.rs#hazard_half_an_inverse"), Some(1));
@@ -682,13 +674,12 @@ mod tests {
 
     #[test]
     fn an_advisory_hazard_is_not_debt_and_one_without_a_severity_still_is() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_shell_splice", "verdict": "passed", "findings": [
+        let check = checked_with(
+            r#"{"measure": "hazard_shell_splice", "verdict": "passed", "findings": [
                 {"file": "tests/a.rs", "item": "f", "severity": "note"},
                 {"file": "src/a.rs", "item": "g", "severity": "deny"},
                 {"file": "src/a.rs", "item": "h", "severity": "warn"},
-                {"file": "src/b.rs", "item": "k"}]}]}"#,
+                {"file": "src/b.rs", "item": "k"}]}"#,
         );
         let series = read_hazards(&check).unwrap();
         assert_eq!(series.get("tests/a.rs#hazard_shell_splice"), None);
@@ -698,10 +689,9 @@ mod tests {
 
     #[test]
     fn two_hazards_of_one_lens_in_one_file_are_counted_twice() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_flag_never_read", "verdict": "passed", "findings": [
-                {"file": "src/a.rs", "item": "f"}, {"file": "src/a.rs", "item": "g"}]}]}"#,
+        let check = checked_with(
+            r#"{"measure": "hazard_flag_never_read", "verdict": "passed", "findings": [
+                {"file": "src/a.rs", "item": "f"}, {"file": "src/a.rs", "item": "g"}]}"#,
         );
         assert_eq!(
             read_hazards(&check)
@@ -715,12 +705,11 @@ mod tests {
     /// `lenses`, and every other lens counts as before. Mutant: drop the exclusion in `counted`.
     #[test]
     fn a_long_comment_block_counts_in_neither_gate_since_slop_owns_comment_length() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_long_comment_block", "verdict": "passed",
+        let check = checked_with(
+            r#"{"measure": "hazard_long_comment_block", "verdict": "passed",
                "findings": [{"file": "src/a.rs", "item": "f"}]},
               {"measure": "hazard_flag_never_read", "verdict": "passed",
-               "findings": [{"file": "src/a.rs", "item": "g"}]}]}"#,
+               "findings": [{"file": "src/a.rs", "item": "g"}]}"#,
         );
         let mut hazards = Series::new();
         hazards.set("src/a.rs#hazard_flag_never_read", 1);
@@ -743,12 +732,11 @@ mod tests {
             Series(rows.iter().map(|(k, n)| ((*k).to_string(), *n)).collect()),
         );
         let ctx = Ctx::for_root(std::path::PathBuf::from("/nowhere"), held.clone());
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_long_comment_block", "verdict": "passed",
+        let check = checked_with(
+            r#"{"measure": "hazard_long_comment_block", "verdict": "passed",
                "findings": [{"file": "src/a.rs", "item": "f"}]},
               {"measure": "hazard_flag_never_read", "verdict": "passed",
-               "findings": [{"file": "src/a.rs", "item": "g"}]}]}"#,
+               "findings": [{"file": "src/a.rs", "item": "g"}]}"#,
         );
         assert!(ctx.checked.set(Ok(check)).is_ok());
         let report = crate::run::run_one(&gate, &ctx);
@@ -804,9 +792,8 @@ mod tests {
 
     #[test]
     fn a_lens_that_found_nothing_contributes_no_key_to_the_hazards() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "hazard_half_an_inverse", "verdict": "passed", "findings": []}]}"#,
+        let check = checked_with(
+            r#"{"measure": "hazard_half_an_inverse", "verdict": "passed", "findings": []}"#,
         );
         assert_eq!(read_hazards(&check).unwrap(), Series::new());
     }

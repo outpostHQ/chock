@@ -117,10 +117,11 @@ impl<'ast> Visit<'ast> for Paths {
     }
 
     fn visit_path(&mut self, node: &'ast syn::Path) {
-        if let Some(first) = node.segments.first() {
-            let line = line_of(first.ident.span());
-            self.seen.push((self.aliases.full(node), line));
-        }
+        let line = node
+            .segments
+            .first()
+            .map_or(0, |first| line_of(first.ident.span()));
+        self.seen.push((self.aliases.full(node), line));
         syn::visit::visit_path(self, node);
     }
 }

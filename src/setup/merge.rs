@@ -56,7 +56,7 @@ impl Layout {
 }
 
 /// `table.key`, or the key alone in the root table.
-fn joined(table: &str, key: &str) -> String {
+pub(crate) fn joined(table: &str, key: &str) -> String {
     if table.is_empty() {
         key.to_string()
     } else {
@@ -105,12 +105,11 @@ fn layout(text: &str) -> Layout {
     let mut depth = 0;
     for ((start, end), line) in (0..).zip(1..).zip(text.lines()) {
         let code = line.trim();
-        if depth > 0 {
+        // Only a key opens a list, so an open one always has a key to take the line.
+        if let Some(open) = table.keys.last_mut().filter(|_| depth > 0) {
             depth = i32::saturating_add(depth, nesting(code));
             table.end = end;
-            if let Some(open) = table.keys.last_mut() {
-                open.to = end;
-            }
+            open.to = end;
         } else if code.is_empty() {
             lead = None;
         } else if code.starts_with('#') {
@@ -289,6 +288,13 @@ mod tests {
         let (text, added) = merged("[a]\nb = 1\n", "top = 1\n[a]\nb = 2\n");
         assert_eq!(added, ["top"]);
         assert_eq!(text, "top = 1\n[a]\nb = 1\n");
+    }
+
+    /// A line inside a multi-line string sets no key, and the key after it is still read.
+    #[test]
+    fn a_line_that_sets_no_key_is_passed_over() {
+        let held = layout("[a]\nb = \"\"\"\nmore\n\"\"\"\nc = 1\n");
+        assert!(held.sets("a", "b") && held.sets("a", "c"));
     }
 
     #[test]

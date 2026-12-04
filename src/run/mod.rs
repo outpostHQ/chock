@@ -1192,14 +1192,12 @@ mod tests {
     }
 
     fn gate_of(kind: Kind) -> Gate {
-        Gate {
-            name: "probe",
-            about: "a gate that exists only in this test",
-            group: Group::Quality,
-            builds: false,
-            reads: None,
+        Gate::new(
+            "probe",
+            Group::Quality,
             kind,
-        }
+            "a gate that exists only in this test",
+        )
     }
 
     fn two_items(_ctx: &Ctx) -> Result<Series, String> {
@@ -1313,25 +1311,23 @@ mod tests {
         Err("the tool printed nothing chock could read".to_string())
     }
 
-    /// A survey still tells a gate that measured from one that could not.
+    /// A survey still tells a gate that measured from one that could not, and reports what each
+    /// gate it ran answered.
     #[test]
     fn a_survey_reports_what_a_gate_measured_without_a_baseline_to_compare() {
         // Named for another gate, so `probe` has no record to be compared against.
         let ctx = ctx_with("someone-else", &[]);
         assert!(!ctx.baseline.has("probe"), "the point is there is none");
-
         let report = survey_one(&ratchet_gate(), &ctx);
-        assert_eq!(report.verdict, Verdict::Pass);
-        assert_eq!(report.measured, Some(15));
-        assert_eq!(report.unit.as_deref(), Some("lines"));
-
-        assert!(
-            why_not(survey_one(
-                &ratchet_of(measured_nothing, Keys::Items, "lines"),
-                &ctx
-            ))
-            .contains("nothing chock could read")
-        );
+        let measured = (report.verdict, report.measured, report.unit.as_deref());
+        assert_eq!(measured, (Verdict::Pass, Some(15), Some("lines")));
+        let nothing = ratchet_of(measured_nothing, Keys::Items, "lines");
+        assert!(why_not(survey_one(&nothing, &ctx)).contains("nothing chock could read"));
+        let gate = declaring(agreeable);
+        assert_eq!(gate.kind.ratcheted(), None);
+        let surveyed = survey_all(&[&gate], &ctx, "0.1.0");
+        let verdicts: Vec<Verdict> = surveyed.gates.iter().map(|report| report.verdict).collect();
+        assert_eq!(verdicts, [Verdict::Pass]);
     }
 
     #[test]
@@ -1715,10 +1711,7 @@ mod tests {
     fn a_verdict_that_took_a_first_record_is_not_recalled() {
         let dir = crate::testdir::tree("run-first-record", &[("a.rs", "fn a() {}\n")]);
         let ctx = Ctx::at(&dir);
-        let gate = Gate {
-            reads: Some(crate::run::verdicts::Reads::tree_and(&[])),
-            ..ratchet_gate()
-        };
+        let gate = ratchet_gate().reading(crate::run::verdicts::Reads::tree(""));
         assert!(
             keyed(&gate, &ctx).is_some(),
             "the gate has a key to keep under"
@@ -1788,10 +1781,7 @@ mod tests {
     }
 
     fn declaring(check: Check) -> Gate {
-        Gate {
-            reads: Some(crate::run::verdicts::Reads::tree_and(&[])),
-            ..gate_of(Kind::Binary(check))
-        }
+        gate_of(Kind::Binary(check)).reading(crate::run::verdicts::Reads::tree(""))
     }
 
     /// CI fails a gain that a local run writes, so the two keep their verdicts apart.
@@ -2355,39 +2345,31 @@ mod tests {
         );
     }
 
+    /// An outcome keeps its pass, its failure or its lack of a measure, and one that counted
+    /// shows both numbers on a pass and on a trip.
     #[test]
     fn direct_outcome_classification_preserves_pass_failure_and_unmeasured_results() {
         let gate = ratchet_gate();
         let finding = Finding::at("src/lib.rs", "broken");
         assert!(Inspection::default().outcome().passed);
-        assert!(
-            !Inspection {
-                debt: vec![finding.clone()],
-                blockers: Vec::new()
-            }
-            .outcome()
-            .passed
-        );
-        let passed = outcome_report(&gate, Ok(Outcome::passed()));
-        assert_eq!(passed.verdict, Verdict::Pass);
-        let silent = outcome_report(&gate, Ok(Outcome::failed(Vec::new())));
-        assert_eq!(silent.verdict, Verdict::CannotRun);
-        let failed = outcome_report(&gate, Ok(Outcome::failed(vec![finding.clone()])));
-        assert_eq!(failed.verdict, Verdict::Tripped);
-        assert_eq!(failed.findings, vec![finding]);
-    }
-
-    #[test]
-    fn a_gate_that_counted_shows_both_numbers_on_a_pass_and_on_a_trip() {
-        let gate = ratchet_gate();
-        let numbers = |outcome: Outcome| {
-            let report = outcome_report(&gate, Ok(outcome.counting(3, 2, "function(s)")));
-            (report.measured, report.baseline, report.unit)
+        let debt = Inspection {
+            debt: vec![finding.clone()],
+            blockers: Vec::new(),
         };
+        assert!(!debt.outcome().passed);
+        let judged = |outcome| outcome_report(&gate, Ok(outcome));
+        let tripped = || Outcome::failed(vec![finding.clone()]);
+        let outcomes = [Outcome::passed(), Outcome::failed(Vec::new()), tripped()];
+        let verdicts = outcomes.map(|outcome| judged(outcome).verdict);
+        let want = [Verdict::Pass, Verdict::CannotRun, Verdict::Tripped];
+        assert_eq!(verdicts, want);
+        assert_eq!(judged(tripped()).findings, std::slice::from_ref(&finding));
         let both = (Some(3), Some(2), Some("function(s)".to_string()));
-        assert_eq!(numbers(Outcome::passed()), both);
-        let tripped = Outcome::failed(vec![Finding::at("src/lib.rs", "broken")]);
-        assert_eq!(numbers(tripped), both);
+        for outcome in [Outcome::passed(), tripped()] {
+            let report = judged(outcome.counting(3, 2, "function(s)"));
+            let numbers = (report.measured, report.baseline, report.unit);
+            assert_eq!(numbers, both, "{:?}", report.verdict);
+        }
     }
 
     #[test]
@@ -2569,10 +2551,7 @@ mod tests {
 
     /// The same gate, one that compiles.
     fn building(name: &'static str, check: Check) -> Gate {
-        Gate {
-            builds: true,
-            ..binary(name, check)
-        }
+        binary(name, check).building()
     }
 
     fn with_jobs(jobs: usize) -> Ctx {
@@ -2693,33 +2672,24 @@ mod tests {
         );
     }
 
+    /// A binary gate passes and fails on its tool's own verdict. A failure with nothing to point
+    /// at, the shape a parser fails into when its tool changes format, could not run.
     #[test]
     fn a_binary_gate_passes_and_fails_on_its_tools_own_verdict() {
         fn bad(_ctx: &Ctx) -> Result<Outcome, String> {
             Ok(Outcome::failed(vec![Finding::at("src/a.rs", "boom")]))
         }
-        let ctx = ctx_with("probe", &[]);
-        assert_eq!(
-            run_one(&gate_of(Kind::Binary(agreeable)), &ctx).verdict,
-            Verdict::Pass
-        );
-        let failed = run_one(&gate_of(Kind::Binary(bad)), &ctx);
-        assert_eq!(failed.verdict, Verdict::Tripped);
-        assert_eq!(failed.findings.first().unwrap().render(), "src/a.rs: boom");
-    }
-
-    /// The shape every tool-output parser fails into when its tool changes format: a non-zero
-    /// exit with nothing readable behind it.
-    #[test]
-    fn a_failure_with_nothing_to_point_at_is_a_gate_that_could_not_run() {
-        fn bad(_ctx: &Ctx) -> Result<Outcome, String> {
+        fn blank(_ctx: &Ctx) -> Result<Outcome, String> {
             Ok(Outcome::failed(Vec::new()))
         }
-        let report = run_one(&gate_of(Kind::Binary(bad)), &ctx_with("probe", &[]));
-        assert_eq!(
-            refusal(&report),
-            Some(format!("{SAID_NOTHING}, so there is nothing here to act on").as_str())
-        );
+        let ctx = ctx_with("probe", &[]);
+        let ran = |check: Check| run_one(&gate_of(Kind::Binary(check)), &ctx);
+        assert_eq!(ran(agreeable).verdict, Verdict::Pass);
+        let failed = ran(bad);
+        assert_eq!(failed.verdict, Verdict::Tripped);
+        assert_eq!(failed.findings.first().unwrap().render(), "src/a.rs: boom");
+        let nothing = format!("{SAID_NOTHING}, so there is nothing here to act on");
+        assert_eq!(refusal(&ran(blank)), Some(nothing.as_str()));
     }
 
     #[test]
@@ -2804,28 +2774,29 @@ mod tests {
         assert!(measure(&gate, &ctx_with("probe", &[])).is_err());
     }
 
+    /// A key splits at `#` into its file and item; a key with no file is the item, and a bare path
+    /// is the file.
     #[test]
-    fn a_key_naming_a_function_inside_a_file_splits_into_both() {
-        let finding = finding_for(&Change::grew("src/a.rs#parse", 3, 9), "cognitive");
-        assert_eq!(finding.file, "src/a.rs");
-        assert_eq!(finding.item.as_deref(), Some("parse"));
-        assert_eq!(finding.baseline, Some(3));
-        assert_eq!(finding.measured, Some(9));
-    }
-
-    #[test]
-    fn a_key_that_names_no_file_is_carried_as_the_item() {
-        let finding = finding_for(&Change::grew("clippy::redundant_clone", 1, 4), "findings");
-        assert_eq!(finding.file, "");
-        assert_eq!(finding.item.as_deref(), Some("clippy::redundant_clone"));
-    }
-
-    #[test]
-    fn a_key_that_is_a_bare_path_is_carried_as_the_file() {
-        for key in ["src/a.rs", "docs/design.md", "a.rs"] {
-            let finding = finding_for(&Change::grew(key, 1, 2), "line(s)");
-            assert_eq!(finding.file, key, "{key}");
-            assert_eq!(finding.item, None, "{key}");
+    fn a_key_is_carried_as_its_file_and_its_item() {
+        for (key, file, item) in [
+            ("src/a.rs#parse", "src/a.rs", Some("parse")),
+            (
+                "clippy::redundant_clone",
+                "",
+                Some("clippy::redundant_clone"),
+            ),
+            ("src/a.rs", "src/a.rs", None),
+            ("docs/design.md", "docs/design.md", None),
+            ("a.rs", "a.rs", None),
+        ] {
+            let finding = finding_for(&Change::grew(key, 3, 9), "line(s)");
+            let carried = (finding.file.as_str(), finding.item.as_deref());
+            assert_eq!(carried, (file, item), "{key}");
+            assert_eq!(
+                (finding.baseline, finding.measured),
+                (Some(3), Some(9)),
+                "{key}"
+            );
         }
     }
 

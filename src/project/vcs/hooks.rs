@@ -47,19 +47,10 @@ pub fn git_hook_declarations(root: &Path) -> Result<Vec<GitHook>, String> {
     if !holders(root).contains(&Kind::Git) {
         return Ok(Vec::new());
     }
-    let out = exec::run(
-        "git",
-        &[
-            "config",
-            "--null",
-            "--get-regexp",
-            r"^hook\.chock-.*\.(event|command)$",
-        ],
-        root,
-    )
-    .map_err(|e| e.to_string())?;
+    let pattern = r"^hook\.chock-.*\.(event|command)$";
+    let out = exec::tool(root, "git", &["config", "--null", "--get-regexp", pattern])?;
     confirm_declared_hooks(read_git_hook_declarations(&out)?, || {
-        exec::run("git", &["--version"], root).map_err(|e| e.to_string())
+        exec::tool(root, "git", &["--version"])
     })
 }
 
@@ -89,7 +80,7 @@ pub(super) fn read_git_hook_declarations(out: &exec::Output) -> Result<Vec<GitHo
     if !out.stdout.ends_with('\0') {
         return Err("Git hook declarations have no complete record".to_string());
     }
-    let mut hooks: Vec<GitHook> = Vec::new();
+    let mut hooks = std::collections::BTreeMap::<String, GitHook>::new();
     for record in out.stdout.split_terminator('\0') {
         let (key, value) = record
             .split_once('\n')
@@ -98,24 +89,17 @@ pub(super) fn read_git_hook_declarations(out: &exec::Output) -> Result<Vec<GitHo
             continue;
         };
         let (name, field) = rest.rsplit_once('.').ok_or("unreadable Git hook key")?;
-        let name = format!("chock-{name}");
-        let known = hooks.iter().position(|hook| hook.name == name);
-        if known.is_none() {
-            hooks.push(GitHook {
-                name,
-                ..GitHook::default()
-            });
-        }
-        let at = known.unwrap_or(hooks.len().saturating_sub(1));
-        let hook = hooks.get_mut(at).ok_or("unreadable Git hook key")?;
+        let hook = hooks.entry(format!("chock-{name}")).or_default();
         match field {
             "event" => hook.events.push(value.to_string()),
             "command" => hook.command = Some(value.to_string()),
             _ => return Err("unrecognized Git hook field".to_string()),
         }
     }
-    hooks.sort_by(|one, other| one.name.cmp(&other.name));
-    Ok(hooks)
+    Ok(hooks
+        .into_iter()
+        .map(|(name, hook)| GitHook { name, ..hook })
+        .collect())
 }
 
 /// The first git that runs hooks declared in config, alongside the hooks directory.

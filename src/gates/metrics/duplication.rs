@@ -112,8 +112,7 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
         }
         let source = std::fs::read_to_string(&path).map_err(|e| format!("reading {shown}: {e}"))?;
         let (found, small) = functions(&source, &shown)
-            .and_then(|found| Ok((found, small_runs(&source, &shown)?)))
-            .map_err(|e| format!("{shown}:{e}"))?;
+            .and_then(|found| Ok((found, small_runs(&source, &shown)?)))?;
         kept.extend(found.into_iter().filter(|f| f.shape.worth_comparing()));
         runs.extend(small);
         sources.insert(shown, source);
@@ -139,7 +138,7 @@ const MINIMUM_RUN: usize = 2;
 /// # Errors
 /// When `source` does not parse as Rust.
 fn small_runs(source: &str, file: &str) -> Result<Vec<Run>, String> {
-    let parsed = parsed(source)?;
+    let parsed = parsed(source, file)?;
     let mut read = Runs {
         file,
         found: Vec::new(),
@@ -379,7 +378,7 @@ fn series(families: &[Vec<Function>]) -> Series {
 #[must_use]
 pub fn families(functions: Vec<Function>) -> Vec<Vec<Function>> {
     let forms = forms(functions);
-    let mut linked = Linked::over(forms.len());
+    let mut linked = Linked::default();
     link_near(&forms, &mut linked);
     let mut merged: BTreeMap<usize, Vec<Function>> = BTreeMap::new();
     for (index, members) in forms.into_iter().enumerate() {
@@ -413,21 +412,17 @@ fn forms(functions: Vec<Function>) -> Vec<Vec<Function>> {
     forms
 }
 
-/// Links near copies, scoring one representative per exact family.
+/// Links near copies, scoring one representative per exact family. Each form holds a function.
 fn link_near(forms: &[Vec<Function>], linked: &mut Linked) {
-    for (index, members) in forms.iter().enumerate() {
-        let Some(left) = members.first() else {
-            continue;
-        };
-        let bound = largest_comparable(left.shape.size(), NEAR_THRESHOLD);
-        for (other, candidates) in forms.iter().enumerate().skip(index.saturating_add(1)) {
-            let Some(right) = candidates.first() else {
-                continue;
-            };
-            if right.shape.size() > bound {
-                break;
-            }
-            if similarity(&left.shape.nodes, &right.shape.nodes) >= NEAR_THRESHOLD {
+    let shapes: Vec<&Shape> = forms
+        .iter()
+        .filter_map(|it| Some(&it.first()?.shape))
+        .collect();
+    for (index, left) in shapes.iter().enumerate() {
+        let bound = largest_comparable(left.size(), NEAR_THRESHOLD);
+        let later = shapes.iter().enumerate().skip(index.saturating_add(1));
+        for (other, right) in later.take_while(|(_, right)| right.size() <= bound) {
+            if similarity(&left.nodes, &right.nodes) >= NEAR_THRESHOLD {
                 linked.join(index, other);
             }
         }
@@ -464,28 +459,19 @@ pub fn largest_comparable(size: usize, threshold: u64) -> usize {
     })
 }
 
-/// Single-linkage grouping (union-find), so each form belongs to exactly one family.
+/// Single-linkage grouping (union-find), so each form belongs to exactly one family. A form with
+/// no parent is the root of its family.
+#[derive(Default)]
 struct Linked {
-    parent: Vec<usize>,
+    parent: BTreeMap<usize, usize>,
 }
 
 impl Linked {
-    fn over(size: usize) -> Self {
-        Self {
-            parent: (0..size).collect(),
-        }
-    }
-
     /// The root of `index`, halving the path on the way so a long chain stays cheap.
     fn root(&mut self, mut index: usize) -> usize {
-        while let Some(parent) = self.parent.get(index).copied() {
-            if parent == index {
-                break;
-            }
-            let above = self.parent.get(parent).copied().unwrap_or(parent);
-            if let Some(slot) = self.parent.get_mut(index) {
-                *slot = above;
-            }
+        while let Some(&parent) = self.parent.get(&index) {
+            let above = self.parent.get(&parent).copied().unwrap_or(parent);
+            self.parent.insert(index, above);
             index = above;
         }
         index
@@ -493,36 +479,39 @@ impl Linked {
 
     fn join(&mut self, left: usize, right: usize) {
         let (left, right) = (self.root(left), self.root(right));
-        if let Some(slot) = self.parent.get_mut(left.max(right)) {
-            *slot = left.min(right);
+        if left != right {
+            self.parent.insert(left.max(right), left.min(right));
         }
     }
 }
 
 /// Every production function in `source`, canonicalised; tests repeat their setup on purpose. `file`
-/// is only a label; an `Err` reads `line: reason` for the caller to prefix with the path.
+/// labels each function, and an `Err` reads `file:line: reason`.
 /// # Errors
 /// When `source` does not parse as Rust.
 pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
-    Ok(complexity::bodies(&parsed(source)?, &gated_to_a_harness)
-        .into_iter()
-        .filter(|found| !gated_to_a_harness(found.attrs))
-        .map(|found| {
-            let braces = found.body.brace_token.span;
-            Function {
-                file: file.to_string(),
-                name: found.name,
-                shape: shape(found.sig, found.body),
-                line: line_number(found.sig.fn_token.span.start().line),
-                last: line_number(braces.close().end().line),
-                bytes: braces.join().byte_range(),
-            }
-        })
-        .collect())
+    Ok(
+        complexity::bodies(&parsed(source, file)?, &gated_to_a_harness)
+            .into_iter()
+            .filter(|found| !gated_to_a_harness(found.attrs))
+            .map(|found| {
+                let braces = found.block.brace_token.span;
+                Function {
+                    file: file.to_string(),
+                    name: found.name,
+                    shape: shape(found.sig, found.block),
+                    line: line_number(found.sig.fn_token.span.start().line),
+                    last: line_number(braces.close().end().line),
+                    bytes: braces.join().byte_range(),
+                }
+            })
+            .collect(),
+    )
 }
 
-fn parsed(source: &str) -> Result<syn::File, String> {
-    syn::parse_file(source).map_err(|e| format!("{}: {e}", line_number(e.span().start().line)))
+fn parsed(source: &str, file: &str) -> Result<syn::File, String> {
+    syn::parse_file(source)
+        .map_err(|e| format!("{file}:{}: {e}", line_number(e.span().start().line)))
 }
 
 /// Attributes, matched by last path segment, that mark a test, bench or proof harness.
@@ -565,27 +554,28 @@ pub fn shape(sig: &Signature, body: &Block) -> Shape {
     }
 }
 
-/// The canonical form under construction: one hash per node still open, and the finished ones.
+/// The canonical form under construction: the hash of the node open now, those of the nodes it
+/// sits in, and the finished ones.
 #[derive(Debug, Default)]
 struct Form {
-    stack: Vec<u64>,
+    top: u64,
+    above: Vec<u64>,
     nodes: Vec<u64>,
     names: HashMap<String, u64>,
 }
 
 impl Form {
     fn open(&mut self, tag: u64) {
-        self.stack.push(mix(SEED, tag));
+        self.above
+            .push(std::mem::replace(&mut self.top, mix(SEED, tag)));
     }
 
-    /// Closes the node on top: it joins the multiset, and folds into its parent so that a node's
+    /// Closes the open node: it joins the multiset, and folds into its parent so that a node's
     /// hash covers everything below it.
     fn close(&mut self) -> u64 {
-        let hash = self.stack.pop().unwrap_or(SEED);
+        let hash = std::mem::replace(&mut self.top, self.above.pop().unwrap_or(SEED));
         self.nodes.push(hash);
-        if let Some(parent) = self.stack.last_mut() {
-            *parent = mix(*parent, hash);
-        }
+        self.top = mix(self.top, hash);
         hash
     }
 
@@ -601,9 +591,7 @@ impl Form {
 
     /// Folds a value, such as a `mut` keyword, into the open node without adding a node.
     fn note(&mut self, value: u64) {
-        if let Some(top) = self.stack.last_mut() {
-            *top = mix(*top, value);
-        }
+        self.top = mix(self.top, value);
     }
 
     /// An identifier becomes the position it was first seen at, so renaming a function and all its
@@ -719,21 +707,12 @@ fn flags(present: &[bool]) -> u64 {
         .fold(1, |bits, set| (bits << 1) | u64::from(*set))
 }
 
-/// A path as written, its segments joined by `::`.
-pub(crate) fn path_text(path: &Path) -> String {
-    path.segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::")
-}
-
 /// A node's label: which syn enum it came from, and which variant of it. The variant is read as a
 /// discriminant rather than matched, because `syn::Expr` is `#[non_exhaustive]` and grows.
 fn label<T>(family: &str, node: &T) -> u64 {
     let mut hasher = Fnv(hash_text(SEED, family));
     discriminant(node).hash(&mut hasher);
-    hasher.0
+    hasher.finish()
 }
 
 /// A label carrying a number rather than a variant: a tuple index, or where a name was first seen.
@@ -744,16 +723,6 @@ fn numbered(family: &str, value: u64) -> u64 {
 fn hash_text(state: u64, text: &str) -> u64 {
     text.bytes()
         .fold(state, |state, byte| mix(state, u64::from(byte)))
-}
-
-/// Seed of the node hashes. Any odd constant works; this one is the FNV offset basis.
-const SEED: u64 = 0xcbf2_9ce4_8422_2325;
-
-const fn mix(state: u64, value: u64) -> u64 {
-    let mut mixed = (state ^ value).wrapping_mul(0x0100_0000_01b3);
-    mixed ^= mixed >> 29;
-    mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    mixed ^ (mixed >> 32)
 }
 
 /// A `Hasher` so that a syn discriminant and a raw number mix through the same function.
@@ -769,6 +738,25 @@ impl Hasher for Fnv {
             .iter()
             .fold(self.0, |state, byte| mix(state, u64::from(*byte)));
     }
+}
+
+/// A path as written, its segments joined by `::`.
+pub(crate) fn path_text(path: &Path) -> String {
+    path.segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// Seed of the node hashes. Any odd constant works; this one is the FNV offset basis.
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+const fn mix(state: u64, value: u64) -> u64 {
+    let mut mixed = (state ^ value).wrapping_mul(0x0100_0000_01b3);
+    mixed ^= mixed >> 29;
+    mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed ^ (mixed >> 32)
 }
 
 #[cfg(test)]
@@ -1039,7 +1027,8 @@ mod tests {
     #[test]
     fn a_run_holds_only_the_functions_that_are_too_small_alone() {
         let big = wide("big", "kept", "limit", "");
-        let source = block("impl A", 3).replacen("fn f1", &format!("{big}\nfn f1"), 1);
+        let source =
+            block("impl A", 3).replacen("fn f1", &format!("{big}\nconst N: u8 = 1;\nfn f1"), 1);
         let runs = small_runs(&source, "t.rs").unwrap();
         let held: Vec<(&str, &str, usize)> = runs
             .iter()
@@ -1208,7 +1197,18 @@ mod tests {
     #[test]
     fn a_file_that_does_not_parse_is_a_failure_to_run_duplication_rather_than_a_zero() {
         let err = functions("fn f( { this is not rust", "t.rs").unwrap_err();
-        assert!(err.starts_with("1: "), "{err}");
+        assert!(err.starts_with("t.rs:1: "), "{err}");
+    }
+
+    /// A tuple field keeps its position, while a lifetime's name and an attribute are erased.
+    #[test]
+    fn a_field_position_tells_bodies_apart_and_a_lifetime_name_or_an_attribute_does_not() {
+        assert_ne!(digest("fn f() { p.0 }"), digest("fn f() { p.1 }"));
+        assert_eq!(digest("fn f(s: &'a T) {}"), digest("fn f(s: &'b T) {}"));
+        assert_eq!(
+            digest("fn f() { #[a] let x; }"),
+            digest("fn f() { let x; }")
+        );
     }
 
     #[test]
@@ -1307,6 +1307,11 @@ mod tests {
         for (files, expected) in cases {
             assert_eq!(grouped(&borrowed(&files)), expected, "{files:?}");
         }
+        // Two forms already in one family stay there when they are linked again.
+        let mut linked = Linked::default();
+        linked.join(2, 1);
+        linked.join(1, 2);
+        assert_eq!((linked.root(1), linked.root(2)), (1, 1), "linked twice");
     }
 
     /// A body below the node floor, and its twin under other names.

@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn a_text_cut_short_ends_the_count_and_a_lone_quote_reads_on() {
-        for text in ["/- open", "\"open", "«open", "--"] {
+        for text in ["/- open", "\"open", "«open", "--", "-/-"] {
             assert_eq!(words(&format!("{text} sorry")), [], "{text}");
         }
         for text in ["'", "'\\", "'a", "`", "'\\u{1F600}", "-/"] {

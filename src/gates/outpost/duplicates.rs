@@ -115,7 +115,7 @@ fn details(groups: &[&super::Finding]) -> Details {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::outpost::checked_from;
+    use crate::gates::outpost::checked_with;
     use crate::run::baseline::Series;
 
     /// A check with these findings on each side of each measure, as Outpost writes them: every side
@@ -136,10 +136,7 @@ mod tests {
             })
             .map(|measure| row(&measure))
             .collect();
-        checked_from(&format!(
-            r#"{{"contract": 1, "measures": [{}]}}"#,
-            rows.join(", ")
-        ))
+        checked_with(&rows.join(", "))
     }
 
     /// Code under `tests/`, and lines past 50 of any file, are test code.
@@ -305,10 +302,7 @@ mod tests {
                     .filter(|(at, _)| *at != gone || verdict != "gone")
                     .map(|(at, name)| row(name, if at == gone { verdict } else { "passed" }))
                     .collect();
-                let check = checked_from(&format!(
-                    r#"{{"contract": 1, "measures": [{}]}}"#,
-                    rows.join(", ")
-                ));
+                let check = checked_with(&rows.join(", "));
                 measured(&check, &tested).map(|read| read.series)
             };
             let stopped = with("cannot_run").unwrap_err();
@@ -387,12 +381,11 @@ mod tests {
     /// An Outpost that does not name the copies still counts their lines, on every side.
     #[test]
     fn a_duplicate_with_no_groups_still_counts_its_lines() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "duplicate_lines_production", "verdict": "passed", "findings": []},
+        let check = checked_with(
+            r#"{"measure": "duplicate_lines_production", "verdict": "passed", "findings": []},
               {"measure": "duplicate_lines_mixed", "verdict": "passed", "findings": []},
               {"measure": "duplicate_lines_unknown", "verdict": "passed", "findings": [
-                {"file": "tests/a.rs", "line": 4, "item": "walked", "measured": 5}]}]}"#,
+                {"file": "tests/a.rs", "line": 4, "item": "walked", "measured": 5}]}"#,
         );
         let measured = measured(&check, &tested).unwrap();
         assert_eq!(measured.details, Details::new());

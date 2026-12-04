@@ -73,12 +73,13 @@ fn in_file(root: &Path, path: &Path) -> Result<Option<(String, Detail)>, String>
 /// that code line. `quotes` open the strings of the language, whose words a line does not say.
 fn echoes(src: &str, marks: &[&str], quotes: &[char]) -> Vec<(u32, u32)> {
     let lines: Vec<&str> = src.lines().map(str::trim).collect();
-    let opens = |index: &usize| lines.get(*index).and_then(|line| opener(line, marks));
+    let opened = |from: usize| {
+        (lines.iter().enumerate().skip(from)).map(move |(at, line)| (at, opener(line, marks)))
+    };
     let (mut found, mut from) = (Vec::new(), 0);
-    while let Some(start) = (from..lines.len()).find(|index| opens(index).is_some()) {
-        let mark = opens(&start).unwrap_or_default();
-        let end = (start..lines.len()).find(|index| opens(index) != Some(mark));
-        let end = end.unwrap_or(lines.len());
+    while let Some((start, Some(mark))) = opened(from).find(|(_, mark)| mark.is_some()) {
+        let end = opened(start).find(|(_, other)| *other != Some(mark));
+        let end = end.map_or(lines.len(), |(at, _)| at);
         let said: Vec<&str> = (lines.get(start..end).unwrap_or_default().iter())
             .map(|line| line.strip_prefix(mark).unwrap_or(line))
             .collect();
@@ -171,9 +172,7 @@ fn parts(run: &str) -> Vec<String> {
         if letter.is_uppercase() && before.is_some_and(|b| !b.is_uppercase() || acronym_ends(b)) {
             parts.push(String::new());
         }
-        if let Some(part) = parts.last_mut() {
-            part.extend(letter.to_lowercase());
-        }
+        (parts.last_mut().into_iter()).for_each(|part| part.extend(letter.to_lowercase()));
         before = Some(letter);
     }
     parts

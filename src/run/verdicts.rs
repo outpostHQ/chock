@@ -1073,7 +1073,7 @@ mod tests {
             version_of: &|_| None,
             ..held(&dir, &listed)
         };
-        assert_eq!(key(Reads::tree_and(&["cargo"]), "probe", &silent), None);
+        assert_eq!(key(Reads::cargo(""), "probe", &silent), None);
         let only_cargo = |tool: &str| (tool == "cargo").then(|| "cargo 1.90.0".to_string());
         let tools = ["kani".to_string()];
         let run = Held {
@@ -1095,6 +1095,24 @@ mod tests {
             Some("kani 0.68.0".to_string())
         );
         assert_eq!(version_in(&said(1, "kani 0.68.0", "")), None);
+    }
+
+    /// A gate that names the files it reads keeps its key while any other file changes.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_gate_that_reads_only_some_files_keeps_its_key_while_another_changes() {
+        let files = [("a.rs", "fn a() {}\n"), ("b.md", "b\n")];
+        let dir = crate::testdir::tree("verdicts-only", &files);
+        let reads = Reads::tree("v1").only(|path| path.extension().is_some_and(|ext| ext == "rs"));
+        let keyed = || key(reads, "probe", &held(&dir, &Listed::new())).unwrap();
+        let first = keyed();
+        crate::testdir::scratch::put(&dir, "b.md", "changed\n");
+        assert_eq!(keyed(), first);
+        crate::testdir::scratch::put(&dir, "a.rs", "fn b() {}\n");
+        assert_ne!(keyed(), first);
+        // A project below the top of its repository keeps its verdicts under its own path.
+        let common = Path::new("/c");
+        assert_eq!(store_in(common, "a/b/"), common.join("chock/verdicts/a+b"));
     }
 
     /// A ratchet's verdict is a comparison against its record.

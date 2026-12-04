@@ -101,12 +101,14 @@ fn split(mut weighed: Vec<(usize, String)>, part: Part) -> Vec<String> {
     let wanted = usize::try_from(part.index).unwrap_or(1).saturating_sub(1);
     let mut files = Vec::new();
     for (weight, file) in weighed {
+        // `totals` is never empty, so there is always a lightest part.
         let lightest = (totals.iter_mut().enumerate()).min_by_key(|(at, total)| (**total, *at));
-        if let Some((at, total)) = lightest {
+        let mine = lightest.is_some_and(|(at, total)| {
             *total = total.saturating_add(weight.max(1));
-            if at == wanted {
-                files.push(file);
-            }
+            at == wanted
+        });
+        if mine {
+            files.push(file);
         }
     }
     files.sort();

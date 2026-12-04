@@ -551,21 +551,17 @@ mod tests {
                     Pages active:                            100000.\n\
                     Pages inactive:                           61000.\n\
                     Pages speculative:                         2000.\n";
-        assert_eq!(
-            available_from_vm_stat(said),
-            Some(1000),
-            "64000 pages of 16 KB"
-        );
+        let free = available_from_vm_stat(said);
+        assert_eq!(free, Some(1000), "64000 pages of 16 KB");
         let no_inactive = said.replace("Pages inactive:", "Pages wired down:");
         assert_eq!(available_from_vm_stat(&no_inactive), None);
         let no_free = said.replace("Pages free:", "Pages purgeable:");
         assert_eq!(available_from_vm_stat(&no_free), None);
         assert_eq!(available_from_vm_stat(&said.replace("16384", "many")), None);
-        assert_eq!(
-            available_from_vm_stat("Pages free: 3.\n"),
-            None,
-            "no page size"
-        );
+        let pageless = available_from_vm_stat("Pages free: 3.\n");
+        assert_eq!(pageless, None, "no page size");
+        let cut = available_from_vm_stat("(page size of ");
+        assert_eq!(cut, None, "a page size cut short");
     }
 
     #[test]
@@ -611,49 +607,34 @@ mod tests {
         assert_eq!(jobs(8, PER_JOB_MB, || 64 * 1024, Some(0)), 1);
     }
 
+    /// The headroom is the available line, not the free one, and the whole memory the total line.
+    /// A meminfo without the line is no reading rather than zero.
     #[test]
-    fn the_headroom_is_read_from_the_available_line_and_not_the_free_one() {
+    fn meminfo_gives_the_headroom_and_the_whole_memory_each_from_its_own_line() {
         let meminfo = "MemTotal:       131072000 kB\n\
                        MemFree:          1048576 kB\n\
                        MemAvailable:   104857600 kB\n";
         assert_eq!(available_from_meminfo(meminfo), Some(102_400));
-    }
-
-    #[test]
-    fn a_meminfo_without_that_line_is_no_reading_rather_than_zero() {
         assert_eq!(available_from_meminfo("MemTotal: 1 kB\n"), None);
         assert_eq!(available_from_meminfo(""), None);
-    }
-
-    #[test]
-    fn a_cgroup_limit_less_what_is_charged_is_the_headroom() {
-        assert_eq!(
-            available_from_cgroup("2147483648", "1073741824", ""),
-            Some(1024)
-        );
-    }
-
-    #[test]
-    fn file_cache_the_kernel_reclaims_first_counts_as_headroom_in_a_cgroup() {
-        let stat = "anon 1048576\nactive_file 1048576\ninactive_file 2097152\n";
-        assert_eq!(available_from_cgroup("8388608", "5242880", stat), Some(5));
-    }
-
-    #[test]
-    fn an_unlimited_cgroup_is_no_reading_rather_than_none_available() {
-        assert_eq!(available_from_cgroup("max", "0", ""), None);
-    }
-
-    #[test]
-    fn a_cgroup_charged_past_its_limit_leaves_nothing_rather_than_wrapping() {
-        assert_eq!(available_from_cgroup("1048576", "2097152", ""), Some(0));
-    }
-
-    #[test]
-    fn the_whole_memory_is_read_from_the_total_line() {
-        let meminfo = "MemTotal:       131072000 kB\nMemAvailable:   1048576 kB\n";
         assert_eq!(total_from_meminfo(meminfo), Some(128_000));
         assert_eq!(total_from_meminfo("MemAvailable: 1 kB\n"), None);
+    }
+
+    /// A cgroup's headroom is its limit less what is charged, with the file cache the kernel
+    /// reclaims first counted in; an unlimited one is no reading, and an overcharged one is 0.
+    #[test]
+    fn a_cgroup_s_headroom_is_its_limit_less_what_is_charged_and_never_wraps() {
+        let stat = "anon 1048576\nactive_file 1048576\ninactive_file 2097152\n";
+        for (limit, charged, stat, want) in [
+            ("2147483648", "1073741824", "", Some(1024)),
+            ("8388608", "5242880", stat, Some(5)),
+            ("max", "0", "", None),
+            ("1048576", "2097152", "", Some(0)),
+        ] {
+            let got = available_from_cgroup(limit, charged, stat);
+            assert_eq!(got, want, "{limit}, {charged}, {stat:?}");
+        }
     }
 
     /// A job runner's scope sets its limit on the process's own cgroup, not on the root.

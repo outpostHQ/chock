@@ -155,6 +155,16 @@ pub fn executable(root: &Path, program: &str, path: &std::ffi::OsStr) -> Result<
     Ok(false)
 }
 
+/// `executable` on the search path the environment gives, which may hold no `PATH` at all.
+pub(crate) fn startable(
+    root: &Path,
+    program: &str,
+    path: Option<&std::ffi::OsStr>,
+) -> Result<bool, String> {
+    let path = path.ok_or_else(|| "PATH is not available".to_string())?;
+    executable(root, program, path)
+}
+
 fn runnable(path: &Path) -> Result<bool, String> {
     match fs::metadata(path) {
         Ok(info) => Ok(info.is_file() && has_execute_permission(&info)),
@@ -583,6 +593,10 @@ mod tests {
         let again = install_git_hooks(&dir, GitRuns::Files).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), stub("pre-commit"));
         assert!(!again.contains("git hook"), "it was rewritten: {again}");
+        // A missing stub is written again, past the current ones it leaves alone.
+        fs::remove_file(dir.join(DIR).join("pre-push")).unwrap();
+        let missing = install_git_hooks(&dir, GitRuns::Files).unwrap();
+        assert!(missing.contains("git hook  pre-push\n"), "{missing}");
     }
 
     /// Goes through the wiring rather than `said`, since the dispatch is what can be wrong. A
@@ -698,6 +712,8 @@ mod tests {
             said.contains("outpost runs only a pre-commit hook"),
             "{said}"
         );
+        // This tree's config is no Outpost's, so its `hooks trust` fails and chock says so.
+        assert!(said.contains("could not trust"), "{said}");
         assert!(
             !dir.join(DIR).exists(),
             "git hooks nothing here invokes were written"
@@ -826,8 +842,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_hook_file_an_older_chock_wrote_is_retired_and_somebody_elses_is_kept() {
-        let ours = format!("{DIR}/pre-commit");
-        let theirs = format!("{DIR}/pre-push");
+        let ours = format!("{DIR}/pre-push");
+        let theirs = format!("{DIR}/pre-commit");
         let own = "#!/usr/bin/env bash\nexec ./bin/our-own-check\n";
         let files = [
             (ours.as_str(), "#!/usr/bin/env bash\nchock run --fast\n"),
@@ -835,7 +851,7 @@ mod tests {
         ];
         let dir = git_repo("init-retire", &files);
         let report = install_hooks(&dir).unwrap();
-        assert!(report.contains("retired   pre-commit"), "{report}");
+        assert!(report.contains("retired   pre-push"), "{report}");
         assert!(!dir.join(ours).is_file(), "{report}");
         assert_eq!(fs::read_to_string(dir.join(theirs)).unwrap(), own);
     }
@@ -971,6 +987,16 @@ mod tests {
         std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
         let unread = executable(&dir, "./loop", here).unwrap_err();
         assert!(unread.contains("cannot inspect"), "{unread}");
+        let unset = startable(&dir, "chock", None);
+        assert_eq!(unset, Err("PATH is not available".to_string()));
+        assert!(make_executable(&dir.join("missing")).is_err());
+        assert!(write_declared(&dir, &declaring(None, None)).is_err());
+        let hooks = dir.join(DIR);
+        fs::create_dir_all(&hooks).unwrap();
+        crate::setup::testing::set_mode(&hooks, 0o555);
+        let stubbed = install_git_hooks(&dir, GitRuns::Files);
+        crate::setup::testing::set_mode(&hooks, 0o755);
+        assert!(stubbed.is_err(), "a hook directory nobody may write");
     }
 
     #[test]

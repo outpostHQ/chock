@@ -182,7 +182,7 @@ impl<'ast> Visit<'ast> for Mods {
         }
         self.found.push(TestMod {
             from: first_line(node),
-            to: last_line(node),
+            to: node.span().end().line,
             declares: node.semi.is_some().then(|| node.ident.to_string()),
             redirect: path_attribute(&node.attrs),
         });
@@ -199,17 +199,6 @@ fn first_line(node: &ItemMod) -> usize {
         .chain(std::iter::once(declared))
         .min()
         .unwrap_or(declared)
-}
-
-/// The last line the module occupies: its closing brace, or the `;` ending a declaration.
-fn last_line(node: &ItemMod) -> usize {
-    if let Some((brace, _)) = &node.content {
-        return brace.span.close().end().line;
-    }
-    node.semi.as_ref().map_or_else(
-        || node.mod_token.span().end().line,
-        |semi| semi.span().end().line,
-    )
 }
 
 /// Whether any of `attrs` is a `cfg` that turns its item on for tests.
@@ -884,6 +873,22 @@ mod tests {
         ];
         for (name, files, expected) in cases {
             assert_eq!(kept(&tree(name, files)), expected, "{name}");
+        }
+    }
+
+    /// A crate root keeps its modules in `src/`, unless it is a `main.rs` beside a `lib.rs`.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_crate_root_in_src_holds_its_modules_there_and_a_main_beside_a_lib_holds_none() {
+        let alone = tree("prodlines-a", &[("src/main.rs", ""), ("tools/main.rs", "")]);
+        let both = tree("prodlines-b", &[("src/lib.rs", ""), ("src/main.rs", "")]);
+        for (file, held) in [
+            (alone.join("src/main.rs"), Some(alone.join("src"))),
+            (alone.join("tools/main.rs"), None),
+            (both.join("src/lib.rs"), Some(both.join("src"))),
+            (both.join("src/main.rs"), None),
+        ] {
+            assert_eq!(module_dir(&file), held, "{}", file.display());
         }
     }
 

@@ -155,6 +155,8 @@ mod tests {
         let alone = defined(&root, &metadata, std::slice::from_ref(&lib)).unwrap();
         assert_eq!(alone, my_a_checks());
         assert_eq!(defined(&root, &metadata, &[loose, lib]).unwrap(), alone);
+        let err = defined(&root, "not json", &[]).unwrap_err();
+        assert!(err.contains("produced something unreadable"), "{err}");
     }
 
     /// A member is read under the root however cargo spells the root, here through a link.

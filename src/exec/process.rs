@@ -1,6 +1,5 @@
 //! One started command that chock owns: the leader of its own process group, ended as a whole.
 
-use std::fmt::Write as _;
 use std::process::Command;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::process::Stdio;
@@ -76,10 +75,7 @@ impl Process {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn terminate(&mut self) -> Result<(), String> {
         use rustix::process::{Pid, Signal, kill_process_group};
-        let pid = Pid::from_child(&self.child);
-        if pid.is_init() {
-            return Err("refusing to signal process group 1".to_string());
-        }
+        let pid = group_of(Pid::from_child(&self.child))?;
         self.exited().map_err(|error| error.to_string())?;
         // A group kill alone misses a process in a group of its own, as mutest starts each test.
         let held = super::tree::stopped(self.child.id());
@@ -109,23 +105,43 @@ impl Process {
             return Err("child ownership is no longer available for cleanup".to_string());
         }
         self.finalized = true;
-        let mut cleanup = self.terminate();
+        let cleanup = self.terminate();
         if !self.owned {
             return Err(
                 "child was reaped elsewhere; refusing a stale process identity".to_string(),
             );
         }
-        if let Err(reason) = &mut cleanup
-            && let Err(error) = self.child.kill()
-        {
-            let _ = write!(reason, "; direct-child kill failed: {error}");
-        }
-        let reaped = reap_until(&mut self.child, CLEANUP);
-        match (cleanup, reaped) {
-            (Ok(()), status) => status,
-            (Err(error), Ok(_)) => Err(error),
-            (Err(error), Err(reap)) => Err(format!("{error}; {reap}")),
-        }
+        let reap = |child: &mut std::process::Child| reap_until(child, CLEANUP);
+        settled(cleanup, &mut self.child, std::process::Child::kill, reap)
+    }
+}
+
+/// The group of `pid` to signal, never group 1: that signal would reach every process the user
+/// may signal.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn group_of(pid: rustix::process::Pid) -> Result<rustix::process::Pid, String> {
+    if pid.is_init() {
+        return Err("refusing to signal process group 1".to_string());
+    }
+    Ok(pid)
+}
+
+/// How a cleanup ends: a failed one kills `child` directly before the reap, and each step that
+/// fails after it adds its reason.
+fn settled<C, T>(
+    cleanup: Result<(), String>,
+    child: &mut C,
+    kill: fn(&mut C) -> std::io::Result<()>,
+    reap: fn(&mut C) -> Result<T, String>,
+) -> Result<T, String> {
+    let cleanup = cleanup.map_err(|reason| match kill(child) {
+        Ok(()) => reason,
+        Err(error) => format!("{reason}; direct-child kill failed: {error}"),
+    });
+    match (cleanup, reap(child)) {
+        (Ok(()), reaped) => reaped,
+        (Err(error), Ok(_)) => Err(error),
+        (Err(error), Err(reaped)) => Err(format!("{error}; {reaped}")),
     }
 }
 
@@ -135,5 +151,32 @@ impl Drop for Process {
             // A drop has no caller to give the error to, and `finish` kills what it can either way.
             let _ = self.finish();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn group_1_is_never_signalled() {
+        let init = group_of(rustix::process::Pid::INIT);
+        assert_eq!(init, Err("refusing to signal process group 1".to_string()));
+    }
+
+    /// A failed cleanup still kills and reaps, and says each step that failed after it.
+    #[test]
+    fn a_failed_cleanup_says_each_step_that_failed_after_it() {
+        type Kill = fn(&mut u8) -> std::io::Result<()>;
+        type Reap = fn(&mut u8) -> Result<u8, String>;
+        let (stuck, mut child) = (|| Err("stuck".to_string()), 0_u8);
+        let (killed, refused): (Kill, Kill) = (|_| Ok(()), |_| Err(std::io::Error::other("gone")));
+        let (reaped, unreaped): (Reap, Reap) = (|_| Ok(7), |_| Err("still running".to_string()));
+        assert_eq!(settled(Ok(()), &mut child, refused, reaped), Ok(7));
+        let alone = settled(stuck(), &mut child, killed, reaped);
+        assert_eq!(alone, Err("stuck".into()));
+        let said = "stuck; direct-child kill failed: gone; still running".to_string();
+        assert_eq!(settled(stuck(), &mut child, refused, unreaped), Err(said));
     }
 }

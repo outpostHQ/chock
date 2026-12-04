@@ -295,6 +295,11 @@ mod tests {
         let mut bridge = Bridge::default();
         let asked = json!({"id": 5, "method": "textDocument/codeLens", "params": {}});
         assert_eq!(sides(&mut bridge, asked), [Side::Behind]);
+        let held = bridge.waiting.get("5");
+        assert!(
+            matches!(held, Some(Waiting::List(_))),
+            "the list waits for the answer"
+        );
         let answers = [
             (5, json!(["theirs"]), json!(["theirs", "ours"])),
             (6, Value::Null, json!(["ours"])),

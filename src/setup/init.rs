@@ -103,8 +103,8 @@ pub struct Scope {
     pub global: bool,
     /// Write this project's hooks, pins and config.
     pub local: bool,
-    /// Measure only what needs no compiler, skipping the instrumented builds.
-    pub fast: bool,
+    /// How much to measure: `--fast` only what needs no compiler, skipping the instrumented builds.
+    pub pace: Pace,
     /// Print what the options are and do nothing.
     pub help: bool,
     /// Of the global half, fetch only the download pins.
@@ -133,7 +133,7 @@ pub fn scope_of(args: &[&str]) -> Result<Scope, Error> {
     let mut scope = Scope {
         global: false,
         local: false,
-        fast: false,
+        pace: Pace::Full,
         help: false,
         downloads: false,
     };
@@ -141,7 +141,7 @@ pub fn scope_of(args: &[&str]) -> Result<Scope, Error> {
         match *arg {
             "--global" => scope.global = true,
             "--local" => scope.local = true,
-            "--fast" => scope.fast = true,
+            "--fast" => scope.pace = Pace::Fast,
             "--downloads" => scope.downloads = true,
             "--help" | "-h" => scope.help = true,
             other => return Err(Error::UnknownOption((*other).to_string())),
@@ -168,7 +168,13 @@ fn halves(mut scope: Scope) -> Scope {
     reason = "this is the command's report, and a terminal reads it as each part ends"
 )]
 pub fn run(args: &[&str]) -> ExitCode {
-    match init(args, &|text| print!("{text}")) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let install = |pins: &[pins::Pin], root: Option<&Path>| {
+        // A dropped link is common on a laptop, and the next try often gets through.
+        let patient = super::network::patiently(&crate::exec::run_env, &std::thread::sleep);
+        install_global(pins, &*patient, root)
+    };
+    match init(args, &cwd, &|text| print!("{text}"), &install) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, e)) => {
             eprintln!("chock init: {e}");
@@ -177,24 +183,30 @@ pub fn run(args: &[&str]) -> ExitCode {
     }
 }
 
-/// What `run` does, with each part of its report handed to `say` as the part ends. An error stops
-/// it, with the exit code it ends on.
-fn init(args: &[&str], say: &dyn Fn(&str)) -> Result<(), (u8, String)> {
+/// What installs the crates the pins name, for the project at the root where there is one.
+type Install<'a> = &'a dyn Fn(&[pins::Pin], Option<&Path>) -> Result<(), Error>;
+
+/// What `run` does in `cwd`, each part of its report handed to `say` as the part ends, and the
+/// crates installed by `install`. An error stops it, with the exit code it ends on.
+fn init(
+    args: &[&str],
+    cwd: &Path,
+    say: &dyn Fn(&str),
+    install: Install<'_>,
+) -> Result<(), (u8, String)> {
     let refused = |e: &dyn fmt::Display| (2, e.to_string());
     let scope = scope_of(args).map_err(|e| refused(&e))?;
     if scope.help {
         say(USAGE);
         return Ok(());
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
     // `--global` needs no project: a machine gets its tools before it has one.
-    let root = project::find(&cwd);
+    let root = project::find(cwd);
     if scope.local {
         let root = root
             .as_ref()
             .ok_or_else(|| refused(&Error::NotARustProject))?;
-        let pace = if scope.fast { Pace::Fast } else { Pace::Full };
-        say(&write_local(root, pace).map_err(|e| refused(&e))?);
+        say(&write_local(root, scope.pace).map_err(|e| refused(&e))?);
     }
     if !scope.global {
         return Ok(());
@@ -204,12 +216,10 @@ fn init(args: &[&str], say: &dyn Fn(&str)) -> Result<(), (u8, String)> {
     let (parsed, downloads) = pins::parse(&text)
         .and_then(|crates| Ok((crates, crate::setup::downloads::parse(&text)?)))
         .map_err(|e| refused(&format!("{source}: {e}")))?;
-    // A dropped link is common on a laptop, and the next try often gets through.
-    let patient = super::network::patiently(&crate::exec::run_env, &std::thread::sleep);
     let installed = if scope.downloads {
         Ok(())
     } else {
-        install_global(&parsed, &*patient, root.as_deref())
+        install(&parsed, root.as_deref())
     };
     let tools = crate::gates::proofs::Tools::here();
     let failed = fetch_downloads(&downloads, &tools);
@@ -321,9 +331,9 @@ pub(crate) fn install_file(root: &Path, name: &str, content: &str) -> Result<Wri
             kept: kept_name,
         });
     }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| unwritable(parent, &e))?;
-    }
+    // A path joined under the root always has a parent.
+    let parent = dst.parent().unwrap_or(root);
+    fs::create_dir_all(parent).map_err(|e| unwritable(parent, &e))?;
     crate::project::document::write(&dst, content).map_err(|e| unwritable(&dst, &e))?;
     Ok(Written::Created(name.to_string()))
 }
@@ -841,7 +851,8 @@ mod tests {
     #[test]
     fn help_says_the_usage_and_nothing_else() {
         let said = std::cell::RefCell::new(String::new());
-        let ran = init(&["--help"], &|text| said.borrow_mut().push_str(text));
+        let say = |text: &str| said.borrow_mut().push_str(text);
+        let ran = init(&["--help"], Path::new("."), &say, &|_, _| Ok(()));
         assert_eq!(ran, Ok(()));
         assert_eq!(said.into_inner(), USAGE);
     }
@@ -849,11 +860,11 @@ mod tests {
     #[test]
     fn each_set_of_flags_selects_its_halves() {
         let scope = |global, local, fast, help| {
-            let downloads = false;
+            let (downloads, pace) = (false, if fast { Pace::Fast } else { Pace::Full });
             Ok(Scope {
                 global,
                 local,
-                fast,
+                pace,
                 help,
                 downloads,
             })
@@ -967,6 +978,16 @@ mod tests {
             ))
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), write(&measured));
+        let nowhere = dir.join("absent/config.json");
+        assert!(keep_the_choices_already_made(&nowhere, &held).is_err());
+        #[cfg(unix)]
+        {
+            crate::setup::testing::set_mode(&dir, 0o555);
+            let grown = Config::of(["lint", "slop", "typos", "wiring"]);
+            let locked = keep_the_choices_already_made(&path, &grown);
+            crate::setup::testing::set_mode(&dir, 0o755);
+            assert!(locked.is_err(), "a directory nobody may write");
+        }
     }
 
     #[test]
@@ -1071,6 +1092,7 @@ mod tests {
     }
 
     /// The command of the coverage script a project keeps at `bin/coverage`.
+    #[cfg(unix)]
     fn script() -> Vec<String> {
         ["bin/coverage", "--lcov", "{lcov}"]
             .map(String::from)
@@ -1290,6 +1312,47 @@ mod tests {
         assert!(run_setup(&pinned(None), &|_| ()), "no setup line");
     }
 
+    /// Each way a fetch ends is said, and only a crate that crates.io lacks is no failure.
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn an_install_says_how_its_fetch_ended_and_replaces_an_older_version() {
+        use super::install::{ended, install_one};
+        use crate::setup::fetching::Fetch;
+        use std::os::unix::process::ExitStatusExt as _;
+        let older = |_: &Pin| Some("0.9.0".to_string());
+        let fetched = |raw: i32, said: &str, want: bool| {
+            let status = std::process::ExitStatus::from_raw(raw);
+            let (stdout, stderr) = (Vec::new(), said.as_bytes().to_vec());
+            let out = std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+            let fetch = move |_: &Pin, _: Fetch| Ok(out.clone());
+            let done = install_one(&pinned(Some("true")), &older, Fetch::Compile, &fetch);
+            assert_eq!(done, want, "{raw}: {said}");
+        };
+        fetched(0, "", true);
+        fetched(256, "could not find `x` in registry", true);
+        fetched(256, "error: failed to compile", false);
+        let unstarted = |_: &Pin, _: Fetch| Err(std::io::Error::other("no cargo"));
+        let started = install_one(&pinned(None), &older, Fetch::Compile, &unstarted);
+        assert!(!started);
+        // Neither a tool crates.io lacks nor one already at its pin is fetched, and both pass.
+        let local = Pin {
+            want: crate::setup::pins::UNPUBLISHED.to_string(),
+            ..pinned(None)
+        };
+        let unfetched = install_one(&local, &older, Fetch::Compile, &unstarted);
+        assert!(unfetched, "not on crates.io");
+        let current = |_: &Pin| Some("1.0.0".to_string());
+        let kept = install_one(&pinned(Some("true")), &current, Fetch::Compile, &unstarted);
+        assert!(kept, "already at its pin");
+        let done = ended("x", "go", || true);
+        assert_eq!(done, Ok("  set up    x — go".to_string()));
+    }
+
     /// An instrument is never switched on however green the tree is, and a measurable ratchet is
     /// on from the start because its baseline is this tree.
     #[test]
@@ -1313,7 +1376,45 @@ mod tests {
     #[test]
     fn downloads_alone_mean_the_global_half_and_not_the_local() {
         let scope = scope_of(&["--downloads"]).unwrap();
-        assert!(scope.global && scope.downloads && !(scope.local || scope.fast || scope.help));
+        assert!(scope.global && scope.downloads && !(scope.local || scope.help));
+        assert_eq!(scope.pace, Pace::Full);
+    }
+
+    /// `--local` writes the project's files and installs nothing, `--global` installs and writes
+    /// nothing, and `--downloads` fetches only the download pins.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn each_half_of_init_does_its_own_part_and_nothing_of_the_other() {
+        let chosen = crate::project::document::render(&Config::of(["slop"]));
+        for (args, writes, installs) in [
+            (&["--local"][..], true, false),
+            (&["--global"], false, true),
+            (&["--downloads"], false, false),
+        ] {
+            let dir = configured("init-halves", &chosen);
+            fs::write(dir.join(project::PIN_FILE), "").unwrap();
+            let said = std::cell::RefCell::new(String::new());
+            let installed = std::cell::Cell::new(false);
+            let say = |text: &str| said.borrow_mut().push_str(text);
+            let install = |_: &[Pin], _: Option<&Path>| {
+                installed.set(true);
+                Ok(())
+            };
+            assert_eq!(init(args, &dir, &say, &install), Ok(()), "{args:?}");
+            let wrote = said.into_inner().contains("chock init --local");
+            assert_eq!((wrote, installed.get()), (writes, installs), "{args:?}");
+        }
+    }
+
+    /// A gate that builds and counts is measured by the first `chock run`, not by `init`.
+    #[test]
+    fn init_leaves_a_ratchet_that_builds_to_the_first_run() {
+        let unmeasured = |name| switched_on_unmeasured(gates::find(name).unwrap(), Path::new("/a"));
+        let ratchet = "a ratchet; the first `chock run` measures it and writes its record";
+        assert_eq!(unmeasured("binsize"), Some(ratchet));
+        for name in ["slop", "test"] {
+            assert_eq!(unmeasured(name), None, "{name}");
+        }
     }
 
     #[test]
@@ -1564,7 +1665,12 @@ mod tests {
         let manifest = "[package]\nname = \"chosen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
         let files = [("Cargo.toml", manifest), ("src/lib.rs", "pub fn f() {}\n")];
         let dir = git_repo("init-chooses-repo-gates", &files);
+        // A coverage command the project already named is the one init keeps.
+        let own = Config::of(["hygiene"]).with_coverage(["sh", "own"]);
+        let text = crate::project::document::render(&own);
+        crate::testdir::scratch::put(&dir, crate::project::config::FILE, &text);
         let (config, said) = choose_gates(&dir, Pace::Fast);
+        assert_eq!(config.coverage, own.coverage);
         for gate in ["hygiene", "commits"] {
             assert!(
                 config.enabled.contains(gate),

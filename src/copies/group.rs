@@ -452,6 +452,12 @@ mod tests {
         };
         let pairs = [pair((0, 0), 0, 30, 60), pair((0, 0), 10, 60, 60)];
         assert_eq!(places(&pairs), [vec![place(0, 10, 60), place(0, 60, 120)]]);
+        let chain = [pair((0, 0), 0, 30, 40), pair((0, 0), 30, 60, 40)];
+        let again = grouped(&tree, &chain).1;
+        assert!(
+            again.is_empty(),
+            "a group that keeps no pair whole gives none back: {again:?}"
+        );
         let pairs = [pair((0, 0), 0, 60, 60)];
         assert_eq!(places(&pairs), [vec![place(0, 0, 60), place(0, 60, 120)]]);
         let near = [pair((0, 0), 0, 50, 51), pair((0, 0), 50, 0, 60)];

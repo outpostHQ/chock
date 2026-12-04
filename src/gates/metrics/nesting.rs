@@ -40,7 +40,7 @@ pub fn depths(src: &str) -> Result<Vec<(String, u32)>, String> {
     let file = crate::gates::metrics::prodlines::parse_rust(src)?;
     Ok(crate::gates::metrics::complexity::bodies(&file, &|_| false)
         .into_iter()
-        .map(|found| (found.name, deepest(found.body, 1)))
+        .map(|found| (found.name, deepest(found.block, 1)))
         .collect())
 }
 
@@ -145,6 +145,16 @@ mod tests {
         assert_eq!(depth_of("fn f() { if a { g(); } }\n"), 2);
         assert_eq!(depth_of("fn f() { if a { if b { g(); } } }\n"), 3);
         assert_eq!(depth_of("fn f() { for x in y { while z { g(); } } }\n"), 3);
+        for (src, depth) in [
+            ("{ g(); } unsafe { g(); } loop { g(); }", 2),
+            ("return if a { g() } else { h() };", 2),
+            ("if let Some(x) = unsafe { g() } { h(); }", 2),
+            ("let y = unsafe { g() }.h();", 2),
+            ("let x = match a { _ => if b { g() } else { h() } }?;", 3),
+            ("println!(); fn inner() { if a { g(); } }", 1),
+        ] {
+            assert_eq!(depth_of(&format!("fn f() {{ {src} }}")), depth, "{src}");
+        }
     }
 
     #[test]
@@ -187,7 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_the_parser_rejects_stops_the_nesting_gate() {
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn the_gate_keys_each_function_past_four_levels_and_stops_at_a_file_the_parser_rejects() {
+        use crate::testdir::{Held, UNPARSABLE, rows};
         assert!(depths("fn f( {\n").is_err());
+        let deep = "fn deep() { if a { if b { if c { if d { g(); } } } } }\nfn flat() { g(); }\n";
+        let ctx = Held::tree("nesting-gate", &[("src/lib.rs", deep)]);
+        assert_eq!(rows(&measure(&ctx).unwrap()), [("src/lib.rs#deep", 1)]);
+        let error = measure(&Held::tree("nesting-unparsable", &UNPARSABLE)).unwrap_err();
+        assert!(error.starts_with("src/lib.rs: "), "{error}");
     }
 }

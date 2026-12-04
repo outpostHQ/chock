@@ -179,6 +179,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_gate_that_needs_a_nightly_starts_the_one_the_project_pins() {
         for (files, want) in [
             (

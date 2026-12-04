@@ -8,7 +8,7 @@ pub mod downloads;
 mod fetching;
 pub mod hooks;
 pub mod init;
-mod merge;
+pub(crate) mod merge;
 pub mod miri;
 pub mod msrv;
 pub mod mutest;

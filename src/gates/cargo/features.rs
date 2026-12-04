@@ -132,14 +132,9 @@ fn sources<'a, 't>(
             continue;
         };
         let read = reads.entry(home).or_default();
-        let found = match cfg_sites(src) {
-            Ok(found) => found,
-            // Outside `src/` a file may be test input that never parses, as may an `include!`d
-            // fragment; under `src/` the build would fail too.
-            Err(_) if !project::is_crate_code(path, &dirs) || pulled_in(tree, path) => {
-                continue;
-            }
-            Err(why) => return Err(format!("{path}: {why}")),
+        let parsed = super::parsed(cfg_sites(src), path, &dirs, || pulled_in(tree, path));
+        let Some(found) = parsed? else {
+            continue;
         };
         for site in found {
             let seen = read.cfgs.entry(site.feature).or_default();
@@ -356,9 +351,8 @@ fn condition(trees: &[TokenTree], at: usize) -> Option<TokenStream> {
 /// the name is often passed to a macro rather than `env::var`.
 fn env_names(src: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    if let Ok(tokens) = TokenStream::from_str(src) {
-        literals(tokens, &mut names);
-    }
+    // Only a source that parsed reaches here, so its tokens always lex.
+    literals(TokenStream::from_str(src).unwrap_or_default(), &mut names);
     names
 }
 
@@ -378,7 +372,7 @@ fn literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::testing::Files;
+    use crate::gates::testing::{FIXTURE, Files};
 
     const ROOT: &str = "/w";
 
@@ -545,92 +539,61 @@ mod tests {
         }
     }
 
+    /// Each source, and the features its `cfg`s name: not in a comment, a string or a call, but
+    /// through nested lists, `cfg_attr`, `cfg!`, inner attributes, macro bodies and `cfg_if!`.
     #[test]
-    fn a_cfg_inside_a_comment_or_a_string_literal_names_nothing() {
-        let src = "// #[cfg(feature = \"commented\")]\nconst S: &str = \"cfg(feature = \\\"quoted\\\")\";\n";
-        assert_eq!(features_of(src), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_feature_nested_inside_all_any_or_not_is_read_through() {
-        let src = "#[cfg(all(unix, any(feature = \"a\", not(feature = \"b\"))))]\nfn f() {}\n";
-        assert_eq!(features_of(src), ["a", "b"]);
-    }
-
-    #[test]
-    fn a_feature_after_other_keys_in_the_same_list_is_still_read() {
-        let src = "#[cfg(all(target_os = \"linux\", unix, feature = \"a\"))]\nfn f() {}\n";
-        assert_eq!(features_of(src), ["a"]);
-    }
-
-    #[test]
-    fn a_feature_key_with_no_equals_sign_names_nothing() {
-        for src in ["#[cfg(feature, \"a\")]", "#[cfg(\"a\")]", "#[cfg(= \"a\")]"] {
-            assert_eq!(
-                features_of(&format!("{src}\nfn f() {{}}\n")),
-                Vec::<String>::new()
-            );
+    fn each_cfg_names_the_features_written_in_it_and_nothing_else() {
+        let none: &[&str] = &[];
+        for (src, named) in [
+            (
+                "// #[cfg(feature = \"commented\")]\nconst S: &str = \"cfg(feature = \\\"quoted\\\")\";\n",
+                none,
+            ),
+            (
+                "#[cfg(all(unix, any(feature = \"a\", not(feature = \"b\"))))]\nfn f() {}\n",
+                &["a", "b"],
+            ),
+            (
+                "#[cfg(all(target_os = \"linux\", unix, feature = \"a\"))]\nfn f() {}\n",
+                &["a"],
+            ),
+            ("#[cfg(feature, \"a\")]\nfn f() {}\n", none),
+            ("#[cfg(\"a\")]\nfn f() {}\n", none),
+            ("#[cfg(= \"a\")]\nfn f() {}\n", none),
+            ("#[cfg(feature = 1)]\nfn f() {}\n", none),
+            (
+                "#[cfg_attr(feature = \"serde\", derive(Serialize))]\nstruct S;\n",
+                &["serde"],
+            ),
+            (
+                "fn f() -> bool {\n    cfg!(feature = \"live\")\n}\n",
+                &["live"],
+            ),
+            ("#![cfg(feature = \"whole\")]\nfn f() {}\n", &["whole"]),
+            (
+                "macro_rules! wrap {\n    () => {\n        #[cfg(feature = \"inner\")]\n        fn f() {}\n    };\n}\n",
+                &["inner"],
+            ),
+            (
+                "macro_rules! wrap {\n    () => {\n        call(feature = \"a\")\n    };\n}\n",
+                none,
+            ),
+            (
+                "fn f() {\n    cfg_if! {\n        if #[cfg(feature = \"fast\")] { g() } else { h() }\n    }\n}\n",
+                &["fast"],
+            ),
+            (
+                "fn f() {\n    my_macro!(cfg!(feature = \"slow\"))\n}\n",
+                &["slow"],
+            ),
+            ("fn f() {\n    my_macro!(cfg; nothing)\n}\n", none),
+            (
+                "fn f() {\n    let feature = \"nightly\";\n    drop(feature);\n}\n",
+                none,
+            ),
+        ] {
+            assert_eq!(features_of(src), named, "{src}");
         }
-    }
-
-    #[test]
-    fn a_cfg_attr_names_the_feature_it_gates_on() {
-        let src = "#[cfg_attr(feature = \"serde\", derive(Serialize))]\nstruct S;\n";
-        assert_eq!(features_of(src), ["serde"]);
-    }
-
-    #[test]
-    fn the_cfg_macro_in_an_expression_names_its_feature() {
-        assert_eq!(
-            features_of("fn f() -> bool {\n    cfg!(feature = \"live\")\n}\n"),
-            ["live"]
-        );
-    }
-
-    #[test]
-    fn a_crate_level_inner_attribute_names_its_feature() {
-        assert_eq!(
-            features_of("#![cfg(feature = \"whole\")]\nfn f() {}\n"),
-            ["whole"]
-        );
-    }
-
-    #[test]
-    fn a_cfg_inside_a_macro_body_the_grammar_never_enters_is_still_found() {
-        let src = "macro_rules! wrap {\n    () => {\n        #[cfg(feature = \"inner\")]\n        fn f() {}\n    };\n}\n";
-        assert_eq!(features_of(src), ["inner"]);
-    }
-
-    #[test]
-    fn a_call_in_a_macro_body_is_not_read_as_a_cfg() {
-        let src = "macro_rules! wrap {\n    () => {\n        call(feature = \"a\")\n    };\n}\n";
-        assert_eq!(features_of(src), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_cfg_if_block_names_the_feature_it_switches_on() {
-        let src = "fn f() {\n    cfg_if! {\n        if #[cfg(feature = \"fast\")] { g() } else { h() }\n    }\n}\n";
-        assert_eq!(features_of(src), ["fast"]);
-    }
-
-    #[test]
-    fn a_bang_cfg_macro_inside_another_macro_s_body_is_still_read() {
-        let src = "fn f() {\n    my_macro!(cfg!(feature = \"slow\"))\n}\n";
-        assert_eq!(features_of(src), ["slow"]);
-    }
-
-    #[test]
-    fn a_cfg_word_with_no_group_after_it_names_nothing() {
-        let src = "fn f() {\n    my_macro!(cfg; nothing)\n}\n";
-        assert_eq!(features_of(src), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_local_binding_called_feature_is_not_a_cfg() {
-        assert_eq!(
-            features_of("fn f() {\n    let feature = \"nightly\";\n    drop(feature);\n}\n"),
-            Vec::<String>::new()
-        );
     }
 
     #[test]
@@ -767,31 +730,28 @@ mod tests {
         inspect(&crate::testdir::Held::tree("gate-features", files)).unwrap()
     }
 
-    const CRATE: &str = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_gate_runs_cargo_against_a_real_tree_and_reports_what_it_finds() {
-        let manifest = format!("{CRATE}\n[features]\nstale = []\n\n[workspace]\n");
+        let manifest = format!("{FIXTURE}\n[features]\nstale = []\n");
         let inspection = inspected(&[(MANIFEST, &manifest), ("src/lib.rs", "pub fn f() {}\n")]);
         assert_eq!(inspection.blockers, Vec::new());
         let first = inspection.debt.first().unwrap();
         assert_eq!(first.file, MANIFEST);
-        assert_eq!(first.item.as_deref(), Some("probe: stale"));
+        assert_eq!(first.item.as_deref(), Some("fixture: stale"));
     }
 
     /// Every feature is read, and the one cfg of a fixture directory is not the crate's own.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_real_tree_whose_features_are_all_read_passes() {
-        let live = format!("{CRATE}\n[features]\nlive = []\n\n[workspace]\n");
-        let bare = format!("{CRATE}\n[workspace]\n");
+        let live = format!("{FIXTURE}\n[features]\nlive = []\n");
         let reads = "#[cfg(feature = \"live\")]\npub fn f() {}\n";
         let fixture = "#[cfg(feature = \"tree-sitter-tags\")]\nfn g() {}\n";
         let trees: [&[(&str, &str)]; 2] = [
             &[(MANIFEST, live.as_str()), ("src/lib.rs", reads)],
             &[
-                (MANIFEST, bare.as_str()),
+                (MANIFEST, FIXTURE),
                 ("src/lib.rs", "pub fn f() {}\n"),
                 ("src/evals/fixtures/before.rs", fixture),
             ],

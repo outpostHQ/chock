@@ -23,10 +23,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
         ));
     };
     let found = unwired(&config, ctx, &|gate, ctx| run::run_one(gate, ctx).verdict);
-    if found.is_empty() {
-        return Ok(Outcome::passed());
-    }
-    Ok(Outcome::failed(found))
+    Ok(Outcome::of(found))
 }
 
 /// The gates `unwired` names at `root` in the context a run builds, so `init` switches on what

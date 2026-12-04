@@ -171,7 +171,9 @@ mod tests {
     fn a_second_run_in_the_same_tree_is_refused_while_the_first_holds_it() {
         let dir = crate::testdir::make("lock-contended");
         let first = once(&dir).unwrap();
-        let waited = trying(&dir, 3, &|_| {}).unwrap_err();
+        let rests = std::cell::Cell::new(0_u32);
+        let waited = trying(&dir, 3, &|_| rests.set(rests.get().saturating_add(1))).unwrap_err();
+        assert_eq!(rests.get(), 2, "three turns rest between them twice");
         let refused = once(&dir).unwrap_err().why();
         for told in [&waited, &refused] {
             assert!(

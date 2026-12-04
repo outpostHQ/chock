@@ -961,6 +961,7 @@ mod tests {
         };
         assert_eq!(one.valley(0, 5), 3, "after the name that differs");
         assert_eq!(one.valley(3, 5), 3, "nothing differs before the next one");
+        assert_eq!(one.valley(0, 1), 1, "the sums stop at the shift");
         let seed = |at| Seed {
             left: 0,
             right: 0,
@@ -969,11 +970,10 @@ mod tests {
         };
         let cut = [run(0, 5, 3), run(3, 8, 5), run(8, 13, 5), run(13, 18, 2)];
         assert_eq!(one.pieces(&seed(0), &seed(11)), cut);
-        assert_eq!(
-            one.pieces(&seed(3), &seed(4)),
-            [run(3, 8, 5)],
-            "one piece is never cut"
-        );
+        for (at, piece) in [(3, run(3, 8, 5)), (0, run(0, 5, 5))] {
+            let whole = one.pieces(&seed(at), &seed(at.saturating_add(1)));
+            assert_eq!(whole, [piece], "one piece is never cut, from {at}");
+        }
     }
 
     #[test]

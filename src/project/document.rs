@@ -386,9 +386,12 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_missing_file_is_absence_rather_than_failure() {
+    fn a_missing_file_is_absence_and_one_that_does_not_read_is_an_error() {
         let dir = crate::testdir::make("document-missing");
         assert_eq!(read::<Probe>(&dir), Ok(None));
+        std::fs::create_dir_all(dir.join(Probe::FILE)).unwrap();
+        let err = read::<Probe>(&dir).unwrap_err().to_string();
+        assert!(err.starts_with("cannot read "), "{err}");
     }
 
     #[derive(Serialize, Deserialize)]
@@ -607,60 +610,59 @@ mod tests {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("schema")
                 .join(format!("{document}-v1.json"));
-            let schema: serde_json::Value =
+            let schema: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            let mut missing = Vec::new();
-            undeclared(&schema, &written, "", &schema, &mut missing);
-            assert_eq!(missing, Vec::<String>::new(), "{document}-v1.json");
+            let mut keys = Undeclared {
+                root: &schema,
+                missing: Vec::new(),
+            };
+            keys.walk(&schema, &written, "");
+            assert_eq!(keys.missing, Vec::<String>::new(), "{document}-v1.json");
         }
     }
 
-    /// Collects each key in `written` its schema does not describe. Keys only, not a validator.
-    fn undeclared(
-        schema: &serde_json::Value,
-        written: &serde_json::Value,
-        at: &str,
-        root: &serde_json::Value,
-        missing: &mut Vec<String>,
-    ) {
-        if let serde_json::Value::Object(fields) = written {
-            for (key, held) in fields {
-                one_key(schema, key, held, at, root, missing);
+    /// Each key a written document holds that its schema does not describe. Keys only, not a
+    /// validator: `root` is the whole schema, which each `$ref` points into.
+    struct Undeclared<'a> {
+        root: &'a Value,
+        missing: Vec<String>,
+    }
+
+    impl Undeclared<'_> {
+        /// Collects each key in `written` its schema does not describe.
+        fn walk(&mut self, schema: &Value, written: &Value, at: &str) {
+            if let Value::Object(fields) = written {
+                for (key, held) in fields {
+                    self.one_key(schema, key, held, at);
+                }
+                return;
             }
-            return;
+            let (Some(items), Some(of)) = (written.as_array(), schema.get("items")) else {
+                return;
+            };
+            let of = resolved(of, self.root);
+            for held in items {
+                self.walk(&of, held, &format!("{at}/[]"));
+            }
         }
-        let (Some(items), Some(of)) = (written.as_array(), schema.get("items")) else {
-            return;
-        };
-        let of = resolved(of, root);
-        for held in items {
-            undeclared(&of, held, &format!("{at}/[]"), root, missing);
-        }
-    }
 
-    /// Checks one key against its subschema: `properties` by name, else `additionalProperties`.
-    fn one_key(
-        schema: &serde_json::Value,
-        key: &str,
-        held: &serde_json::Value,
-        at: &str,
-        root: &serde_json::Value,
-        missing: &mut Vec<String>,
-    ) {
-        let named = schema.pointer(&format!("/properties/{key}"));
-        let any = schema
-            .get("additionalProperties")
-            .filter(|of| of.is_object());
-        let path = format!("{at}/{key}");
-        match named.or(any) {
-            Some(of) => undeclared(&resolved(of, root), held, &path, root, missing),
-            None => missing.push(path),
+        /// Checks one key against its subschema: `properties` by name, else `additionalProperties`.
+        fn one_key(&mut self, schema: &Value, key: &str, held: &Value, at: &str) {
+            let named = schema.pointer(&format!("/properties/{key}"));
+            let any = schema
+                .get("additionalProperties")
+                .filter(|of| of.is_object());
+            let path = format!("{at}/{key}");
+            match named.or(any) {
+                Some(of) => self.walk(&resolved(of, self.root), held, &path),
+                None => self.missing.push(path),
+            }
         }
     }
 
     /// A `$ref` into the same file's `$defs`, which is how a schema names a repeated shape.
-    fn resolved(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
-        let Some(to) = schema.get("$ref").and_then(serde_json::Value::as_str) else {
+    fn resolved(schema: &Value, root: &Value) -> Value {
+        let Some(to) = schema.get("$ref").and_then(Value::as_str) else {
             return schema.clone();
         };
         root.pointer(to.trim_start_matches('#'))

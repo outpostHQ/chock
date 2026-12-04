@@ -189,6 +189,10 @@ mod tests {
         assert_eq!(said, expected);
         let fourth = rows.get(3).unwrap().get("body_sha256");
         assert!(fourth.is_none_or(serde_json::Value::is_null));
+        let blocked = crate::testdir::tree("mutest-kills-blocked", &[(".chock", "a file")]);
+        let refused = write(&blocked, Vec::new(), None, Worktree::Clean).unwrap_err();
+        let wanted = format!("cannot write {FILE}");
+        assert!(refused.starts_with(&wanted), "{refused}");
     }
 
     /// A function's hash changes with its own text and not with another function's, even where that

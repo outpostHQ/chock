@@ -83,10 +83,9 @@ fn merge_editor_hook(existing: &str) -> Hook {
         return Hook::Unreadable;
     };
     on_write.push(entry);
-    match serde_json::to_string_pretty(&settings) {
-        Ok(text) => Hook::Merged(format!("{text}\n")),
-        Err(_) => Hook::Unreadable,
-    }
+    // A JSON value always prints, so `Unreadable` here is only the type's other answer.
+    serde_json::to_string_pretty(&settings)
+        .map_or(Hook::Unreadable, |text| Hook::Merged(format!("{text}\n")))
 }
 
 /// How agents should call and read chock. Host instruction files point here instead of copying it.
@@ -203,7 +202,10 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn settings_chock_cannot_read_are_left_untouched_and_reported() {
-        assert!(matches!(merge_editor_hook("{not json"), Hook::Unreadable));
+        for unreadable in ["{not json", "[1]", r#"{"hooks":{"PostToolUse":{}}}"#] {
+            let read = merge_editor_hook(unreadable);
+            assert!(matches!(read, Hook::Unreadable), "{unreadable}");
+        }
         let settings = [(".claude/settings.json", "{not json")];
         let dir = crate::testdir::tree("init-editor-unreadable", &settings);
         let said = install_editor_hook(&dir).unwrap();
@@ -276,6 +278,10 @@ mod tests {
                 "a second run adds no second pointer"
             );
         }
+        let pointed = format!("{}\n", pointer());
+        let files = [("AGENTS.md", pointed.as_str()), ("CLAUDE.md", "# rules\n")];
+        let (dir, _) = contracted("init-agents-pointer-after", &files);
+        assert!(text(&dir, "CLAUDE.md").contains(AGENT_FILE));
     }
 
     #[test]

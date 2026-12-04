@@ -101,118 +101,53 @@ kani-verifier v0.67.0:
         }
     }
 
+    /// A crate the listing holds yields its version; any other name yields nothing.
     #[test]
-    fn a_listed_crate_yields_the_version_beside_its_name() {
-        assert_eq!(
-            from_cargo_listing(LISTING, "cargo-nextest"),
-            Some("0.9.143".to_string())
-        );
+    fn a_listed_crate_yields_the_version_beside_its_name_and_no_other_name_does() {
+        for (name, want, case) in [
+            ("cargo-nextest", Some("0.9.143"), "a listed crate"),
+            ("cargo-deny", None, "a crate the listing does not hold"),
+            ("kani", None, "an indented binary name"),
+            ("cargo", None, "a name that only prefixes another"),
+        ] {
+            assert_eq!(from_cargo_listing(LISTING, name).as_deref(), want, "{case}");
+        }
     }
 
+    /// The version in a tool's output is its first number of three whole parts, with no build hash,
+    /// date, pre-release or fourth part read into it.
     #[test]
-    fn a_crate_the_listing_does_not_hold_yields_nothing() {
-        assert_eq!(from_cargo_listing(LISTING, "cargo-deny"), None);
-    }
-
-    #[test]
-    fn an_indented_binary_name_is_not_read_as_an_installed_crate() {
-        assert_eq!(from_cargo_listing(LISTING, "kani"), None);
-    }
-
-    #[test]
-    fn a_crate_whose_name_prefixes_another_does_not_match_it() {
-        assert_eq!(from_cargo_listing(LISTING, "cargo"), None);
-    }
-
-    #[test]
-    fn the_four_formats_the_pinned_tools_actually_print() {
-        assert_eq!(
-            from_version_output("cargo-deny 0.20.2"),
-            Some("0.20.2".to_string())
-        );
-        assert_eq!(
-            from_version_output("Version: 0.0.2"),
-            Some("0.0.2".to_string())
-        );
-        assert_eq!(from_version_output("0.9.2"), Some("0.9.2".to_string()));
-        assert_eq!(
-            from_version_output("cargo-nextest 0.9.143 (60fa45f63 2026-08-04)"),
-            Some("0.9.143".to_string())
-        );
-    }
-
-    #[test]
-    fn the_shortest_version_fits_exactly_and_shorter_suffixes_do_not() {
-        assert_eq!(from_version_output(""), None);
-        assert_eq!(from_version_output("1.23"), None);
-        assert_eq!(from_version_output("0.0.0"), Some("0.0.0".into()));
-        assert_eq!(from_version_output("tool 0.0.0"), Some("0.0.0".into()));
-        assert_eq!(from_version_output("é0.0.0"), Some("0.0.0".into()));
-        assert_eq!(from_version_output("0.0.0é"), Some("0.0.0".into()));
-        assert_eq!(from_version_output("tool 1.2"), None);
-    }
-
-    #[test]
-    fn a_build_hash_after_the_version_is_not_read_as_the_version() {
-        assert_eq!(
-            from_version_output("tool 1.2.3 (abc1234 2026-01-02)"),
-            Some("1.2.3".to_string())
-        );
-    }
-
-    #[test]
-    fn a_date_is_not_a_version() {
-        assert_eq!(from_version_output("built 2026-08-04"), None);
-    }
-
-    #[test]
-    fn a_two_component_number_is_not_a_version() {
-        assert_eq!(from_version_output("tool 1.2"), None);
-    }
-
-    #[test]
-    fn a_four_component_number_is_refused_rather_than_truncated() {
-        assert_eq!(from_version_output("tool 1.2.3.4"), None);
-    }
-
-    #[test]
-    fn a_digit_inside_a_tool_name_does_not_start_a_version() {
-        assert_eq!(
-            from_version_output("py3lint 2.0.1"),
-            Some("2.0.1".to_string())
-        );
-    }
-
-    #[test]
-    fn output_with_no_version_in_it_yields_nothing() {
-        assert_eq!(from_version_output("command not found"), None);
-    }
-
-    #[test]
-    fn a_trailing_dot_with_no_fourth_number_is_still_a_version() {
-        assert_eq!(
-            from_version_output("tool 1.2.3."),
-            Some("1.2.3".to_string())
-        );
+    fn a_tool_s_output_yields_its_first_three_part_version_and_nothing_else() {
+        for (said, want) in [
+            ("cargo-deny 0.20.2", Some("0.20.2")),
+            ("Version: 0.0.2", Some("0.0.2")),
+            ("0.9.2", Some("0.9.2")),
+            (
+                "cargo-nextest 0.9.143 (60fa45f63 2026-08-04)",
+                Some("0.9.143"),
+            ),
+            ("", None),
+            ("1.23", None),
+            ("0.0.0", Some("0.0.0")),
+            ("tool 0.0.0", Some("0.0.0")),
+            ("é0.0.0", Some("0.0.0")),
+            ("0.0.0é", Some("0.0.0")),
+            ("tool 1.2", None),
+            ("tool 1.2.3 (abc1234 2026-01-02)", Some("1.2.3")),
+            ("built 2026-08-04", None),
+            ("tool 1.2.3.4", None),
+            ("py3lint 2.0.1", Some("2.0.1")),
+            ("command not found", None),
+            ("tool 1.2.3.", Some("1.2.3")),
+            ("tool 1.2.3.x", Some("1.2.3")),
+            ("tool 1.2.3-rc1", Some("1.2.3")),
+        ] {
+            assert_eq!(from_version_output(said).as_deref(), want, "{said:?}");
+        }
         assert_eq!(
             (semver_at("10.0.1 (x)"), semver_at("1.2.3.4")),
             (Some("10.0.1"), None)
         );
-    }
-
-    #[test]
-    fn a_dot_followed_by_a_non_digit_does_not_make_it_a_fourth_component() {
-        assert_eq!(
-            from_version_output("tool 1.2.3.x"),
-            Some("1.2.3".to_string())
-        );
-    }
-
-    #[test]
-    fn a_prerelease_suffix_is_not_part_of_the_compared_version() {
-        assert_eq!(
-            from_version_output("tool 1.2.3-rc1"),
-            Some("1.2.3".to_string())
-        );
+        assert_eq!(semver_at("1.x.3"), None, "a part with no digits");
     }
 }

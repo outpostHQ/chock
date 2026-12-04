@@ -335,6 +335,12 @@ pub(crate) fn checked_from(json: &str) -> Check {
     checked(&exec::Output::of(Some(0), json, "")).unwrap()
 }
 
+/// The check Outpost printed with `rows` as its measures, for a test.
+#[cfg(test)]
+pub(crate) fn checked_with(rows: &str) -> Check {
+    checked_from(&format!(r#"{{"contract": 1, "measures": [{rows}]}}"#))
+}
+
 /// A tree where no line is test code, for a test.
 #[cfg(test)]
 pub(crate) fn untested(_: &str, _: usize) -> bool {
@@ -526,7 +532,7 @@ mod tests {
         );
     }
 
-    /// A missing root fails the spawn the same way a missing binary does.
+    /// A missing root fails the spawn as a missing binary does, in each gate and in the one check.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn an_outpost_that_could_not_start_says_the_gate_needs_it_on_path() {
@@ -537,6 +543,15 @@ mod tests {
             err.ends_with(" — this gate needs `outpost` on PATH"),
             "{err}"
         );
+        let ctx = crate::run::Ctx::at(nowhere);
+        let crate::run::Kind::Binary(unread) = intel::UNREAD.kind else {
+            panic!("`unread` judges without a number");
+        };
+        let gates = [scan::GATE, wrappers::GATE, intel::UNREFERENCED];
+        let errors = gates.map(|gate| crate::run::measured(&gate, &ctx).unwrap_err());
+        for err in errors.into_iter().chain([unread(&ctx).unwrap_err()]) {
+            assert!(err.contains("this gate needs `outpost` on PATH"), "{err}");
+        }
     }
 
     #[test]

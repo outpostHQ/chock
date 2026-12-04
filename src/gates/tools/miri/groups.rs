@@ -29,9 +29,9 @@ pub(super) fn listing(args: &[String]) -> Vec<String> {
         .filter(|arg| !["--no-tests=fail", "--no-fail-fast"].contains(&arg.as_str()))
         .cloned()
         .collect();
-    if let Some(verb) = list.iter_mut().find(|arg| *arg == "run") {
-        *verb = "list".to_string();
-    }
+    // The run `invocation` asks for always names `run`, and the list takes its place.
+    let verb = list.iter_mut().find(|arg| *arg == "run");
+    *verb.unwrap_or(&mut String::new()) = "list".to_string();
     list.push("--message-format=json".to_string());
     list
 }

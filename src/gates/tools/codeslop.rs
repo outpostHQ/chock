@@ -284,7 +284,7 @@ fn all_hits(ran: &exec::Output, ctx: &Ctx) -> Result<Vec<Hit>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::testing::said;
+    use crate::gates::testing::{FIXTURE, said};
     use std::fmt::Write as _;
 
     /// What one clippy run measured, or why it measured nothing: the measure without the run.
@@ -437,6 +437,15 @@ mod tests {
         }
     }
 
+    /// The measure runs clippy on a real crate, and a clean one has nothing to count.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_clean_crate_counts_nothing() {
+        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "")];
+        let ctx = crate::testdir::Held::tree("codeslop-clean", &files);
+        assert_eq!(measure(&ctx).map(|read| read.series.summed()), Ok(0));
+    }
+
     /// A clean clippy run, then chock's own reading of the sources: a file that does not parse is
     /// no code, and each hit is placed at its file and line.
     #[test]
@@ -447,9 +456,8 @@ mod tests {
             "pub const A: &str = \"{long}\";\npub fn f() {{\n    let v = 1;\n    a();\n    \
              a();\n    a();\n    a();\n    a();\n    b(v);\n}}\n"
         );
-        let manifest = "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
         let files = [
-            ("Cargo.toml", manifest),
+            ("Cargo.toml", FIXTURE),
             ("src/lib.rs", lib.as_str()),
             ("src/broken.rs", "fn (\n"),
         ];
@@ -769,43 +777,27 @@ mod tests {
         );
     }
 
+    /// A lint's first hit, or a hit more than the baseline holds, is a regression; a lint in the
+    /// baseline that no longer fires is not.
     #[test]
-    fn the_first_hit_of_a_lint_the_baseline_never_saw_is_a_regression() {
+    fn a_lint_firing_more_often_than_the_baseline_is_a_regression() {
+        use crate::run::baseline::Change;
         let now = counts(&hits(&real_run()));
-        let was = Series::new();
-        let new: Vec<String> = now
-            .regressions(&was, Keys::Measures)
-            .iter()
-            .map(|change| change.key().to_string())
-            .collect();
-        assert_eq!(
-            new,
-            vec!["clippy::let_and_return", "clippy::redundant_clone"]
-        );
-        assert_eq!(now.new_at_zero(&was), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_lint_that_fired_more_often_than_the_baseline_is_a_regression() {
         let mut was = Series::new();
+        assert_eq!(now.new_at_zero(&was), Vec::<String>::new());
+        let first = now.regressions(&was, Keys::Measures);
+        let keys: Vec<&str> = first.iter().map(Change::key).collect();
+        assert_eq!(keys, ["clippy::let_and_return", "clippy::redundant_clone"]);
         was.set("clippy::redundant_clone", 1);
         was.set("clippy::let_and_return", 1);
-        let now = counts(&hits(&real_run()));
         assert_eq!(now.regressions(&was, Keys::Measures), vec![]);
         was.set("clippy::redundant_clone", 0);
-        assert_eq!(
-            now.regressions(&was, Keys::Measures),
-            vec![crate::run::baseline::Change::Grew {
-                key: "clippy::redundant_clone".to_string(),
-                was: 0,
-                now: 1,
-            }]
-        );
-    }
-
-    #[test]
-    fn a_lint_in_the_baseline_that_no_longer_fires_is_not_a_regression() {
-        let mut was = Series::new();
+        let grew = Change::Grew {
+            key: "clippy::redundant_clone".to_string(),
+            was: 0,
+            now: 1,
+        };
+        assert_eq!(now.regressions(&was, Keys::Measures), [grew]);
         was.set("clippy::needless_pass_by_value", 159);
         assert_eq!(Series::new().regressions(&was, Keys::Measures), vec![]);
     }

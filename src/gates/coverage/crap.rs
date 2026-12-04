@@ -585,8 +585,8 @@ fn judged(
 ) -> Result<Outcome, String> {
     let mut report = read(json)?;
     // No scored function has coverage when the report's paths are not the tree's.
-    let entries = &report.entries;
-    if !entries.is_empty() && entries.iter().all(|entry| entry.coverage.is_none()) {
+    let unscored = |_| report.entries.iter().all(|entry| entry.coverage.is_none());
+    if report.entries.first().is_some_and(unscored) {
         return Err(
             "the coverage report names no file cargo-crap scored, so nothing was measured"
                 .to_string(),

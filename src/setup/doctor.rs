@@ -463,10 +463,8 @@ pub fn machine_health(
     if let Some((top, below)) = hooks_declared_at(root) {
         let declarations = crate::project::vcs::git_hook_declarations(&top);
         let path = crate::exec::search_path();
-        let startable = |program: &str| match &path {
-            Some(path) => crate::setup::hooks::executable(root, program, path),
-            None => Err("PATH is not available".to_string()),
-        };
+        let startable =
+            |program: &str| crate::setup::hooks::startable(root, program, path.as_deref());
         rows.extend(declared_git_hooks(
             below.as_deref(),
             &declarations,
@@ -1024,33 +1022,30 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn machine_health_without_toolchains_or_a_repository_has_nothing_to_report() {
-        let root = crate::testdir::make("doctor-no-machine-queries");
-        assert_eq!(
-            machine_health(&root, &crate::setup::pins::AdditionalPins::default()),
-            Vec::new()
-        );
-        let extra = crate::setup::pins::additional("TOOL_UNKNOWN=value").unwrap();
-        let rows = machine_health(&root, &extra);
-        assert_eq!(rows.first().unwrap().command, "line 1: TOOL_UNKNOWN");
-        assert_eq!(verdict(&rows), Verdict::Tripped);
-    }
-
+    /// With no toolchain and no repository there is nothing to report, an unknown key is named,
+    /// and a named toolchain is queried instead of silently skipped.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn machine_health_queries_a_named_toolchain_instead_of_silently_skipping_it() {
-        let dir = crate::testdir::make("doctor-positive-query");
-        let extra = crate::setup::pins::AdditionalPins {
-            toolchains: vec![crate::setup::pins::ToolchainPin {
-                key: "TEST_NIGHTLY".into(),
-                want: "nightly-1900-01-01".into(),
-            }],
-            ..crate::setup::pins::AdditionalPins::default()
+        use crate::setup::pins::{AdditionalPins, ToolchainPin, additional};
+        let root = crate::testdir::make("doctor-no-machine-queries");
+        let none = machine_health(&root, &AdditionalPins::default());
+        assert_eq!(none, Vec::new());
+        let rows = machine_health(&root, &additional("TOOL_UNKNOWN=value").unwrap());
+        assert_eq!(rows.first().unwrap().command, "line 1: TOOL_UNKNOWN");
+        assert_eq!(verdict(&rows), Verdict::Tripped);
+        let (key, want) = ("TEST_NIGHTLY".to_string(), "nightly-1900-01-01".to_string());
+        let toolchains = vec![ToolchainPin { key, want }];
+        let pins = AdditionalPins {
+            toolchains,
+            ..AdditionalPins::default()
         };
-        let rows = machine_health(&dir, &extra);
-        assert_eq!(rows, vec![Row { command: "TEST_NIGHTLY".into(), status: Status::broken("pinned toolchain nightly-1900-01-01 is not installed; run `rustup toolchain install nightly-1900-01-01`".into()) }]);
+        let rows = machine_health(&root, &pins);
+        let why = "pinned toolchain nightly-1900-01-01 is not installed; run `rustup toolchain \
+                   install nightly-1900-01-01`";
+        let status = Status::broken(why.to_string());
+        let command = "TEST_NIGHTLY".to_string();
+        assert_eq!(rows, [Row { command, status }]);
     }
 
     #[test]
@@ -1564,42 +1559,30 @@ mod tests {
         assert_eq!(said, "matches the pin at 1.58.0");
     }
 
+    /// A hook wired and never seen to answer fails; one that answered, or that no edit reached
+    /// yet, says so and passes; a project with no editor hook is not asked about one.
     #[test]
-    fn a_hook_wired_and_never_seen_to_answer_is_a_failure() {
-        let row = editor_hook(Wiring::Wired, None, Edits::Made).unwrap();
-        assert_eq!(row.command, EDITOR_HOOK);
-        assert_eq!(row.status, Status::Silent);
-        assert!(row.is_failure());
-        let waiting = editor_hook(Wiring::Wired, None, Edits::Awaited).unwrap();
-        assert!(!waiting.is_failure(), "no edit has reached it yet");
-    }
-
-    #[test]
-    fn a_hook_that_has_answered_is_not_a_failure_and_says_when() {
-        let row = editor_hook(
-            Wiring::Wired,
-            Some(std::time::Duration::from_secs(90)),
-            Edits::Awaited,
-        )
-        .unwrap();
-        assert_eq!(
-            row.status,
-            Status::Firing("last answered 1 minute ago".to_string())
-        );
-        assert!(!row.is_failure());
-    }
-
-    #[test]
-    fn a_project_with_no_editor_hook_is_not_asked_about_one() {
-        assert_eq!(editor_hook(Wiring::Unwired, None, Edits::Awaited), None);
-        assert_eq!(
-            editor_hook(
-                Wiring::Unwired,
-                Some(std::time::Duration::from_secs(1)),
-                Edits::Made
-            ),
-            None
-        );
+    fn each_state_of_the_editor_hook_gets_its_row_and_only_a_silent_one_fails() {
+        let ago = Some(std::time::Duration::from_secs(90));
+        let firing = |said: &str| Some(Status::Firing(said.to_string()));
+        let unseen = firing("no edit since `chock init --local` wired it");
+        let answered = firing("last answered 1 minute ago");
+        for (wiring, since, edits, want) in [
+            (Wiring::Wired, None, Edits::Made, Some(Status::Silent)),
+            (Wiring::Wired, None, Edits::Awaited, unseen),
+            (Wiring::Wired, ago, Edits::Awaited, answered),
+            (Wiring::Unwired, None, Edits::Awaited, None),
+            (Wiring::Unwired, ago, Edits::Made, None),
+        ] {
+            let row = editor_hook(wiring, since, edits);
+            let failed = want == Some(Status::Silent);
+            let case = format!("{wiring:?} {since:?} {edits:?}");
+            assert_eq!(row.as_ref().map(|row| &row.status), want.as_ref(), "{case}");
+            assert!(
+                row.is_none_or(|row| row.command == EDITOR_HOOK && row.is_failure() == failed),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -1769,76 +1752,41 @@ mod tests {
         );
     }
 
+    /// Only a match, or a tool nobody can fetch, passes. A green report names the file it matched
+    /// against; a red one names the versions and the command that fixes it.
     #[test]
-    fn every_status_is_a_failure_except_a_match() {
-        let pins = [pin("a", "1.0.0"), pin("b", "1.0.0"), pin("c", "1.0.0")];
-        let rows = check(&pins, &|p| match p.command.as_str() {
-            "a" => Some("1.0.0".to_string()),
-            "b" => Some("2.0.0".to_string()),
-            _ => None,
-        });
-        assert_eq!(
-            rows.iter().map(Row::is_failure).collect::<Vec<_>>(),
-            [false, true, true]
+    fn each_status_gets_its_row_and_only_a_match_or_an_unfetchable_tool_passes() {
+        let fix = "`chock init --global` installs the crates; a tool in tool-versions.env that is \
+                   not a crate is yours to install.";
+        let needs = format!("Needs attention: 1 of 1 check. {fix}\n");
+        let ok = |n| format!("1 check ok. Versions that match tool-versions.env: {n}.\n");
+        let (one, none, pass, tripped) = (ok(1), ok(0), Verdict::Pass, Verdict::Tripped);
+        let (sort, kani, outpost) = (
+            ("cargo-sort", "1.58.0"),
+            ("kani", "0.67.0"),
+            ("outpost", "0.0.0"),
         );
-    }
-
-    /// A green report names the file that was matched against; a red one names both versions and
-    /// the command that fixes it.
-    #[test]
-    fn a_report_names_what_was_matched_and_what_fixes_a_drift() {
-        for (installed, shown) in [
-            (
-                "1.58.0",
-                "  ok       cargo-sort       1.58.0\n\
-                 1 check ok. Versions that match tool-versions.env: 1.\n",
-            ),
-            (
-                "1.40.0",
-                "  DRIFTED  cargo-sort       have 1.40.0     want 1.58.0\n\
-                 Needs attention: 1 of 1 check. `chock init --global` installs the crates; a tool in tool-versions.env that is not a crate is yours to install.\n",
-            ),
+        let matched = "ok       cargo-sort       1.58.0";
+        let drifted = "DRIFTED  cargo-sort       have 1.40.0     want 1.58.0";
+        let missing = "MISSING  kani             want 0.67.0";
+        let absent = "absent   outpost          build it from its checkout";
+        for ((tool, want), have, row, tally, judged) in [
+            (sort, Some("1.58.0"), matched, &one, pass),
+            (sort, Some("1.40.0"), drifted, &needs, tripped),
+            (kani, None, missing, &needs, tripped),
+            (outpost, None, absent, &none, pass),
         ] {
-            let rows = check(&[pin("cargo-sort", "1.58.0")], &|_| {
-                Some(installed.to_string())
-            });
-            assert_eq!(render(&rows), shown, "{installed}");
+            let rows = check(&[pin(tool, want)], &|_| have.map(str::to_string));
+            let failed: Vec<bool> = rows.iter().map(Row::is_failure).collect();
+            assert_eq!(failed, [judged == tripped], "{row}");
+            assert_eq!(verdict(&rows), judged, "{row}");
+            assert_eq!(render(&rows), format!("  {row}\n{tally}"));
         }
-    }
-
-    #[test]
-    fn a_missing_tool_reports_what_was_wanted_rather_than_only_that_it_is_absent() {
-        let rows = check(&[pin("kani", "0.67.0")], &|_| None);
-        assert_eq!(
-            render(&rows),
-            "  MISSING  kani             want 0.67.0\n\
-             Needs attention: 1 of 1 check. `chock init --global` installs the crates; a tool in tool-versions.env that is not a crate is yours to install.\n"
-        );
-    }
-
-    #[test]
-    fn a_pin_file_that_pins_nothing_says_so_rather_than_reporting_green() {
-        assert_eq!(
-            render(&[]),
-            "tool-versions.env pins no tools — nothing was checked.\n"
-        );
-    }
-
-    #[test]
-    fn the_three_verdicts_map_to_the_three_exit_codes() {
-        let pass = check(&[pin("a", "1.0.0")], &|_| Some("1.0.0".to_string()));
-        let tripped = check(&[pin("a", "1.0.0")], &|_| Some("2.0.0".to_string()));
-        assert_eq!(verdict(&pass), Verdict::Pass);
-        assert_eq!(verdict(&tripped), Verdict::Tripped);
+        let nothing = "tool-versions.env pins no tools — nothing was checked.\n";
+        assert_eq!(render(&[]), nothing);
         assert_eq!(verdict(&[]), Verdict::CannotRun);
-        assert_eq!(
-            [
-                Verdict::Pass.code(),
-                Verdict::Tripped.code(),
-                Verdict::CannotRun.code()
-            ],
-            [0, 1, 2]
-        );
+        let codes = [pass, tripped, Verdict::CannotRun].map(Verdict::code);
+        assert_eq!(codes, [0, 1, 2]);
     }
 
     /// A missing tool trips the gate just as a drifted one does, even one that is on crates.io.
@@ -1852,65 +1800,35 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_nobody_can_fetch_is_absent_rather_than_a_failure() {
-        let rows = check(&[pin("outpost", "0.0.0")], &|_| None);
-        assert_eq!(rows.first().unwrap().status, Status::Unbuilt);
-        assert!(!rows.first().unwrap().is_failure());
-        assert_eq!(verdict(&rows), Verdict::Pass);
-        assert_eq!(
-            render(&rows),
-            "  absent   outpost          build it from its checkout\n\
-             1 check ok. Versions that match tool-versions.env: 0.\n"
-        );
-    }
-
-    #[test]
     fn an_unfetchable_tool_says_in_words_why_it_is_not_a_failure() {
-        assert_eq!(
-            describe(&Status::Unbuilt),
-            "not installed, and not fetchable — build it from its checkout"
-        );
-        assert_eq!(
-            describe(&Status::Unpinned("0.1.0".to_string())),
-            "0.1.0, built from a checkout rather than pinned to a version"
-        );
+        let unbuilt = "not installed, and not fetchable — build it from its checkout";
+        assert_eq!(describe(&Status::Unbuilt), unbuilt);
+        let unpinned = "0.1.0, built from a checkout rather than pinned to a version";
+        assert_eq!(describe(&Status::Unpinned("0.1.0".to_string())), unpinned);
     }
 
+    /// A declared outpost hook that no commit runs is a failure and says what to run, or `doctor`
+    /// exits zero over a hook that checks nothing.
     #[test]
     fn a_declared_outpost_hook_that_no_commit_runs_is_reported() {
         let rows = |standing| outpost_hooks(standing, ".outposthooks.toml");
-        assert_eq!(rows(Some("changed")), [untrusted()]);
-        assert_eq!(rows(Some("untrusted")), rows(Some("changed")));
+        let row = |status| Row {
+            command: "outpost hook".to_string(),
+            status,
+        };
+        let untrusted = [row(Status::Untrusted(".outposthooks.toml".to_string()))];
+        assert_eq!(rows(Some("changed")), untrusted);
+        assert_eq!(rows(Some("untrusted")), untrusted);
         // A trusted hook says so: silence would read the same as a hook nobody looked at.
-        let trusted = Status::Matches("trusted".to_string());
-        assert_eq!(
-            rows(Some("trusted")),
-            [Row {
-                status: trusted,
-                ..untrusted()
-            }]
-        );
+        let trusted = [row(Status::Matches("trusted".to_string()))];
+        assert_eq!(rows(Some("trusted")), trusted);
         // Absent is a tree chock never wired, which is not a hook in a bad state.
         assert_eq!(rows(Some("absent")), Vec::new());
         assert_eq!(rows(None), Vec::new());
-    }
-
-    /// The row of an outpost hook that is not trusted.
-    fn untrusted() -> Row {
-        Row {
-            command: "outpost hook".to_string(),
-            status: Status::Untrusted(".outposthooks.toml".to_string()),
-        }
-    }
-
-    /// A row nothing runs is a failure, or `doctor` exits zero over a hook that checks nothing.
-    #[test]
-    fn an_untrusted_hook_is_a_failure_and_says_what_to_run() {
-        let row = untrusted();
-        assert!(row.is_failure());
-        let shown = render(std::slice::from_ref(&row));
+        assert!(untrusted.iter().all(Row::is_failure));
+        let shown = render(&untrusted);
         assert!(shown.contains("outpost hooks trust"), "{shown}");
-        let json = render_json(std::slice::from_ref(&row), "0.1.0");
+        let json = render_json(&untrusted, "0.1.0");
         assert!(json.contains("not trusted"), "{json}");
     }
 

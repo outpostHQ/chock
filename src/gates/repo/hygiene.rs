@@ -608,12 +608,14 @@ mod tests {
         let root = crate::testdir::make("hygiene-tracked");
         std::fs::write(root.join("server.pem"), "placeholder\n").unwrap();
         std::fs::write(root.join(".env"), "TOKEN=placeholder\n").unwrap();
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("target/out"), "").unwrap();
         git(&root, &["init", "--quiet"]);
-        git(&root, &["add", "server.pem"]);
+        git(&root, &["add", "server.pem", "target/out"]);
         let ctx = listed_by_git(&root);
         let outcome = check(&ctx).unwrap();
         assert!(!outcome.passed);
-        assert_eq!(files(&outcome.findings), ["server.pem"]);
+        assert_eq!(files(&outcome.findings), ["server.pem", "target"]);
     }
 
     /// `git ls-files` reads the index, so the test writes the entries into it, not to disk.

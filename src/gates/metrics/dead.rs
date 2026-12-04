@@ -581,6 +581,7 @@ mod tests {
     }
 
     /// A crate `p` with an empty `src/`, in its own scratch directory.
+    #[cfg(unix)]
     fn crate_p(name: &str) -> crate::testdir::Scratch {
         let dir = crate::testdir::make(name);
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -735,5 +736,9 @@ mod tests {
     #[test]
     fn a_file_the_parser_rejects_stops_the_dead_gate() {
         assert!(read("fn f( {\n").is_err());
+        // The parser drops a shebang line, which the token stream still reads.
+        let err = read("#!/bin/sh \"\nfn f() {}\n").unwrap_err();
+        assert!(err.starts_with("cannot read the token stream"), "{err}");
+        assert!(names_in_test_files(std::path::Path::new("/nonexistent-chock-root")).is_err());
     }
 }

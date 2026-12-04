@@ -55,9 +55,10 @@ pub(in crate::gates::tools) fn for_named(
             _ => word.strip_prefix("--package=").map(str::to_string),
         })
         .collect();
+    // Where it names none, no member is selected and the list stays as it was.
     match metadata {
-        Some(metadata) if !named.is_empty() => for_packages(argv, &named, metadata),
-        _ => argv,
+        Some(metadata) => for_packages(argv, &named, metadata),
+        None => argv,
     }
 }
 

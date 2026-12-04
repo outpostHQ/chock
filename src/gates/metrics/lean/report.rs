@@ -168,9 +168,8 @@ pub fn survey(ctx: &Ctx, asked: Asked, version: &str) -> Result<Report, String> 
     cuts.extend(repeats(&tree, &groups, asked));
     let production = tree.lines.keys().map(|shown| (shown, Code::Production));
     for (shown, code) in production.chain(tree.tests.iter().map(|shown| (shown, Code::Test))) {
-        if let Ok(src) = std::fs::read_to_string(ctx.root.join(shown)) {
-            seen.read(shown, &src, code);
-        }
+        let src = std::fs::read_to_string(ctx.root.join(shown)).unwrap_or_default();
+        seen.read(shown, &src, code);
     }
     cuts.extend(seen.cuts(&tree.lines));
     let whole = |shown: &str| {

@@ -148,10 +148,9 @@ impl Seen {
             {
                 let fields = field_names(&it.fields);
                 (self.structs).push(place(&it.ident.to_string(), shown, it, fields));
-            } else if let Item::Trait(it) = item
-                && code == Code::Production
-            {
-                (self.traits).push(place(&it.ident.to_string(), shown, it, Vec::new()));
+            } else if let Item::Trait(it) = item {
+                let named = || place(&it.ident.to_string(), shown, it, Vec::new());
+                (self.traits).extend((code == Code::Production).then(named));
             } else if let Item::Impl(it) = item {
                 self.implemented(it, shown, code);
             } else if let Item::Mod(it) = item {

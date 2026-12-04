@@ -886,34 +886,28 @@ mod tests {
 
     #[test]
     fn each_verdict_keeps_its_documented_exit_code() {
+        assert_eq!(text_of(Vec::new()), "", "no gate, no tally");
         assert_eq!(Verdict::Pass.code(), 0);
         assert_eq!(Verdict::Tripped.code(), 1);
         assert_eq!(Verdict::CannotRun.code(), 2);
     }
 
+    /// A run carries its worst verdict. Could not run outranks tripped, because it produced no
+    /// number, and a run of no gates passes rather than inventing a failure.
     #[test]
     fn a_run_carries_the_worst_verdict_in_it() {
         use Verdict::{CannotRun, Pass, Tripped};
-        for (two, worst) in [
-            ([Pass, Pass], Pass),
-            ([Pass, Tripped], Tripped),
-            ([Tripped, CannotRun], CannotRun),
-        ] {
-            assert_eq!(Verdict::worst(two), worst, "{two:?}");
+        let cases: [(&[Verdict], Verdict); 5] = [
+            (&[Pass, Pass], Pass),
+            (&[Pass, Tripped], Tripped),
+            (&[Tripped, CannotRun], CannotRun),
+            (&[CannotRun, Tripped, Pass], CannotRun),
+            (&[], Pass),
+        ];
+        for (verdicts, worst) in cases {
+            let carried = Verdict::worst(verdicts.iter().copied());
+            assert_eq!(carried, worst, "{verdicts:?}");
         }
-    }
-
-    #[test]
-    fn could_not_run_outranks_tripped_because_it_produced_no_number() {
-        assert_eq!(
-            Verdict::worst([Verdict::CannotRun, Verdict::Tripped, Verdict::Pass]),
-            Verdict::CannotRun
-        );
-    }
-
-    #[test]
-    fn a_run_of_no_gates_at_all_passes_rather_than_inventing_a_failure() {
-        assert_eq!(Verdict::worst([]), Verdict::Pass);
     }
 
     #[test]
@@ -922,51 +916,29 @@ mod tests {
         assert_eq!(format!("[{:<11}]", Verdict::Pass), "[ok         ]");
     }
 
+    /// A finding renders the form an editor can follow: its file and line, the item it names,
+    /// and `?` where it has neither a file nor an item.
     #[test]
     fn a_finding_renders_the_form_an_editor_can_follow() {
-        assert_eq!(
-            Finding::at("src/a.rs", "comment block of 5 lines")
-                .line(12)
-                .render(),
-            "src/a.rs:12: comment block of 5 lines"
-        );
-    }
-
-    #[test]
-    fn a_finding_about_a_measure_rather_than_a_place_renders_under_its_item() {
-        let finding =
-            Finding::at("", "4 findings, over the recorded 2").item("clippy::redundant_clone");
-        assert_eq!(
-            finding.render(),
-            "clippy::redundant_clone: 4 findings, over the recorded 2"
-        );
-    }
-
-    #[test]
-    fn a_finding_inside_a_file_names_the_item_as_well_as_the_span() {
-        let finding = Finding::at("src/a.rs", "18 cognitive, over the recorded 9")
-            .line(12)
-            .item("parse");
-        assert_eq!(
-            finding.render(),
-            "src/a.rs:12: parse: 18 cognitive, over the recorded 9"
-        );
-    }
-
-    #[test]
-    fn a_finding_with_neither_a_file_nor_an_item_still_renders_its_message() {
-        assert_eq!(
-            Finding::at("", "something moved").render(),
-            "?: something moved"
-        );
-    }
-
-    #[test]
-    fn a_finding_with_no_line_names_the_file_alone() {
-        assert_eq!(
-            Finding::at("Cargo.toml", "no [profile.release]").render(),
-            "Cargo.toml: no [profile.release]"
-        );
+        let at = |file: &str, line: Option<u32>, item: Option<&str>| {
+            let found = Finding::at(file, "4 moved");
+            let finding = line.into_iter().fold(found, Finding::line);
+            item.into_iter().fold(finding, Finding::item).render()
+        };
+        for (file, line, item, shown) in [
+            ("src/a.rs", Some(12), None, "src/a.rs:12: 4 moved"),
+            (
+                "",
+                None,
+                Some("clippy::needless"),
+                "clippy::needless: 4 moved",
+            ),
+            ("a.rs", Some(12), Some("parse"), "a.rs:12: parse: 4 moved"),
+            ("", None, None, "?: 4 moved"),
+            ("Cargo.toml", None, None, "Cargo.toml: 4 moved"),
+        ] {
+            assert_eq!(at(file, line, item), shown, "{shown}");
+        }
     }
 
     #[test]
@@ -1215,94 +1187,71 @@ mod tests {
         assert!(text.contains("1 gate ok."), "{text}");
     }
 
-    /// Each gate words the refusal its own way, so the shared cause is read from the compiler's output.
+    /// Gates refused for one cause, read from the tool's own words, name it once beneath the
+    /// tally, a compile error first; one refusal, or a missing tool, adds no line.
     #[test]
-    fn several_gates_refused_by_one_compile_error_say_so_once_beneath_the_tally() {
-        let text = text_of(vec![
-            refused(
-                "machete",
-                "cargo machete could not run: error: could not compile `chock` (lib)",
-            ),
-            refused(
-                "coverage",
-                "the coverage run failed: error[E0425]: cannot find function `f` in this scope",
-            ),
-            refused(
-                "idempotent",
-                "the suite fails on its first run, so a second says nothing",
-            ),
-        ]);
-        assert!(
-            text.contains("2 of those could not run because this tree does not compile"),
-            "{text}"
-        );
-        assert!(text.contains("cargo check --all-targets"), "{text}");
-    }
-
-    #[test]
-    fn several_gates_refused_by_one_failing_suite_say_so_once_beneath_the_tally() {
+    fn gates_refused_for_one_cause_name_it_once_beneath_the_tally() {
         let mut failed = GateReport::new("test", Verdict::Tripped, "chock run test");
         failed.findings = vec![Finding::at("", "this test failed").item("a_case")];
-        let text = text_of(vec![
-            failed,
-            refused(
-                "coverage",
-                "the coverage run failed, so there is nothing to measure: error: test run failed",
-            ),
-            refused(
-                "crap",
-                "the coverage run failed, so there is nothing to measure: error: test run failed",
-            ),
-        ]);
-        assert!(
-            text.contains(
-                "2 of those could not run because this project's own suite does not pass"
-            ),
-            "{text}"
+        let (suite, unfound) = (
+            "error: test run failed",
+            "error[E0425]: cannot find function",
         );
-        assert!(text.contains("chock run test"), "{text}");
-    }
-
-    #[test]
-    fn a_tree_that_does_not_compile_is_named_ahead_of_a_suite_that_could_not_run() {
-        let text = text_of(vec![
-            refused("machete", "error[E0425]: cannot find function `f`"),
-            refused(
-                "binsize",
-                "the release build failed: error[E0432]: unresolved import",
+        let line = |because: &str, names: &str| {
+            let one = "which is one problem and not 2";
+            Some(format!(
+                "2 of those could not run because {because}, {one}. {names}"
+            ))
+        };
+        let compiling = line(
+            "this tree does not compile",
+            "`cargo check --all-targets` names it.",
+        );
+        let measured = "nothing measured over a failing suite would mean anything.";
+        let own = "this project's own suite does not pass here";
+        let passing = line(own, &format!("`chock run test` names it, and {measured}"));
+        let first = "the suite fails on its first run, so a second says nothing";
+        let missing = |tool: &str| refused(tool, "it is not installed");
+        let cases = [
+            (
+                "compile",
+                vec![
+                    refused("machete", "error: could not compile `chock`"),
+                    refused("coverage", unfound),
+                    refused("idempotent", first),
+                ],
+                compiling.clone(),
             ),
-            refused(
-                "coverage",
-                "the coverage run failed: error: test run failed",
+            (
+                "suite",
+                vec![failed, refused("coverage", suite), refused("crap", suite)],
+                passing,
             ),
-            refused("crap", "the coverage run failed: error: test run failed"),
-        ]);
-        assert!(text.contains("does not compile"), "{text}");
-        assert!(!text.contains("own suite does not pass"), "{text}");
-    }
-
-    #[test]
-    fn a_single_refusal_is_left_to_name_itself() {
-        let text = text_of(vec![refused(
-            "coverage",
-            "the coverage run failed: error: test run failed",
-        )]);
-        assert!(!text.contains("which is one problem"), "{text}");
-    }
-
-    /// A missing tool is not a compile failure, however many gates it refuses.
-    #[test]
-    fn a_single_compile_refusal_and_a_refusal_of_another_kind_add_no_line() {
-        let one = run_of(vec![refused(
-            "coverage",
-            "error[E0425]: cannot find function `f`",
-        )]);
-        assert_eq!(one.not_compiling(), None);
-        let other = run_of(vec![
-            refused("acl", "cargo-acl is not installed"),
-            refused("machete", "cargo-machete is not installed"),
-        ]);
-        assert_eq!(other.not_compiling(), None);
+            (
+                "both",
+                vec![
+                    refused("machete", unfound),
+                    refused("binsize", "error[E0432]: unresolved import"),
+                    refused("coverage", suite),
+                    refused("crap", suite),
+                ],
+                compiling,
+            ),
+            ("one suite", vec![refused("coverage", suite)], None),
+            ("one compile", vec![refused("coverage", unfound)], None),
+            ("tools", vec![missing("acl"), missing("machete")], None),
+        ];
+        for (case, gates, want) in cases {
+            let run = run_of(gates);
+            let text = run.render(Rows::Every, Leaves::default());
+            assert_eq!(run.not_compiling(), want, "{case}");
+            let lines = text.matches("of those could not run").count();
+            assert_eq!(lines, usize::from(want.is_some()), "{case}: {text}");
+            assert!(
+                want.is_none_or(|line| text.contains(&line)),
+                "{case}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -1677,27 +1626,20 @@ mod tests {
             settled.written(&root, "0.1.0", committing, &[])
         };
         let said = "wrote the first record for typos";
-        assert_eq!(
-            written(Gating::Commit),
-            format!("{said}; {file} is in this commit")
+        let (staged, unstaged) = (
+            format!("{said}; {file} is in this commit"),
+            format!("{said}; commit {file} with this change"),
         );
-        assert_eq!(
-            git(&["diff", "--cached", "--name-only"]),
-            format!("{file}\n")
-        );
+        let index = || git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(written(Gating::Commit), staged);
+        assert_eq!(index(), format!("{file}\n"));
         git(&["reset", "--quiet"]);
         git(&["checkout", "--", file]);
-        assert_eq!(
-            written(Gating::Other),
-            format!("{said}; commit {file} with this change")
-        );
-        assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
+        assert_eq!(written(Gating::Other), unstaged);
+        assert_eq!(index(), "");
         // The file now holds the run's own write, which nobody staged.
-        assert_eq!(
-            written(Gating::Commit),
-            format!("{said}; commit {file} with this change")
-        );
-        assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
+        assert_eq!(written(Gating::Commit), unstaged);
+        assert_eq!(index(), "");
     }
 
     /// Under `git commit --only` the hook stages into `next-index-*`, and `index.lock` becomes the

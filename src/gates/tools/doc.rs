@@ -24,11 +24,7 @@ pub(super) fn check(ctx: &Ctx) -> Result<Outcome, String> {
 fn scopes(metadata: &str) -> Result<Vec<Option<String>>, String> {
     let metadata: Metadata = serde_json::from_str(metadata)
         .map_err(|e| format!("cargo documentation metadata is unreadable: {e}"))?;
-    let packages: Vec<&Package> = metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.workspace_members.contains(&p.id))
-        .collect();
+    let packages: Vec<&Package> = crate::gates::cargo::members(&metadata).collect();
     let mut owners = BTreeMap::new();
     let mut collision = false;
     for package in &packages {

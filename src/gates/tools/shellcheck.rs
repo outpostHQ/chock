@@ -206,6 +206,8 @@ mod tests {
         assert!(none.contains("tracks no shell script"), "{none}");
     }
 
+    /// A repository with no script is no count, and a clean script is no debt where shellcheck is
+    /// installed.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_repository_with_no_script_is_no_count() {
@@ -214,6 +216,11 @@ mod tests {
         ctx.vcs = Some(crate::project::vcs::Kind::Git);
         let said = inspect(&ctx).err().unwrap_or_default();
         assert!(said.contains("tracks no shell script"), "{said}");
+        let clean = crate::testdir::repo("shellcheck-clean", &[("run.sh", "#!/bin/sh\necho ok\n")]);
+        ctx.root = clean.to_path_buf();
+        let installed = exec::tool(&clean, "shellcheck", &["--version"]).is_ok();
+        let debt = inspect(&ctx).map(|found| found.debt.len());
+        assert_eq!(debt == Ok(0), installed, "{debt:?}");
     }
 
     #[test]

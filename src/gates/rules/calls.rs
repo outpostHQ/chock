@@ -127,7 +127,7 @@ fn nested(id: Id) {
 }
 fn closure(id: Id) {
     let run = || store::delete(id);
-    run();
+    run(); (run)();
 }
 impl Names {
     fn take(&self) { self.reserve_name("a"); }

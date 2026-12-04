@@ -220,10 +220,7 @@ pub fn render_json(hits: &[Block], root: &Path, chock_version: &str) -> String {
         .map(|hit| {
             let message = format!("comment block of {} lines, over {MAX_BLOCK}", hit.length);
             let at = Finding::at(&crate::project::relative(root, &hit.file), &message);
-            match u32::try_from(hit.line) {
-                Ok(line) => at.line(line),
-                Err(_) => at,
-            }
+            at.line(u32::try_from(hit.line).unwrap_or(u32::MAX))
         })
         .collect();
     Run::new(chock_version, vec![report]).render_json()
@@ -421,18 +418,7 @@ mod tests {
 
     #[test]
     fn the_report_names_each_file_relative_to_the_root_with_its_line() {
-        let hits = vec![
-            Block {
-                file: PathBuf::from("/w/src/a.rs"),
-                line: 4,
-                length: 5,
-            },
-            Block {
-                file: PathBuf::from("/w/justfile"),
-                line: 1,
-                length: 3,
-            },
-        ];
+        let hits = vec![block("/w/src/a.rs", 4, 5), block("/w/justfile", 1, 3)];
         assert_eq!(
             render(&hits, Path::new("/w")),
             "2 comment blocks over 2 lines.\n\
@@ -493,14 +479,12 @@ mod tests {
                 ("e_real.rs", OVER_LIMIT),
             ],
         );
-        assert_eq!(
-            scan(&dir).unwrap(),
-            vec![Block {
-                file: dir.join("e_real.rs"),
-                line: 1,
-                length: 3,
-            }]
-        );
+        assert_eq!(scan(&dir).unwrap(), [block(dir.join("e_real.rs"), 1, 3)]);
+    }
+
+    fn block(file: impl Into<PathBuf>, line: usize, length: usize) -> Block {
+        let file = file.into();
+        Block { file, line, length }
     }
 
     #[cfg(unix)]

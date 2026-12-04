@@ -776,6 +776,19 @@ esac
             format!("  FAILED    p 1 — cannot unpack {}", archive.display())
         );
         assert!(!part.exists(), "the half fetch stayed");
+        #[cfg(unix)]
+        {
+            let tools_of_p = part.parent().unwrap();
+            std::fs::create_dir_all(tools_of_p).unwrap();
+            crate::setup::testing::set_mode(tools_of_p, 0o555);
+            let locked = fetched(pin("https://x/p.jar", ABC));
+            crate::setup::testing::set_mode(tools_of_p, 0o755);
+            let locked = locked.unwrap_err();
+            assert!(
+                locked.starts_with("  FAILED    p 1 — cannot write "),
+                "{locked}"
+            );
+        }
         let bad = parse(&pin("https://x/bad.jar", ABC)).unwrap().remove(0);
         let refused = fetch_into(&bad.here().unwrap().unwrap(), &root, &tools).unwrap_err();
         assert_eq!(

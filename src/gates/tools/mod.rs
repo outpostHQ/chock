@@ -973,7 +973,7 @@ fn declared_version(line: &str) -> Option<String> {
 mod tests {
     use super::suite::*;
     use super::*;
-    use crate::gates::testing::{assert_rendered, ran, root};
+    use crate::gates::testing::{FIXTURE, assert_rendered, ran, root};
 
     /// Every gate this file defines, so a test can hold them all to the same rules.
     fn all() -> [&'static Gate; 14] {
@@ -995,6 +995,16 @@ mod tests {
         ]
     }
 
+    /// `lint` formats, then runs clippy, on a real crate; a clean one passes both.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_clean_crate_passes_formatting_and_clippy() {
+        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "pub fn f() {}\n")];
+        let dir = crate::testdir::tree("lint-clean", &files);
+        let outcome = lint(&Ctx::at(&dir));
+        assert!(outcome.as_ref().is_ok_and(|it| it.passed), "{outcome:?}");
+    }
+
     #[test]
     fn acl_receives_named_features_and_refuses_scopes_its_tool_cannot_express() {
         let base = ["acl", "--no-ui", "--quiet", "--fail-on-warnings"];
@@ -1013,59 +1023,44 @@ mod tests {
         }
     }
 
+    /// Each span is read as a navigable finding: rustc's shape, codespan's (real cargo-deny 0.20.2
+    /// output) with the rule or advisory someone would search for, every span, and a `./` path.
     #[test]
-    fn a_rustc_shaped_span_becomes_a_navigable_finding() {
-        let text = "warning: length comparison to zero\n  --> /w/proj/src/a.rs:7:8\n";
-        let found = spans(text, root());
-        let said = Finding::rendered(&found);
-        assert_eq!(said, ["src/a.rs:7: length comparison to zero"]);
+    fn each_span_becomes_a_navigable_finding() {
+        let rustc = "warning: length comparison to zero\n  --> /w/proj/src/a.rs:7:8\n";
+        let codespan = "warning[license-not-encountered]: license was not encountered\n   \u{250c}\u{2500} /w/proj/deny.toml:13:6\n   \u{2502}\n";
+        let advisory = "error[vulnerability]: a crate has a known vulnerability\n   \u{250c}\u{2500} /w/proj/Cargo.lock:42:1\n";
+        let two = "error: one\n --> /w/proj/a.rs:1:1\nerror: two\n --> /w/proj/b.rs:2:1\n";
+        let cases: [(&str, &[&str]); 5] = [
+            (rustc, &["src/a.rs:7: length comparison to zero"]),
+            (
+                codespan,
+                &["deny.toml:13: license-not-encountered: license was not encountered"],
+            ),
+            (
+                advisory,
+                &["Cargo.lock:42: vulnerability: a crate has a known vulnerability"],
+            ),
+            (two, &["a.rs:1: one", "b.rs:2: two"]),
+            ("error: typo\n  --> ./src/a.rs:3:9\n", &["src/a.rs:3: typo"]),
+        ];
+        for (text, said) in cases {
+            assert_eq!(Finding::rendered(&spans(text, root())), said, "{text}");
+        }
     }
 
-    /// Real cargo-deny 0.20.2 output.
+    /// A note or a help line, a span whose line is no number, and output with no span at all name
+    /// no finding: a line is skipped rather than guessed.
     #[test]
-    fn a_span_in_codespan_shape_is_read_and_keeps_the_rule_that_found_it() {
-        let text = "warning[license-not-encountered]: license was not encountered\n   \u{250c}\u{2500} /w/proj/deny.toml:13:6\n   \u{2502}\n";
-        assert_eq!(
-            Finding::rendered(&spans(text, root())),
-            vec!["deny.toml:13: license-not-encountered: license was not encountered"]
-        );
-    }
-
-    #[test]
-    fn an_advisory_keeps_the_identifier_someone_would_search_for() {
-        let text = "error[vulnerability]: a crate has a known vulnerability\n   \u{250c}\u{2500} /w/proj/Cargo.lock:42:1\n";
-        let found = spans(text, root());
-        let item = found.first().and_then(|finding| finding.item.as_deref());
-        assert_eq!(item, Some("vulnerability"));
-    }
-
-    #[test]
-    fn a_note_or_a_help_line_names_no_finding() {
-        let text = "note[something]: for more information\n   \u{250c}\u{2500} /w/proj/a.rs:1:1\n";
-        assert_eq!(spans(text, root()), vec![]);
-    }
-
-    #[test]
-    fn every_span_in_the_output_is_reported_not_only_the_first() {
-        let text = "error: one\n --> /w/proj/a.rs:1:1\nerror: two\n --> /w/proj/b.rs:2:1\n";
-        let found = Finding::rendered(&spans(text, root()));
-        assert_eq!(found, vec!["a.rs:1: one", "b.rs:2: two"]);
-    }
-
-    #[test]
-    fn a_path_written_relative_with_a_dot_slash_loses_it() {
-        let found = spans("error: typo\n  --> ./src/a.rs:3:9\n", root());
-        assert_eq!(found.first().unwrap().file, "src/a.rs");
-    }
-
-    #[test]
-    fn a_span_whose_line_is_not_a_number_is_skipped_rather_than_guessed() {
-        assert_eq!(spans("error: x\n --> src/a.rs:nine:1\n", root()), vec![]);
-    }
-
-    #[test]
-    fn output_with_no_spans_at_all_yields_no_findings() {
-        assert_eq!(spans("everything is fine\n", root()), vec![]);
+    fn output_with_no_span_to_read_yields_no_findings() {
+        let note = "note[something]: for more information\n   \u{250c}\u{2500} /w/proj/a.rs:1:1\n";
+        for text in [
+            note,
+            "error: x\n --> src/a.rs:nine:1\n",
+            "everything is fine\n",
+        ] {
+            assert_eq!(spans(text, root()), vec![], "{text}");
+        }
     }
 
     #[test]
@@ -1265,6 +1260,12 @@ mod tests {
             configured_rustflags(&dir, &encoded),
             owned(&["-Za", "-C b"])
         );
+        // One string is split as cargo splits it, and a value of no other shape gives no flags.
+        for (written, read) in [("\"-Za -Cb\"", owned(&["-Za", "-Cb"])), ("1", None)] {
+            let config = format!("[build]\nrustflags = {written}\n");
+            let dir = crate::testdir::tree("rustflags-shape", &[(".cargo/config.toml", &config)]);
+            assert_eq!(configured_rustflags(&dir, &|_| None), read, "{written}");
+        }
     }
 
     /// The promise is the package's own `rust-version`, or, in the common workspace layout, the
@@ -1449,7 +1450,8 @@ mod tests {
         assert_eq!(without_unified(found, &both), Outcome::passed());
     }
 
-    /// The shape `--output json` prints, from cargo-udeps 0.1.61's own `Outcome`.
+    /// The shape `--output json` prints, from cargo-udeps 0.1.61's own `Outcome`; a run that named
+    /// nothing could not run.
     #[test]
     fn a_deep_unused_dependency_names_the_table_that_declares_it() {
         let json = r#"{"success":false,"unused_deps":{"p 0.1.0 (path+file:///w)":
@@ -1469,10 +1471,6 @@ mod tests {
                 "Cargo.toml: tempfile: nothing compiled from this crate uses this dev-dependencies entry"
             ]
         );
-    }
-
-    #[test]
-    fn a_deep_run_that_named_nothing_could_not_run() {
         let empty = r#"{"success":true,"unused_deps":{},"note":null}"#;
         assert!(read_udeps(empty, Path::new("/w")).is_err());
         assert!(read_udeps("not json", Path::new("/w")).is_err());
@@ -1552,14 +1550,11 @@ mod tests {
         }
     }
 
+    /// Nothing misspelled measures nothing; a config typos cannot parse stops the gate rather than
+    /// measuring zero.
     #[test]
-    fn a_tree_with_nothing_misspelled_measures_nothing() {
+    fn typos_measures_zero_only_where_it_ran() {
         assert_eq!(read_typos(&ran("", Some(0))).unwrap(), Series::new());
-    }
-
-    /// typos exits 78, printing nothing, over a config it cannot parse.
-    #[test]
-    fn a_config_typos_cannot_parse_stops_the_gate_rather_than_measuring_zero() {
         let err = read_typos(&ran("", Some(78))).unwrap_err();
         assert_eq!(err, "typos could not run: it broke");
     }
@@ -1942,11 +1937,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_every_dependency_stays_inside_passes() {
-        assert!(read_acl(&ran("", Some(0))).unwrap().passed);
-    }
-
-    #[test]
     fn a_tree_with_no_policy_file_could_not_run_rather_than_tripping() {
         for said in [
             "Config file `cackle.toml` not found",
@@ -1972,6 +1962,7 @@ mod tests {
         );
         let found = read_acl(&out).unwrap();
         assert!(!found.passed);
+        assert!(read_acl(&ran("", Some(0))).unwrap().passed);
         assert_rendered(
             &found.findings,
             &[
@@ -1981,24 +1972,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_tree_with_no_config_could_not_run_rather_than_passing() {
-        let mut out = ran("", Some(255));
-        out.stderr = "Error: Failed to open /x/cackle.toml: No such file".to_string();
-        let err = read_acl(&out).unwrap_err();
-        assert!(err.contains("no cackle.toml"), "{err}");
-        assert!(err.contains("--auto-accept-fixes"), "{err}");
-    }
-
+    /// Only a failure to open the config itself reads as the config being absent; another file, a
+    /// newer config and a refusal naming no package could not run either, and none is a pass.
     #[test]
     fn only_a_failure_to_open_the_config_itself_reads_as_the_config_being_absent() {
-        let mut other = ran("", Some(255));
-        other.stderr = "Error: Failed to open /x/lcov.info: No such file".to_string();
-        assert!(!read_acl(&other).unwrap_err().contains("no cackle.toml"));
-
-        let mut named = ran("", Some(255));
-        named.stderr = "Error: cackle.toml is version 3, which is newer".to_string();
-        assert!(!read_acl(&named).unwrap_err().contains("no cackle.toml"));
+        for (said, absent) in [
+            ("Error: Failed to open /x/cackle.toml: No such file", true),
+            ("Error: Failed to open /x/lcov.info: No such file", false),
+            ("Error: cackle.toml is version 3, which is newer", false),
+            ("something went wrong\n", false),
+        ] {
+            let mut out = ran("", Some(255));
+            out.stderr = said.to_string();
+            let err = read_acl(&out).unwrap_err();
+            assert_eq!(err.contains("no cackle.toml"), absent, "{said}: {err}");
+            assert_eq!(err.contains("--auto-accept-fixes"), absent, "{err}");
+        }
     }
 
     #[test]
@@ -2015,49 +2004,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_refusal_naming_no_package_is_refused_rather_than_reported_as_a_finding() {
-        let out = ran("something went wrong\n", Some(255));
-        assert!(read_acl(&out).is_err());
-    }
-
-    #[test]
-    fn a_manifest_cargo_sort_accepts_measures_nothing() {
-        assert_eq!(read_sort(&ran("", Some(0))).unwrap(), Series::new());
-    }
-
+    /// An unsorted manifest is keyed by the package cargo-sort names; a clean run and the summary
+    /// line cargo-sort ends with, which names no package, are no key.
     #[test]
     fn an_unsorted_manifest_is_keyed_by_the_package_cargo_sort_names() {
-        let out = coloured("Dependencies for chock are not sorted");
-        let series = read_sort(&out).unwrap();
-        assert_eq!(series.get("chock"), Some(1));
-    }
-
-    /// cargo-sort ends with a summary line that names no package.
-    #[test]
-    fn the_trailing_summary_line_is_not_a_second_key() {
+        assert_eq!(read_sort(&ran("", Some(0))).unwrap(), Series::new());
         let mut out = coloured("Dependencies for chock are not sorted");
+        assert_eq!(read_sort(&out).unwrap().get("chock"), Some(1));
         out.stderr
             .push_str("error: Some Cargo.toml files are not sorted or formatted\n");
         let series = read_sort(&out).unwrap();
         assert_eq!(series.0.keys().cloned().collect::<Vec<_>>(), ["chock"]);
     }
 
+    /// An objection naming no package, a refusal with no message, and a cut objection, whose count
+    /// would be partial, are each a gate that could not measure.
     #[test]
-    fn an_objection_naming_no_package_could_not_be_measured() {
-        assert!(read_sort(&coloured("something broke")).is_err());
-    }
-
-    #[test]
-    fn a_refusal_with_no_message_is_a_gate_that_could_not_measure() {
-        let why = read_sort(&ran("", Some(1))).unwrap_err();
-        assert!(why.contains("without saying which"), "{why}");
-    }
-
-    #[test]
-    fn a_cut_objection_from_cargo_sort_is_refused_since_its_count_would_be_partial() {
-        let why = read_sort(&ran("", Some(1)).cut_off()).unwrap_err();
-        assert!(why.contains("printed more than chock keeps"), "{why}");
+    fn a_cargo_sort_refusal_chock_cannot_place_could_not_measure() {
+        let cut = ran("", Some(1)).cut_off();
+        for (out, said) in [
+            (coloured("something broke"), ""),
+            (ran("", Some(1)), "without saying which"),
+            (cut, "printed more than chock keeps"),
+        ] {
+            let why = read_sort(&out).unwrap_err();
+            assert!(why.contains(said), "{why}");
+        }
     }
 
     const FAILED_TEST: &str = "        FAIL [   0.004s] chock a_rule_that_holds\n";

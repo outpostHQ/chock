@@ -66,7 +66,7 @@ A push runs the suite once, and only for the packages that the change reaches.
   members it runs.
 - **Everything runs** when the branch has no upstream, nothing changed, or a change reaches every
   member. A change to `Cargo.toml` or `Cargo.lock` at the root, a toolchain file, `.cargo/config`,
-  `.config/nextest.toml`, `.chock/config.json`, or a file that no member holds also runs everything.
+  nextest's own config file, `.chock/config.json`, or a file that no member holds also runs everything.
   So does a `runner` or `coverage` command of your own, because chock cannot narrow it.
 - **CI runs every package.** A narrowed run writes no first record, and `chock run` never narrows.
 

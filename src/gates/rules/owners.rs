@@ -190,7 +190,7 @@ mod tests {
         let src = "use std::env;\nuse std::env::var as get;\nconst HOME: &str = \"HOME\";\n\
                    fn f(name: &str) {\n    env::var(\"PATH\");\n    get(&(HOME));\n\
                    std::env::var(name);\n    env::var(config::KEY_2);\n    env::var(Key); env::var(<T as K>::KEY_3);\n\
-                   cfg.lookup(\"PATH\");\n    std::env::var_os(\"PATH\");\n    env::var(x_Y); env::var(1);\n}\n\
+                   cfg.lookup(\"PATH\");\n    std::env::var_os(\"PATH\");\n    env::var(x_Y); env::var(1); env::var(x.y()); (get)(1);\n}\n\
                    #[cfg(test)]\nmod tests { fn t() { std::env::var(\"PATH\"); } }\n\
                    #[test]\nfn t() { std::env::var(\"PATH\"); }\n";
         let quoted = |text: &str| format!("{text:?}");

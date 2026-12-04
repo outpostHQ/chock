@@ -40,11 +40,7 @@ pub fn faults(metadata_json: &str) -> Result<Vec<Finding>, String> {
     let metadata = Metadata::parse(metadata_json)?;
     let mut found = Vec::new();
     // A transitive dependency's manifest is not this project's to fix.
-    for package in metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.workspace_members.contains(&p.id))
-    {
+    for package in super::members(&metadata) {
         for dependency in &package.dependencies {
             if let Some(problem) = fault_in(dependency) {
                 found.push(Finding::at(MANIFEST, &problem).item(&format!(
@@ -83,14 +79,8 @@ pub fn pinned_to_a_revision(source: &str) -> bool {
         return false;
     };
     let query = query_and_fragment.split('#').next().unwrap_or_default();
-    let mut parameters = query.split('&');
-    let Some(parameter) = parameters.next() else {
-        return false;
-    };
-    if parameters.next().is_some() {
-        return false;
-    }
-    let Some(("rev", revision)) = parameter.split_once('=') else {
+    // A second parameter leaves its `&` in the revision, which then is not a hash.
+    let Some(("rev", revision)) = query.split_once('=') else {
         return false;
     };
     revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
@@ -154,8 +144,13 @@ mod tests {
 
     #[test]
     fn a_revision_alongside_a_branch_is_not_a_pin_because_the_branch_moves() {
-        let source = format!("git+https://e.com/x?branch=main&rev={REV}");
-        assert!(!pinned_to_a_revision(&source));
+        for query in [
+            format!("branch=main&rev={REV}"),
+            format!("rev={REV}&branch=main"),
+        ] {
+            let source = format!("git+https://e.com/x?{query}");
+            assert!(!pinned_to_a_revision(&source), "{source}");
+        }
     }
 
     #[test]

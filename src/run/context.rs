@@ -551,6 +551,16 @@ mod tests {
         assert_eq!(Scope::default().named_for("test"), None);
     }
 
+    /// A file that is not text stops the read, and the error names it.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_file_that_does_not_read_as_text_is_named() {
+        let dir = crate::testdir::make("context-texts");
+        std::fs::write(dir.join("a.bin"), [0xff, 0xfe]).unwrap();
+        let read = Ctx::at(&dir).texts(&|_, _| true).unwrap_err();
+        assert!(read.starts_with("could not read a.bin: "), "{read}");
+    }
+
     #[test]
     fn the_leaks_a_project_accepted_reach_the_history_gate() {
         let fixture = Accepted {

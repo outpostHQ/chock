@@ -516,6 +516,11 @@ mod tests {
             ["src/a.rs:3: comment block of 3 lines, over 2"]
         );
         assert_eq!(traced("complexity"), Vec::<String>::new());
+        let exempt = format!("// slop-ok-file: generated\n{HELD}");
+        assert_eq!(occurrences("slop", "src/a.rs", &exempt, &exists), []);
+        let branchy = format!("fn f(a: bool) {{\n{}}}\n", "if a { g(); }\n".repeat(16));
+        let complex = "src/a.rs:1: f: 16 cognitive, over 15".to_string();
+        assert!(rendered("src/a.rs", &branchy).contains(&complex));
     }
 
     #[test]
@@ -562,6 +567,10 @@ mod tests {
         );
         let traced = Finding::rendered(&behind_held(&dir, &passed));
         assert_eq!(traced, ["src/a.rs:3: comment block of 3 lines, over 2"]);
+        put_record(&dir, &holding(&[("citations", "src/a.rs", 2)]));
+        let cited = crate::run::report::GateReport::new("citations", passed.verdict, "");
+        let missing = "src/a.rs:1: names `src/here.rs`, which is not in the repository";
+        assert!(Finding::rendered(&behind_held(&dir, &cited)).contains(&missing.to_string()));
         assert_eq!(behind_held(&dir.join("nowhere"), &passed), Vec::new());
         passed.findings = vec![Finding::at("src/a.rs", "tripped")];
         assert_eq!(
@@ -974,6 +983,9 @@ mod tests {
     )]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_second_firing_moves_the_record_the_first_one_left() {
+        let blocked = crate::testdir::tree("edited-no-heartbeat", &[(".chock", "")]);
+        note_firing(&blocked);
+        assert!(since_firing(&blocked).is_none(), "{blocked:?}");
         let dir = crate::testdir::make("edited-heartbeat");
         note_firing(&dir);
         let first = std::fs::read_to_string(dir.join(HEARTBEAT)).unwrap();
@@ -1009,29 +1021,21 @@ mod tests {
         assert_eq!(since_firing(&dir), None);
     }
 
+    /// The file is read from the tool's JSON in either spelling of its fields, or from a bare path
+    /// piped by any editor; a write chock has no rule for names no file and is no failure.
     #[test]
-    fn the_file_a_hook_names_is_read_out_of_the_tools_own_json() {
-        let call = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/a.rs"}}"#;
-        assert_eq!(edited_path(call), Ok(Some("src/a.rs".to_string())));
-    }
-
-    /// Copilot CLI spells the same fields in camelCase.
-    #[test]
-    fn a_host_spelling_the_same_fields_the_other_way_is_read_the_same() {
+    fn the_file_a_hook_names_is_read_out_of_its_json_or_its_bare_path() {
+        let snake = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/a.rs"}}"#;
         let camel = r#"{"toolName":"Edit","toolInput":{"filePath":"src/a.rs"}}"#;
-        assert_eq!(edited_path(camel), Ok(Some("src/a.rs".to_string())));
-    }
-
-    /// Any editor can use the hook by piping the bare path.
-    #[test]
-    fn a_hook_that_names_the_path_and_nothing_else_is_read_the_same_way() {
-        assert_eq!(edited_path("src/a.rs\n"), Ok(Some("src/a.rs".to_string())));
-    }
-
-    #[test]
-    fn a_write_chock_has_no_rule_for_names_no_file_and_is_not_a_failure() {
         let image = r#"{"tool_name":"Write","tool_input":{"file_path":"logo.png"}}"#;
-        assert_eq!(edited_path(image), Ok(None));
+        for (said, want) in [
+            (snake, Some("src/a.rs")),
+            (camel, Some("src/a.rs")),
+            ("src/a.rs\n", Some("src/a.rs")),
+            (image, None),
+        ] {
+            assert_eq!(edited_path(said), Ok(want.map(str::to_string)), "{said}");
+        }
     }
 
     #[test]
@@ -1048,10 +1052,7 @@ mod tests {
                 "{said}: {err}"
             );
         }
-    }
-
-    #[test]
-    fn a_refusal_quotes_what_the_hook_actually_said() {
+        // A refusal quotes what the hook said.
         let err = edited_path(r#"{"tool_name":"Bash"}"#).unwrap_err();
         assert!(err.ends_with(r#"was given: {"tool_name":"Bash"}"#), "{err}");
     }

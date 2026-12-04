@@ -382,9 +382,7 @@ pub fn walked(
         .filter(|path| {
             let shown = relative(root, path);
             let mut parts: Vec<&str> = shown.split('/').collect();
-            let Some(name) = parts.pop() else {
-                return false;
-            };
+            let name = parts.pop().unwrap_or_default();
             parts.iter().all(|dir| enter(dir)) && keep(name, path)
         })
         .cloned()
@@ -802,27 +800,19 @@ mod tests {
 
     #[test]
     fn only_the_gitignore_patterns_git_and_chock_agree_on_are_read() {
+        // A comment, a negation, a glob and a nested path are left walked, and each line after
+        // one that is passed over is still read.
         let held = ignored_dirs(
-            "# a comment\n\
-             \n\
-             /anchored/\n\
-             /also-anchored\n\
-             anywhere/\n\
-             !negated/\n\
-             glob*/\n\
-             deep/nested/\n\
-             /\n",
+            "# a comment\n/anchored/\n!negated/\n\nglob*/\nanywhere/\n\
+             deep/nested/\n/\n/also-anchored\n",
         );
-        assert!(held.holds("anchored", "anchored"));
-        assert!(held.holds("also-anchored", "also-anchored"));
+        let set = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        let (anchored, named) = (set(&["also-anchored", "anchored"]), set(&["anywhere"]));
+        assert_eq!(held, Ignored { anchored, named });
         // Anchored means the root's own, so the same name deeper is still walked.
         assert!(!held.holds("crates/a/anchored", "anchored"));
         // No slash in the pattern: matched at any depth, as git does.
         assert!(held.holds("crates/a/anywhere", "anywhere"));
-        // A negation, a glob and a nested path are all left walked.
-        assert!(!held.holds("negated", "negated"));
-        assert!(!held.holds("globbed", "globbed"));
-        assert!(!held.holds("deep/nested", "nested"));
     }
 
     #[test]
@@ -866,10 +856,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_to_a_file_is_still_a_file_the_walk_keeps() {
+    fn a_link_to_a_file_is_still_a_file_the_walk_keeps_and_a_link_to_nothing_stops_a_read() {
         let dir = crate::testdir::tree("project-walk-symlink-file", &[("real.rs", "")]);
         std::os::unix::fs::symlink(dir.join("real.rs"), dir.join("linked.rs")).unwrap();
         assert_eq!(reached(&dir), ["linked.rs", "real.rs"]);
+        std::os::unix::fs::symlink(dir.join("gone.rs"), dir.join("dangling.rs")).unwrap();
+        let err = read_tree(&dir, &|_| true, &rust_source).unwrap_err();
+        assert!(err.starts_with("cannot read "), "{err}");
     }
 
     #[test]
@@ -988,6 +981,21 @@ mod tests {
         assert_eq!(tree.get("bad.rs"), Some(&None));
     }
 
+    /// The shared listing answers its own root, without the bookkeeping; another root is walked.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_root_other_than_the_listings_is_walked_rather_than_filtered_from_it() {
+        let held = std::sync::OnceLock::new();
+        let found = |root: &Path| -> Vec<String> {
+            let files = walked(&held, root, &|_| true, &|_, _| true).unwrap();
+            files.iter().map(|path| relative(root, path)).collect()
+        };
+        let listed = crate::testdir::tree("walked-listed", &[("a.rs", ""), (".chock/b.rs", "")]);
+        assert_eq!(found(&listed), ["a.rs"]);
+        let other = crate::testdir::tree("walked-other", &[("c.rs", "")]);
+        assert_eq!(found(&other), ["c.rs"]);
+    }
+
     #[test]
     fn the_bookkeeping_a_repository_keeps_is_never_walked() {
         for name in [".git", ".jj", ".hg", ".svn", ".outpost", ".chock"] {
@@ -1077,55 +1085,34 @@ mod tests {
 
     #[test]
     fn a_path_outside_the_root_is_rendered_as_itself_rather_than_doubled() {
-        let root = Path::new("/home/me/project");
-        assert_eq!(
-            relative(root, Path::new("/home/me/project/src/lib.rs")),
-            "src/lib.rs"
-        );
-        assert_eq!(
-            relative(root, Path::new("/home/me/other/src/lib.rs")),
-            "/home/me/other/src/lib.rs"
-        );
         // A crate can reach `codegen.rs` above its own `src/` through `#[path = "../codegen.rs"]`.
-        assert_eq!(
-            relative(
-                root,
-                Path::new("/home/me/project/crates/a/src/../codegen.rs")
-            ),
-            "crates/a/codegen.rs"
-        );
-        assert_eq!(
-            relative(root, Path::new("/home/me/project/src/../../x.rs")),
-            "../x.rs"
-        );
-        assert_eq!(
-            relative(root, Path::new("/home/me/project/./src/lib.rs")),
-            "src/lib.rs"
-        );
+        for (path, shown) in [
+            ("/me/project/src/lib.rs", "src/lib.rs"),
+            ("/me/other/src/lib.rs", "/me/other/src/lib.rs"),
+            ("/me/project/a/src/../codegen.rs", "a/codegen.rs"),
+            ("/me/project/src/../../x.rs", "../x.rs"),
+            ("/me/project/./src/lib.rs", "src/lib.rs"),
+        ] {
+            let root = Path::new("/me/project");
+            assert_eq!(relative(root, Path::new(path)), shown, "{path}");
+        }
     }
 
     #[test]
     fn a_key_no_other_machine_could_match_is_named_rather_than_recorded() {
-        fn bad(key: &str) -> Option<&str> {
-            unportable([key].into_iter())
+        for key in [
+            "/home/me/project/src/lib.rs",
+            "C:/Users/me/src/lib.rs",
+            "../outside/src/lib.rs",
+        ] {
+            assert_eq!(unportable([key].into_iter()), Some(key), "{key}");
         }
-        assert_eq!(
-            bad("/home/me/project/src/lib.rs"),
-            Some("/home/me/project/src/lib.rs")
-        );
-        assert_eq!(
-            bad("C:/Users/me/src/lib.rs"),
-            Some("C:/Users/me/src/lib.rs")
-        );
-        assert_eq!(bad("../outside/src/lib.rs"), Some("../outside/src/lib.rs"));
         // A relative path, and a key that is not a path at all, are both fine.
-        assert_eq!(bad("src/lib.rs"), None);
-        assert_eq!(bad("src/lib.rs#deep"), None);
-        assert_eq!(bad("excess_lines_production"), None);
+        for key in ["src/lib.rs", "src/lib.rs#deep", "excess_lines_production"] {
+            assert_eq!(unportable([key].into_iter()), None, "{key}");
+        }
         // The first offender is the one named, out of many.
-        assert_eq!(
-            unportable(["src/a.rs", "/abs/b.rs", "/abs/c.rs"].into_iter()),
-            Some("/abs/b.rs")
-        );
+        let many = ["src/a.rs", "/abs/b.rs", "/abs/c.rs"];
+        assert_eq!(unportable(many.into_iter()), Some("/abs/b.rs"));
     }
 }

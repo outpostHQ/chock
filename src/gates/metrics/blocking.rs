@@ -163,30 +163,20 @@ fn path_of(path: &syn::ExprPath) -> Option<Vec<String>> {
 }
 
 fn classify(parts: &[String]) -> Option<&'static str> {
-    if is_blocking_fs(parts) {
+    // A function of a `std` module, called by its full path or through the module.
+    let called = |module: &str, names: &[&str]| match parts {
+        [a, b, c] => a == "std" && b == module && names.contains(&c.as_str()),
+        [a, b] => a == module && names.contains(&b.as_str()),
+        _ => false,
+    };
+    if called("fs", &BLOCKING_FS_FUNCTIONS) {
         Some("fs-in-async")
-    } else if is_blocking_sleep(parts) {
+    } else if called("thread", &["sleep"]) {
         Some("sleep-in-async")
     } else if is_blocking_net(parts) {
         Some("net-in-async")
     } else {
         None
-    }
-}
-
-fn is_blocking_fs(parts: &[String]) -> bool {
-    match parts {
-        [a, b, c] => a == "std" && b == "fs" && BLOCKING_FS_FUNCTIONS.contains(&c.as_str()),
-        [a, b] => a == "fs" && BLOCKING_FS_FUNCTIONS.contains(&b.as_str()),
-        _ => false,
-    }
-}
-
-fn is_blocking_sleep(parts: &[String]) -> bool {
-    match parts {
-        [a, b, c] => a == "std" && b == "thread" && c == "sleep",
-        [a, b] => a == "thread" && b == "sleep",
-        _ => false,
     }
 }
 

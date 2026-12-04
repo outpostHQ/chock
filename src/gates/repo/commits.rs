@@ -77,7 +77,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
 
 /// A hash cut to eight characters; any other label is returned whole.
 fn abbreviated(commit: &str) -> String {
-    if commit.len() > 8 && commit.chars().all(|c| c.is_ascii_hexdigit()) {
+    if commit.chars().all(|c| c.is_ascii_hexdigit()) {
         return commit.chars().take(8).collect();
     }
     commit.to_string()
@@ -299,7 +299,29 @@ mod tests {
     #[test]
     fn a_label_that_is_not_a_hash_is_shown_whole() {
         assert_eq!(abbreviated("abcdef1234567"), "abcdef12");
+        assert_eq!(abbreviated("abc"), "abc");
         assert_eq!(abbreviated("this message"), "this message");
+    }
+
+    /// Each commit a push would carry is judged under its own short hash.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn each_commit_a_push_would_carry_is_judged() {
+        let dir = crate::testdir::repo("commits-unpushed", &[("a.txt", "")]);
+        let commit = "-c user.name=t -c user.email=t@e commit -q --allow-empty -m Change.";
+        for step in ["branch base", "branch -u base", commit] {
+            let args: Vec<&str> = step.split(' ').collect();
+            assert!(
+                crate::exec::run("git", &args, &dir).unwrap().success(),
+                "{step}"
+            );
+        }
+        let mut ctx = Ctx::at(&dir);
+        ctx.vcs = Some(crate::project::vcs::Kind::Git);
+        let found = check(&ctx).unwrap().findings;
+        let said: Vec<&str> = found.iter().map(|it| it.message.as_str()).collect();
+        let full_stop = "the subject ends in a full stop, which reads as half a sentence";
+        assert_eq!(said, [full_stop]);
     }
 
     #[test]

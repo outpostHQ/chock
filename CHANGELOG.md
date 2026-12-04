@@ -68,7 +68,7 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the worktrees of one clone share it. The pre-commit hook commits the passes it holds to
   `.chock/cache.jsonl`, and another clone with the same files recalls them. On chock itself, 34 of
   43 commit gates answered at once, and the run took 2 s, not 9 s. CI never reads the file. **On
-  upgrade:** the old `.chock/verdicts.json` is not read; `chock cache clear` removes it.
+  upgrade:** the old verdict file in `.chock` is not read; `chock cache clear` removes it.
 
 - **`chock copies` finds the code that a tree says twice, in ten languages.** It reads C and C++,
   C#, Dart, F#, Go, JavaScript, TypeScript, PHP, Python and Rust with no parser. Each group of

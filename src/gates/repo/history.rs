@@ -321,9 +321,13 @@ mod tests {
         );
     }
 
+    /// A scan that found nothing reports nothing over every commit, and over more commits than the
+    /// repository holds: outpost can record commits the mirrored history lacks.
     #[test]
     fn a_scan_that_found_nothing_over_every_commit_reports_nothing() {
-        assert_eq!(leaks(&scanned(""), WHOLE, &[]), Ok(vec![]));
+        for commits in [WHOLE, 2] {
+            assert_eq!(leaks(&scanned(""), commits, &[]), Ok(vec![]), "{commits}");
+        }
     }
 
     #[test]
@@ -335,36 +339,22 @@ mod tests {
         );
     }
 
-    /// Outpost can record commits the mirrored history lacks, so its count may exceed git's.
+    /// A scan of the working tree, one that walked no commit, and empty output are not the history
+    /// this gate asked for, so it could not run.
     #[test]
-    fn a_scan_covering_more_commits_than_the_repository_holds_is_still_an_answer() {
-        assert_eq!(leaks(&scanned(""), 2, &[]), Ok(vec![]));
-    }
-
-    #[test]
-    fn a_scan_of_the_working_tree_is_not_the_history_this_gate_asked_for() {
-        let json = r#"{"mode":"working_tree","findings":[],"files_read":79}"#;
-        assert_eq!(
-            leaks(&said(0, json, ""), WHOLE, &[]),
-            Err("outpost scanned working_tree, not the history chock asked for".to_string())
-        );
-    }
-
-    #[test]
-    fn a_scan_that_walked_no_commits_could_not_run() {
-        let json = r#"{"mode":"history","findings":[],"commits_walked":0,"versions_scanned":0}"#;
-        assert_eq!(
-            leaks(&said(0, json, ""), 0, &[]),
-            Err("outpost walked no commits, so no history was scanned".to_string())
-        );
-    }
-
-    #[test]
-    fn empty_output_is_a_gate_that_could_not_run() {
-        assert_eq!(
-            leaks(&said(0, "  \n", ""), WHOLE, &[]),
-            Err("outpost printed nothing, so no commit was scanned".to_string())
-        );
+    fn a_scan_that_is_not_the_history_asked_for_could_not_run() {
+        let tree = r#"{"mode":"working_tree","findings":[],"files_read":79}"#;
+        let none = r#"{"mode":"history","findings":[],"commits_walked":0,"versions_scanned":0}"#;
+        let whys = [
+            "outpost scanned working_tree, not the history chock asked for",
+            "outpost walked no commits, so no history was scanned",
+            "outpost printed nothing, so no commit was scanned",
+        ];
+        let cases = [(tree, WHOLE), (none, 0), ("  \n", WHOLE)];
+        for ((json, commits), why) in cases.into_iter().zip(whys) {
+            let found = leaks(&said(0, json, ""), commits, &[]);
+            assert_eq!(found, Err(why.to_string()), "{json}");
+        }
     }
 
     #[test]
@@ -393,6 +383,11 @@ mod tests {
                 "commit":"def5678","only_in_history":true}"#,
                 "deploy/id_rsa:1: private-key-block: a PEM private key: ----…(31 chars) — in \
                  def5678 and no longer in the tree, so it is still published",
+            ),
+            (
+                r#"{"rule":"token","description":"a token","path":"a.env","line":null,
+                "redacted":null,"commit":null,"only_in_history":false}"#,
+                "a.env: token: a token: redacted",
             ),
         ] {
             let found = leaks(&scanned(leak), WHOLE, &[]).unwrap();

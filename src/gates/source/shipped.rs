@@ -132,7 +132,8 @@ mod tests {
             {"id": "b 0.1.0", "name": "b", "manifest_path": "/w/b/Cargo.toml", "features": {},
              "dependencies": [
                {"name": "a", "kind": null, "features": [], "uses_default_features": true}]}]}"#;
-        let held = reached(tree, &[]).unwrap();
+        // `a` ships nothing of its own, and is listed first: what reaches it comes through `b`.
+        let held = reached(tree, &["a".to_string()]).unwrap();
         assert!(held.get("a").unwrap().contains("wire"));
         assert!(!held.get("a").unwrap().contains("helper"));
     }
@@ -166,14 +167,15 @@ mod tests {
         assert_eq!(found, BTreeSet::from(["default".to_string()]));
     }
 
+    /// A name met again ends only its own branch of the walk.
     #[test]
     fn a_feature_table_that_points_at_itself_still_finishes() {
         let table = BTreeMap::from([
-            ("a".to_string(), vec!["b".to_string()]),
+            ("a".to_string(), vec!["d".to_string(), "b".to_string()]),
             ("b".to_string(), vec!["a".to_string()]),
         ]);
         let found = closure(&BTreeSet::from(["a".to_string()]), &table);
-        assert_eq!(found, BTreeSet::from(["a".to_string(), "b".to_string()]));
+        assert_eq!(found, BTreeSet::from(["a", "b", "d"].map(String::from)));
     }
 
     #[test]

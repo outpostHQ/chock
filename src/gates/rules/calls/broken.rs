@@ -83,9 +83,7 @@ impl Functions {
             made: Vec::new(),
         });
         body(self);
-        if let Some(function) = self.open.pop() {
-            self.done.push(function);
-        }
+        self.done.extend(self.open.pop());
     }
 
     fn made(&mut self, callee: Callee, line: u32, end: proc_macro2::Span) {

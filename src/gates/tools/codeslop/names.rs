@@ -87,9 +87,9 @@ impl Names {
                 last: line,
                 counts: !known,
             });
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.push(index);
-            }
+            // A block, a closure, an arm or a loop always opens the scope a pattern binds in.
+            let mut outside = Vec::new();
+            self.scopes.last_mut().unwrap_or(&mut outside).push(index);
         }
     }
 
@@ -341,36 +341,6 @@ mod tests {
         assert_eq!(found(source), vec![2]);
     }
 
-    #[test]
-    fn known_names_a_counter_of_a_for_loop_and_a_leading_underscore_never_count() {
-        let source = "fn f() {\n    let (tx, rx, cx, io, id, ok, _v) = g();\n    for i in 0..3 {\n        a();\n        a();\n        a();\n        a();\n        a();\n        b(i);\n    }\n    a();\n    a();\n    b((tx, rx, cx, io, id, ok, _v));\n}\n";
-        assert_eq!(found(source), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_counter_name_bound_by_let_counts_as_any_short_name_does() {
-        let source = "fn f() {\n    let i = 1;\n    a();\n    a();\n    a();\n    a();\n    a();\n    b(i);\n}\n";
-        assert_eq!(found(source), vec![2]);
-    }
-
-    #[test]
-    fn a_name_of_three_characters_or_a_capital_never_counts() {
-        let source = "fn f() {\n    let abc = 1;\n    let N = 2;\n    a();\n    a();\n    a();\n    a();\n    a();\n    b(abc, N);\n}\n";
-        assert_eq!(found(source), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn a_block_ends_the_scope_so_a_later_read_of_the_name_is_another_binding() {
-        let source = "fn f() {\n    {\n        let v = 1;\n        b(v);\n    }\n    a();\n    a();\n    a();\n    a();\n    b(v);\n}\n";
-        assert_eq!(found(source), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn shadowing_ends_the_old_binding_and_the_new_one_is_measured_from_its_own_line() {
-        let source = "fn f() {\n    let v = 1;\n    let v = v + 1;\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    b(v);\n}\n";
-        assert_eq!(found(source), vec![3]);
-    }
-
     /// A closure, a match arm, an `if let`, a `while let`, each `let` of a chain, a guard, a `let ...
     /// else`, a `let` with no value and a typed closure input each bind.
     #[test]
@@ -416,14 +386,8 @@ mod tests {
     fn a_macro_that_holds_no_expressions_is_read_token_by_token() {
         let source = "fn f() {\n    let v = 1;\n    let w = 2;\n    let u = 3;\n    let t = 4;\n    \
                       a();\n    a();\n    a();\n    a();\n    a();\n    made!(v => (w) 1 \"{u}\");\n    \
-                      println!(\"{{t}}\");\n}\n";
+                      println!(\"{{t}} {}\", 1);\n}\n";
         assert_eq!(found(source), vec![2, 3, 4]);
-    }
-
-    #[test]
-    fn a_read_inside_a_macro_or_its_format_string_counts_as_a_read() {
-        let source = "fn f() {\n    let v = 1;\n    let w = 2;\n    a();\n    a();\n    a();\n    a();\n    a();\n    println!(\"{v}\");\n    made!(w => w);\n}\n";
-        assert_eq!(found(source), vec![2, 3]);
     }
 
     #[test]
@@ -453,15 +417,30 @@ mod tests {
         assert_eq!(names(&syn::Pat::Type(typed)), ["t"]);
     }
 
+    /// Known names, a `for` counter, `_`, three letters, a capital, a closed block, a bare string
+    /// and a nested item never count; a counter bound by `let`, a shadow and a macro's read do.
     #[test]
-    fn a_format_string_outside_a_macro_reads_no_name() {
-        let source = "fn f() {\n    let v = 1;\n    a();\n    a();\n    a();\n    a();\n    a();\n    let _ = \"{v}\";\n}\n";
-        assert_eq!(found(source), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn an_item_inside_a_function_reads_none_of_its_locals() {
-        let source = "fn f() {\n    let v = 1;\n    b(v);\n    fn g() {\n        a();\n        a();\n        a();\n        a();\n        b(v);\n    }\n}\n";
-        assert_eq!(found(source), Vec::<u32>::new());
+    fn each_short_name_counts_only_where_it_is_read_far_below_its_binding() {
+        let known = "fn f() {\n    let (tx, rx, cx, io, id, ok, _v) = g();\n    for i in 0..3 {\n        a();\n        a();\n        a();\n        a();\n        a();\n        b(i);\n    }\n    a();\n    a();\n    b((tx, rx, cx, io, id, ok, _v));\n}\n";
+        let counter = "fn f() {\n    let i = 1;\n    a();\n    a();\n    a();\n    a();\n    a();\n    b(i);\n}\n";
+        let long = "fn f() {\n    let abc = 1;\n    let N = 2;\n    a();\n    a();\n    a();\n    a();\n    a();\n    std::mem::drop((abc, N));\n}\n";
+        let block = "fn f() {\n    {\n        let v = 1;\n        b(v);\n    }\n    a();\n    a();\n    a();\n    a();\n    b(v);\n}\n";
+        let shadowed = "fn f() {\n    let v = 1;\n    let v = v + 1;\n    a();\n    a();\n    a();\n    a();\n    a();\n    a();\n    b(v);\n}\n";
+        let in_macro = "fn f() {\n    let v = 1;\n    let w = 2;\n    a();\n    a();\n    a();\n    a();\n    a();\n    println!(\"{v}\");\n    made!(w => w);\n}\n";
+        let bare = "fn f() {\n    let v = 1;\n    a();\n    a();\n    a();\n    a();\n    a();\n    let _ = \"{v}\";\n}\n";
+        let item = "fn f() {\n    let v = 1;\n    b(v);\n    fn g() {\n        a();\n        a();\n        a();\n        a();\n        b(v);\n    }\n}\n";
+        let cases: [(&str, &[u32]); 8] = [
+            (known, &[]),
+            (counter, &[2]),
+            (long, &[]),
+            (block, &[]),
+            (shadowed, &[3]),
+            (in_macro, &[2, 3]),
+            (bare, &[]),
+            (item, &[]),
+        ];
+        for (source, want) in cases {
+            assert_eq!(found(source), want, "{source}");
+        }
     }
 }

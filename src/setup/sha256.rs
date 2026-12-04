@@ -107,15 +107,18 @@ impl Hasher {
     pub fn update(&mut self, bytes: &[u8]) {
         let added = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         self.length = self.length.wrapping_add(added);
-        for &byte in bytes {
-            if let Some(slot) = self.block.get_mut(self.filled) {
-                *slot = byte;
+        let mut rest = bytes;
+        loop {
+            let room = self.block.iter_mut().skip(self.filled);
+            room.zip(rest).for_each(|(slot, &byte)| *slot = byte);
+            let taken = rest.len().min(64_usize.saturating_sub(self.filled));
+            self.filled = self.filled.saturating_add(taken);
+            rest = rest.get(taken..).unwrap_or_default();
+            if self.filled < 64 {
+                return;
             }
-            self.filled = self.filled.saturating_add(1);
-            if self.filled == 64 {
-                compress(&mut self.state, &self.block);
-                self.filled = 0;
-            }
+            compress(&mut self.state, &self.block);
+            self.filled = 0;
         }
     }
 
@@ -158,18 +161,20 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 /// The 64 words one block is read as: its own 16, then each made from four words before it.
 fn schedule(block: &[u8; 64]) -> [u32; 64] {
-    let mut schedule = [0u32; 64];
-    for (slot, word) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
+    // The last 16 words, oldest first: each step takes the oldest out and the next word in.
+    let mut window = [0u32; 16];
+    for (slot, word) in window.iter_mut().zip(block.as_chunks::<4>().0) {
         *slot = u32::from_be_bytes(*word);
     }
-    for end in 16..64 {
-        if let Some((done, [next, ..])) = schedule.split_at_mut_checked(end)
-            && let Some(&[w16, w15, _, _, _, _, _, _, _, w7, _, _, _, _, w2, _]) = done.last_chunk()
-        {
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-            *next = sum(&[w16, s0, w7, s1]);
-        }
+    let mut schedule = [0u32; 64];
+    for slot in &mut schedule {
+        let [w16, w15, _, _, _, _, _, _, _, w7, _, _, _, _, w2, _] = window;
+        *slot = w16;
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        window.rotate_left(1);
+        let [.., next] = &mut window;
+        *next = sum(&[w16, s0, w7, s1]);
     }
     schedule
 }

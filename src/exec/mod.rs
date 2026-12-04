@@ -14,6 +14,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::PoisonError;
 
 use holding::Holding;
 use marked::last_line;
@@ -626,13 +627,12 @@ struct Capture {
 
 impl Capture {
     fn diagnostic(&self, stream: &str) -> String {
-        match self.tail.lock() {
-            Ok(tail) => diagnostic(
-                &format!("{stream} (partial capture)"),
-                &String::from_utf8_lossy(&tail),
-            ),
-            Err(_) => format!("\n{stream}: diagnostic capture unavailable"),
-        }
+        // Only `remember_tail` holds the lock, and it cannot panic, so the tail is always whole.
+        let tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        diagnostic(
+            &format!("{stream} (partial capture)"),
+            &String::from_utf8_lossy(&tail),
+        )
     }
 }
 
@@ -908,9 +908,10 @@ fn read_capped<R: Read>(
             break;
         }
         holding.take(read);
-        if let Ok(mut tail) = tail.lock() {
-            remember_tail(&mut tail, read);
-        }
+        remember_tail(
+            &mut tail.lock().unwrap_or_else(PoisonError::into_inner),
+            read,
+        );
     }
     Ok(holding.finish())
 }
@@ -1014,18 +1015,48 @@ mod tests {
         );
     }
 
+    /// The reason a command failed is the line it marked, a code ahead of cargo's closing summary,
+    /// and never the first line or a sentence that holds the word; else the last line it said.
     #[test]
-    fn the_reason_a_command_failed_is_the_line_it_marked_and_never_the_first_one() {
-        let build = "   Compiling proc-macro2 v1.0.107\n    Updating crates.io index\n\
-                     error[E0432]: unresolved import `crate::gone`\n";
-        assert_eq!(
-            said("", build).why_it_failed(),
-            "error[E0432]: unresolved import `crate::gone`"
+    fn the_reason_a_command_failed_is_the_line_it_marked_or_else_the_last_one() {
+        let gone = "error[E0432]: unresolved import `crate::gone`";
+        let method = "error[E0599]: no method named `f` found for struct `Ctx`";
+        let summary = "error: could not compile `app` (lib test) due to 1 previous error";
+        let wild = "wild: error: Input file a.rlib holds LLVM-IR, but no linker plugin was given";
+        let (fatal, cc) = (
+            "fatal: not a git repository",
+            "linking with `cc` did not work",
         );
-        assert_eq!(
-            said("", "fatal: not a git repository\n").why_it_failed(),
-            "fatal: not a git repository"
-        );
+        let built = |lines: &[&str]| format!("   Compiling a v0.1.0\n{}\n", lines.join("\n"));
+        let sentence = "the build failed with error: see above\nfatal: nope\n".to_string();
+        for (case, stdout, stderr, want) in [
+            (
+                "a code",
+                "",
+                built(&["    Updating crates.io index", gone]),
+                gone,
+            ),
+            ("fatal", "", format!("{fatal}\n"), fatal),
+            (
+                "a code over the summary",
+                "",
+                built(&[method, summary]),
+                method,
+            ),
+            ("the summary alone", "", built(&[summary]), summary),
+            ("a linker", "", built(&[wild, summary]), wild),
+            ("a sentence", "", sentence, "fatal: nope"),
+            ("no mark", "", built(&["   Compiling b", cc, ""]), cc),
+            (
+                "stdout",
+                "something went wrong\n",
+                String::new(),
+                "something went wrong",
+            ),
+            ("nothing", "", String::new(), "no reason given"),
+        ] {
+            assert_eq!(said(stdout, &stderr).why_it_failed(), want, "{case}");
+        }
     }
 
     #[test]
@@ -1039,67 +1070,6 @@ mod tests {
         );
         let tail = details.get(40..).unwrap();
         assert!(!tail.contains("tests/a.rs"), "{details}");
-    }
-
-    #[test]
-    fn cargos_closing_summary_loses_to_the_diagnostic_that_caused_it() {
-        let build = "   Compiling outpost-core v0.1.0\n\
-                     error[E0599]: no method named `f` found for struct `Ctx`\n\
-                     error: could not compile `outpost-cli` (bin \"outpost\") due to 1 previous error\n";
-        assert_eq!(
-            said("", build).why_it_failed(),
-            "error[E0599]: no method named `f` found for struct `Ctx`"
-        );
-        // The summary alone is still better than nothing, and better than `Compiling`.
-        let only_summary = "   Compiling outpost-core v0.1.0\n\
-                            error: could not compile `outpost-cli` due to 1 previous error\n";
-        assert_eq!(
-            said("", only_summary).why_it_failed(),
-            "error: could not compile `outpost-cli` due to 1 previous error"
-        );
-    }
-
-    #[test]
-    fn a_linker_that_names_itself_before_the_error_is_still_quoted() {
-        let linked = "  Compiling app-log v0.1.0\n\
-                      wild: error: Input file libmutest_runtime.rlib contains LLVM-IR, but linker \
-                      plugin was not supplied\n\
-                      error: could not compile `app-log` (lib test) due to 1 previous error\n";
-        assert!(
-            said("", linked).why_it_failed().starts_with("wild: error:"),
-            "{}",
-            said("", linked).why_it_failed()
-        );
-    }
-
-    #[test]
-    fn a_sentence_holding_the_word_error_is_not_read_as_a_tools_own() {
-        assert_eq!(
-            said("", "the build failed with error: see above\nfatal: nope\n").why_it_failed(),
-            "fatal: nope"
-        );
-    }
-
-    #[test]
-    fn a_command_that_marks_no_error_is_quoted_from_the_last_thing_it_said() {
-        assert_eq!(
-            said(
-                "",
-                "   Compiling a\n   Compiling b\nlinking with `cc` did not work\n\n"
-            )
-            .why_it_failed(),
-            "linking with `cc` did not work"
-        );
-    }
-
-    /// cargo's JSON output puts its diagnostics on stdout.
-    #[test]
-    fn a_command_that_wrote_nothing_to_stderr_is_quoted_from_stdout() {
-        assert_eq!(
-            said("something went wrong\n", "").why_it_failed(),
-            "something went wrong"
-        );
-        assert_eq!(said("", "").why_it_failed(), "no reason given");
     }
 
     #[test]
@@ -1172,31 +1142,21 @@ mod tests {
         assert!(GIT_STATE.contains(&"GIT_DIR"));
     }
 
-    /// As with `bash -c 'sleep 600 & echo started'`, which exits while its child holds stdout.
-    #[test]
-    fn output_a_surviving_child_still_holds_is_given_up_on_rather_than_waited_for() {
-        let (_tx, rx) = std::sync::mpsc::channel::<Result<(String, bool), String>>();
-        let waited = std::time::Duration::from_millis(1);
-        let (stage, why) = drained(&rx, "stdout", waited).unwrap_err();
-        assert_eq!(stage, Stage::Capture);
-        assert_eq!(
-            why,
-            "it exited, and 0s later something it started still held its stdout, so the output \
-             cannot be read whole"
-        );
-    }
-
-    /// What a reader finished is handed over, and what it had to cut is marked as cut.
+    /// What a reader finished is handed over, and what it had to cut is marked as cut. Output a
+    /// surviving child holds, as in `bash -c 'sleep 600 & echo started'`, is given up on.
     #[test]
     fn output_the_reader_finished_or_cut_is_handed_over_as_it_was_read() {
+        let wait = std::time::Duration::from_secs(1);
         for (stream, read) in [("stdout", ("hello\n", false)), ("stderr", ("part", true))] {
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send(Ok((read.0.to_string(), read.1))).unwrap();
-            assert_eq!(
-                drained(&rx, stream, std::time::Duration::from_secs(1)),
-                Ok((read.0.to_string(), read.1))
-            );
+            assert_eq!(drained(&rx, stream, wait), Ok((read.0.to_string(), read.1)));
         }
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<(String, bool), String>>();
+        let held = "it exited, and 0s later something it started still held its stdout, so the \
+                    output cannot be read whole";
+        let given_up = drained(&rx, "stdout", std::time::Duration::from_millis(1));
+        assert_eq!(given_up, Err((Stage::Capture, held.to_string())));
     }
 
     fn here() -> std::path::PathBuf {
@@ -1348,35 +1308,27 @@ mod tests {
         assert_eq!(why.printed, None);
     }
 
+    /// A read error, a length beyond the buffer, or an error other than an interrupt each stop
+    /// a read; none is taken for a complete output or retried.
     #[test]
-    fn an_io_error_cannot_be_read_as_a_complete_output_prefix() {
-        let broken = FailsOnce(Some(std::io::Error::other("fixture read failure")));
-        let capture = captured(Some(broken), 10);
-        assert_eq!(
-            drained(
-                &capture.reading,
-                "stdout",
-                std::time::Duration::from_secs(1)
-            ),
-            Err((
-                Stage::Capture,
-                "cannot read stdout: fixture read failure".to_string()
-            ))
-        );
-    }
-
-    #[test]
-    fn an_invalid_reader_length_is_refused_without_indexing_past_the_buffer() {
+    fn a_reader_that_fails_or_overruns_its_buffer_is_refused_and_never_retried() {
         struct Invalid;
         impl Read for Invalid {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 Ok(buf.len() + 1)
             }
         }
-        assert_eq!(
-            next_chunk(&mut Invalid, &mut [0; 4]),
-            Err("reader returned a length beyond its buffer".to_string())
-        );
+        let past = "reader returned a length beyond its buffer".to_string();
+        assert_eq!(next_chunk(&mut Invalid, &mut [0; 4]), Err(past));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let refused = read_chunk(&mut FailsOnce(Some(denied)), &mut [0; 1]);
+        assert_eq!(refused, Err("denied".into()));
+        let broken = FailsOnce(Some(std::io::Error::other("fixture read failure")));
+        let capture = captured(Some(broken), 10);
+        let wait = std::time::Duration::from_secs(1);
+        let read = drained(&capture.reading, "stdout", wait);
+        let said = "cannot read stdout: fixture read failure".to_string();
+        assert_eq!(read, Err((Stage::Capture, said)));
     }
 
     #[test]
@@ -1455,15 +1407,6 @@ mod tests {
         assert_eq!(
             diagnostic("stdout", &exact),
             format!("\nstdout (bounded output):\n{exact}")
-        );
-    }
-
-    #[test]
-    fn noninterrupted_read_errors_are_not_retried() {
-        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        assert_eq!(
-            read_chunk(&mut FailsOnce(Some(denied)), &mut [0; 1]),
-            Err("denied".into())
         );
     }
 
@@ -1797,6 +1740,15 @@ mod tests {
             assert_eq!((out.stdout, out.truncated), (stdout, truncated), "{why}");
             assert!(stderr.is_none_or(|stderr| out.stderr == stderr), "{why}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_kept_run_holds_what_keep_makes_of_each_line_once() {
+        let keep: Keep = |line| line.starts_with('k').then(|| line.to_uppercase());
+        let printed = ["-c", "printf 'keep\\ndrop\\nkeep\\nkept\\n'"];
+        let out = run_kept("sh", &printed, &here(), keep).unwrap();
+        assert_eq!(out.stdout, "KEEP\nKEPT\n");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

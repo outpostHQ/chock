@@ -643,7 +643,8 @@ mod tests {
 
     #[test]
     fn a_one_line_wrapper_spans_its_name_and_a_call_is_read_through_a_path_or_a_method() {
-        let src = "fn f(x: u32) -> u32 { g(&x) }\nfn k(s: &S) -> usize { s.items.len() }\n";
+        let src = "fn f(x: u32) -> u32 { g(&x) }\nfn k(s: &S) -> usize { s.items.len() }\n\
+                   fn m(h: H) { (h.f)() }\n";
         let parsed = Parsed::of(src).unwrap();
         let node: Node = serde_json::from_str(
             r#"{"id": 1, "file": "src/a.rs", "name": "f", "kind": "function", "line": 1, "end_line": 1}"#,
@@ -652,6 +653,9 @@ mod tests {
         let callee = parsed.wrapper(&node).map(|shape| shape.callee.as_str());
         assert_eq!(callee, Some("g"));
         assert_eq!(parsed.calls, [("g".to_string(), 1), ("len".to_string(), 2)]);
+        let gone = Files::default().read(Path::new("/nonexistent-chock-root"), "src/gone.rs");
+        let gone = gone.err().unwrap_or_default();
+        assert!(gone.starts_with("outpost indexed src/gone.rs"), "{gone}");
     }
 
     #[test]

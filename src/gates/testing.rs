@@ -6,6 +6,10 @@ use crate::exec;
 use crate::run::report::Finding;
 use crate::run::{Ctx, Inspection};
 
+/// The manifest of a one-package crate that is its own workspace, so cargo never climbs to chock's.
+pub(crate) const FIXTURE: &str =
+    "[workspace]\n[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+
 /// The `(path, text)` pairs a test's tree is made from.
 pub(crate) type Files<'a> = &'a [(&'a str, &'a str)];
 

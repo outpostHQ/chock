@@ -46,12 +46,20 @@ pub(super) fn run_setup(pin: &Pin, pause: &dyn Fn(u32)) -> bool {
         let ran = Command::new(program).args(&args).status();
         ran.is_ok_and(|status| status.success())
     };
-    if (0..SETUP_ATTEMPTS).any(finishes) {
-        println!("  set up    {} — {line}", pin.crate_name);
-        true
+    let attempts = || (0..SETUP_ATTEMPTS).any(finishes);
+    reported(&ended(&pin.crate_name, line, attempts))
+}
+
+/// What the end of the setup line of the tool `name` says: set up, or not finished.
+pub(super) fn ended(
+    name: &str,
+    line: &str,
+    finished: impl FnOnce() -> bool,
+) -> Result<String, String> {
+    if finished() {
+        Ok(format!("  set up    {name} — {line}"))
     } else {
-        println!("  FAILED    {} — `{line}` did not finish", pin.crate_name);
-        false
+        Err(format!("  FAILED    {name} — `{line}` did not finish"))
     }
 }
 
@@ -118,10 +126,6 @@ pub(super) fn fetch_downloads(
 }
 
 /// A download pin's `_SETUP` line, run in the directory that holds the fetched file.
-#[expect(
-    clippy::print_stdout,
-    reason = "each setup is said as it ends, since the next one can take minutes"
-)]
 pub(super) fn set_up(pin: &crate::setup::downloads::Download, home: &Path) -> bool {
     let (Some(line), Ok(Some(file))) = (&pin.setup, pin.here()) else {
         return true;
@@ -130,12 +134,7 @@ pub(super) fn set_up(pin: &crate::setup::downloads::Download, home: &Path) -> bo
     let ran = setup_command(line)
         .map(|(program, args)| Command::new(program).args(&args).current_dir(&dir).status());
     let done = ran.is_some_and(|status| status.is_ok_and(|status| status.success()));
-    if done {
-        println!("  set up    {} — {line}", pin.name);
-    } else {
-        println!("  FAILED    {} — `{line}` did not finish", pin.name);
-    }
-    done
+    reported(&ended(&pin.name, line, || done))
 }
 
 /// One pin: Outpost's fork of mutest-rs is built from its repository, any other tool is fetched.
@@ -149,7 +148,7 @@ pub(super) fn installs(
     start: Start<'_>,
 ) -> bool {
     if !crate::setup::mutest::is_pin(pin, std::env::consts::OS) {
-        return install_one(pin, installed, binstall_here());
+        return install_one(pin, installed, binstall_here(), &fetch);
     }
     println!("{}", crate::setup::mutest::starting());
     reported(&crate::setup::mutest::install(start, &std::env::temp_dir()))
@@ -205,7 +204,12 @@ pub(super) fn fetch(pin: &Pin, how: Fetch) -> std::io::Result<std::process::Outp
     clippy::print_stdout,
     reason = "each install is said as it goes, since one can take minutes"
 )]
-fn install_one(pin: &Pin, installed: &dyn Fn(&Pin) -> Option<String>, how: Fetch) -> bool {
+pub(super) fn install_one(
+    pin: &Pin,
+    installed: &dyn Fn(&Pin) -> Option<String>,
+    how: Fetch,
+    fetch: &dyn Fn(&Pin, Fetch) -> std::io::Result<std::process::Output>,
+) -> bool {
     if let Some(said) = not_fetched(pin, std::env::consts::OS) {
         println!("{said}");
         return true;
@@ -241,6 +245,6 @@ fn install_one(pin: &Pin, installed: &dyn Fn(&Pin) -> Option<String>, how: Fetch
 }
 
 /// Waits before an attempt of a setup line, longer at each one after the first.
-fn paused(again: u32) {
+pub(super) fn paused(again: u32) {
     std::thread::sleep(SETUP_PAUSE.saturating_mul(again));
 }

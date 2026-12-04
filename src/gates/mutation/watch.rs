@@ -3,47 +3,20 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::progress::{FILE_LIMIT, LINE_LIMIT, Progress, hex_id};
+use super::progress::hex_id;
+
+mod journal;
+use journal::Journal;
 
 /// The most journals open at once: mutest writes one for each test binary, and a journal with its
 /// terminal row read holds no file handle and frees its place, so a workspace may have more.
 const FILES_LIMIT: usize = 128;
-// O_NOFOLLOW refuses a symlink planted at a journal's path and O_NONBLOCK a FIFO swapped in for it.
-// Linux numbers them per architecture, and a wrong number drops the guard without an error.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "m68k",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-))]
-const NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "m68k",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-)))]
-const NOFOLLOW: i32 = 0o400_000;
-#[cfg(any(target_arch = "mips", target_arch = "mips64"))]
-const NONBLOCK: i32 = 0o200;
-#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
-const NONBLOCK: i32 = 0o40_000;
-#[cfg(not(any(
-    target_arch = "mips",
-    target_arch = "mips64",
-    target_arch = "sparc",
-    target_arch = "sparc64"
-)))]
-const NONBLOCK: i32 = 0o4_000;
-const OPEN_FLAGS: i32 = NOFOLLOW | NONBLOCK;
 
 pub(crate) struct Watch {
     directory: PathBuf,
@@ -53,30 +26,29 @@ pub(crate) struct Watch {
     files: BTreeMap<String, Journal>,
 }
 
-struct Journal {
-    /// `None` once the terminal row is read: a finished journal is checked by its size alone.
-    file: Option<File>,
-    identity: (u64, u64),
-    read: u64,
-    partial: Vec<u8>,
-    progress: Progress,
-    correlated: bool,
-}
-
-fn create_private(directory: &Path) -> Result<(), String> {
+/// Makes an owner-only directory, and reads what it is once made.
+fn create_private(directory: &Path) -> Result<std::fs::Metadata, String> {
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(directory)
+        .and_then(|()| directory.symlink_metadata())
         .map_err(|error| format!("cannot create private mutation progress directory: {error}"))
+}
+
+/// Whether this user owns what `metadata` describes, with exactly the permission bits `mode`.
+fn owned(metadata: &std::fs::Metadata, mode: u32) -> bool {
+    metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.permissions().mode() & 0o777 == mode
 }
 
 fn identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-fn random_nonce() -> Result<String, String> {
+/// Sixteen bytes from `source`, the system's random device outside a test, as hex.
+fn random_nonce(source: &Path) -> Result<String, String> {
     let mut bytes = [0; 16];
-    File::open("/dev/urandom")
+    File::open(source)
         .and_then(|mut file| file.read_exact(&mut bytes))
         .map_err(|error| format!("cannot allocate mutation run identity: {error}"))?;
     Ok(bytes.iter().fold(String::new(), |mut hex, byte| {
@@ -87,7 +59,7 @@ fn random_nonce() -> Result<String, String> {
 
 impl Watch {
     pub(crate) fn create(root: &Path) -> Result<Self, String> {
-        let nonce = random_nonce()?;
+        let nonce = random_nonce(Path::new("/dev/urandom"))?;
         let parent = root.join("target/test-scratch");
         std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
         let parent = parent.canonicalize().map_err(|error| error.to_string())?;
@@ -95,10 +67,7 @@ impl Watch {
             return Err("mutation progress directory escapes the project".to_string());
         }
         let directory = parent.join(format!("mutest-progress-{nonce}"));
-        create_private(&directory)?;
-        let metadata = directory
-            .symlink_metadata()
-            .map_err(|error| error.to_string())?;
+        let metadata = create_private(&directory)?;
         Ok(Self {
             directory,
             nonce,
@@ -177,8 +146,7 @@ impl Watch {
             .map_err(|error| error.to_string())?;
         if !metadata.file_type().is_dir()
             || identity(&metadata) != self.identity
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.permissions().mode() & 0o777 != 0o700
+            || !owned(&metadata, 0o700)
         {
             return Err("private mutation progress directory changed".to_string());
         }
@@ -221,85 +189,6 @@ impl crate::exec::Watchdog for Watch {
     }
     fn complete(&mut self) -> Result<(), String> {
         Watch::complete(self)
-    }
-}
-
-impl Journal {
-    fn open(path: &Path, nonce: &str) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(OPEN_FLAGS)
-            .open(path)
-            .map_err(|error| format!("cannot open mutation progress: {error}"))?;
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o777 != 0o600
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.nlink() != 1
-        {
-            return Err("mutation progress must be an owner-only regular file".to_string());
-        }
-        Ok(Self {
-            file: Some(file),
-            identity: identity(&metadata),
-            read: 0,
-            partial: Vec::new(),
-            progress: Progress::new(nonce.to_string()),
-            correlated: false,
-        })
-    }
-
-    fn update(&mut self, path: &Path, started: Instant) -> Result<(), String> {
-        let metadata = path.symlink_metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_file()
-            || identity(&metadata) != self.identity
-            || metadata.len() < self.read
-            || metadata.len() > FILE_LIMIT
-            || metadata.permissions().mode() & 0o777 != 0o600
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.nlink() != 1
-        {
-            return Err(
-                "mutation progress was replaced, truncated, or exceeded its bound".to_string(),
-            );
-        }
-        let Some(file) = self.file.as_mut() else {
-            return self.unchanged_since_its_end(metadata.len());
-        };
-        let remaining = metadata.len().saturating_sub(self.read);
-        let mut bytes = Vec::new();
-        file.by_ref()
-            .take(remaining)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        let now = started.elapsed();
-        self.read = (self.read).saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        for byte in bytes {
-            if byte == b'\n' {
-                let line = std::str::from_utf8(&self.partial)
-                    .map_err(|_| "mutation progress is not UTF-8")?;
-                self.progress.ingest(line, now)?;
-                self.partial.clear();
-            } else {
-                self.partial.push(byte);
-                if self.partial.len() >= LINE_LIMIT {
-                    return Err("mutation progress record exceeds its byte limit".to_string());
-                }
-            }
-        }
-        // Mutest writes nothing after the terminal row, so many test binaries keep few handles open.
-        if self.progress.ended() && self.partial.is_empty() {
-            self.file = None;
-        }
-        Ok(())
-    }
-
-    /// A finished journal ends at its terminal row, so one byte more is a write after the end.
-    fn unchanged_since_its_end(&self, len: u64) -> Result<(), String> {
-        if len == self.read {
-            return Ok(());
-        }
-        Err("mutation progress grew after its terminal row".to_string())
     }
 }
 
@@ -357,8 +246,11 @@ fn process_ticks(stat: std::io::Result<String>) -> Result<Option<u64>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::mutation::progress::{FILE_LIMIT, LINE_LIMIT};
     use serde_json::{Value, json};
+    use std::fs::OpenOptions;
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::time::Duration;
 
     const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
@@ -465,6 +357,8 @@ mod tests {
             )
         );
         std::fs::rename(&watch.directory, root.join("original-progress")).unwrap();
+        let gone = watch.inspect_directory().unwrap_err();
+        assert!(gone.contains("No such file"), "{gone}");
         create_private(&watch.directory).unwrap();
         let marker = watch.directory.join("replacement-marker");
         std::fs::write(&marker, b"not accepted evidence").unwrap();
@@ -472,6 +366,27 @@ mod tests {
         assert_eq!(watch.inspect_directory(), expected);
         assert_eq!(watch.accept(), expected);
         assert_eq!(std::fs::read(marker).unwrap(), b"not accepted evidence");
+    }
+
+    /// A directory the watch cannot empty, and a random source it cannot read, each say why.
+    #[test]
+    fn a_progress_directory_that_cannot_be_removed_is_kept_and_says_why() {
+        let (_root, watch, _) = setup();
+        let locked = watch.directory.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("held"), b"").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = watch.accept().unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            refused.starts_with("cannot remove completed mutation progress"),
+            "{refused}"
+        );
+        let unread = random_nonce(&watch.directory.join("no-device")).unwrap_err();
+        assert!(
+            unread.starts_with("cannot allocate mutation run identity"),
+            "{unread}"
+        );
     }
 
     #[test]
@@ -805,12 +720,11 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             let mut journal = Journal::open(&file, &watch.nonce).unwrap();
             written(&file).set_len(FILE_LIMIT + 1).unwrap();
-            assert!(
-                journal
-                    .update(&file, Instant::now())
-                    .unwrap_err()
-                    .contains("bound")
-            );
+            let refused = journal.update(&file, Instant::now()).unwrap_err();
+            assert!(refused.contains("bound"), "{refused}");
+            std::fs::remove_file(&file).unwrap();
+            let gone = journal.update(&file, Instant::now()).unwrap_err();
+            assert!(gone.contains("No such file"), "{gone}");
         }
 
         #[test]

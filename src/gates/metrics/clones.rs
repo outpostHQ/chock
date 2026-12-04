@@ -43,9 +43,6 @@ impl<'ast> Visit<'ast> for Clones {
     /// What a `for` iterates is worked out once, before the first pass; its pattern and its body
     /// run on every pass.
     fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
-        node.attrs
-            .iter()
-            .for_each(|attr| self.visit_attribute(attr));
         self.visit_expr(&node.expr);
         deeper(
             self,

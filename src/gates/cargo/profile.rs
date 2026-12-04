@@ -15,6 +15,8 @@ use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 mod floor;
+mod toml;
+use toml::parse;
 
 pub use floor::Floor;
 
@@ -521,11 +523,7 @@ fn read(ctx: &Ctx) -> Result<Sources, String> {
 fn collect(metadata: &Metadata, floor: Floor) -> Result<Sources, String> {
     let root = Path::new(&metadata.workspace_root);
     let mut sources = at_root(root, floor)?;
-    for package in metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.workspace_members.contains(&p.id))
-    {
+    for package in super::members(metadata) {
         let manifest = Path::new(&package.manifest_path);
         sources
             .members
@@ -560,15 +558,6 @@ fn first_of(root: &Path, names: [&str; 2]) -> Result<Option<(String, String)>, S
 
 fn slurp(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The lines a TOML string may span: only a triple-quoted string crosses a newline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lines {
-    /// One quote mark each side: the string ends on its line.
-    One,
-    /// Three quote marks each side: the string may cross a newline.
-    Many,
 }
 
 /// One TOML value in the shapes this gate reads; any other legal TOML is `Other`, not an error.
@@ -611,377 +600,38 @@ fn under(table: &str, key: &str) -> String {
     format!("{table}.{key}")
 }
 
-fn join(table: &str, key: &str) -> String {
-    if table.is_empty() {
-        key.to_string()
-    } else {
-        under(table, key)
-    }
-}
-
-/// An inline table is flattened onto the path that carries it, so `release = { lto = true }` and
-/// `[profile.release] lto = true` reach the same setting under the same name.
-fn insert(doc: &mut Doc, path: &str, value: Value, line: u32) {
-    match value {
-        Value::Table(entries) => {
-            doc.tables.insert(path.to_string(), line);
-            for (key, inner, at) in entries {
-                insert(doc, &under(path, &key), inner, at);
-            }
-        }
-        leaf
-        @ (Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::List(_) | Value::Other) => {
-            doc.keys.insert(path.to_string(), (leaf, line));
-        }
-    }
-}
-
-/// The top-level tables this gate reads; cargo refuses an array of tables (`[[…]]`) at any of them.
-const JUDGED: [&str; 5] = ["profile", "lints", "workspace", "build", "target"];
-
-/// Namespaces cargo defines at every depth, so `[[…]]` anywhere below them is refused. Not
-/// `workspace` or `target`: `workspace.metadata` and `target.<cfg>` sub-tables are free-form.
-const STRICT: [&str; 3] = ["profile", "lints", "build"];
-
-fn not_a_table_here(path: &str) -> bool {
-    JUDGED.contains(&path)
-        || STRICT
-            .iter()
-            .any(|root| path.starts_with(&format!("{root}.")))
-}
-
-/// A minimal TOML reader (headers, dotted keys, strings, arrays, inline tables), since chock
-/// carries no TOML parser. Whatever it cannot place is an error.
-fn parse(text: &str) -> Result<Doc, String> {
-    let mut toml = Toml {
-        text,
-        at: 0,
-        line: 1,
-    };
-    let mut doc = Doc::default();
-    let mut table = Some(String::new());
-    loop {
-        toml.skip_gap();
-        match toml.peek() {
-            None => return Ok(doc),
-            Some(b'[') => table = toml.header(&mut doc)?,
-            Some(_) => toml.assignment(&mut doc, table.as_deref())?,
-        }
-    }
-}
-
-struct Toml<'a> {
-    text: &'a str,
-    at: usize,
-    line: u32,
-}
-
-impl Toml<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.at).copied()
-    }
-
-    fn bump(&mut self) {
-        if let Some(byte) = self.peek() {
-            self.at = self.at.saturating_add(1);
-            if byte == b'\n' {
-                self.line = self.line.saturating_add(1);
-            }
-        }
-    }
-
-    fn take(&mut self) -> Option<u8> {
-        let byte = self.peek()?;
-        self.bump();
-        Some(byte)
-    }
-
-    fn matches(&self, bytes: &[u8]) -> bool {
-        self.text
-            .as_bytes()
-            .get(self.at..self.at.saturating_add(bytes.len()))
-            == Some(bytes)
-    }
-
-    fn slice(&self, from: usize) -> String {
-        self.text.get(from..self.at).unwrap_or_default().to_string()
-    }
-
-    fn fault(&self, what: &str) -> String {
-        format!("line {}: {what}", self.line)
-    }
-
-    /// Whitespace, newlines and comments: everything between one statement and the next, and
-    /// everything an array or an inline table may hold between its entries.
-    fn skip_gap(&mut self) {
-        while let Some(byte) = self.peek() {
-            match byte {
-                b' ' | b'\t' | b'\r' | b'\n' => self.bump(),
-                // A comment runs to the end of its line and holds no newline to count.
-                b'#' => {
-                    let rest = self.text.get(self.at..).unwrap_or_default();
-                    self.at = self
-                        .at
-                        .saturating_add(rest.find('\n').unwrap_or(rest.len()));
-                }
-                _ => return,
-            }
-        }
-    }
-
-    /// Spaces and tabs only. A newline ends a statement, so it is never skipped inside one.
-    fn skip_spaces(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.bump();
-        }
-    }
-
-    fn header(&mut self, doc: &mut Doc) -> Result<Option<String>, String> {
-        let line = self.line;
-        self.bump();
-        let doubled = self.peek() == Some(b'[');
-        if doubled {
-            self.bump();
-        }
-        let path = self.key()?;
-        self.skip_spaces();
-        if self.take() != Some(b']') || (doubled && self.take() != Some(b']')) {
-            return Err(self.fault("a table header with no closing bracket"));
-        }
-        let Some(path) = path else {
-            return Ok(None);
-        };
-        if !doubled {
-            doc.tables.insert(path.clone(), line);
-            return Ok(Some(path));
-        }
-        if not_a_table_here(&path) {
-            return Err(self.fault("an array of tables where a table was expected"));
-        }
-        Ok(Some(format!("{path}[]")))
-    }
-
-    fn assignment(&mut self, doc: &mut Doc, table: Option<&str>) -> Result<(), String> {
-        let (key, value, line) = self.entry()?;
-        if let (Some(table), Some(key)) = (table, key) {
-            insert(doc, &join(table, &key), value, line);
-        }
-        Ok(())
-    }
-
-    fn entry(&mut self) -> Result<(Option<String>, Value, u32), String> {
-        let line = self.line;
-        let key = self.key()?;
-        self.skip_spaces();
-        if self.take() != Some(b'=') {
-            return Err(self.fault("a key with no value"));
-        }
-        self.skip_spaces();
-        Ok((key, self.value()?, line))
-    }
-
-    /// The dotted key, or `None` when a quoted segment holds a dot; every setting this gate reads
-    /// is spelled with bare keys.
-    fn key(&mut self) -> Result<Option<String>, String> {
-        let mut parts = vec![self.segment()?];
-        self.skip_spaces();
-        while self.peek() == Some(b'.') {
-            self.bump();
-            self.skip_spaces();
-            parts.push(self.segment()?);
-            self.skip_spaces();
-        }
-        Ok(parts
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .map(|parts| parts.join(".")))
-    }
-
-    /// One key segment, or `None` for a quoted one holding a dot: `["profile.release"]` is not
-    /// `[profile.release]`.
-    fn segment(&mut self) -> Result<Option<String>, String> {
-        if matches!(self.peek(), Some(b'"' | b'\'')) {
-            let quoted = self.string()?;
-            return Ok((!quoted.contains('.')).then_some(quoted));
-        }
-        let start = self.at;
-        while matches!(
-            self.peek(),
-            Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')
-        ) {
-            self.bump();
-        }
-        let bare = self.slice(start);
-        if bare.is_empty() {
-            return Err(self.fault("a key with no name"));
-        }
-        Ok(Some(bare))
-    }
-
-    fn value(&mut self) -> Result<Value, String> {
-        match self.peek() {
-            Some(b'"' | b'\'') => Ok(Value::Text(self.string()?)),
-            Some(b'[') => self.array(),
-            Some(b'{') => self.inline(),
-            Some(_) => self.bare(),
-            None => Err(self.fault("a key with no value")),
-        }
-    }
-
-    /// A quoted string with escapes left as written; every value this gate judges is a plain word.
-    fn string(&mut self) -> Result<String, String> {
-        let Some(quote) = self.take() else {
-            return Err(self.fault("a string that ends the file"));
-        };
-        if self.matches(&[quote, quote]) {
-            self.bump();
-            self.bump();
-            return self.until(&[quote, quote, quote], Lines::Many);
-        }
-        self.until(&[quote], Lines::One)
-    }
-
-    /// Reads up to `close`, failing on an unclosed string. Only a triple-quoted string, of
-    /// `Lines::Many`, may cross a newline.
-    fn until(&mut self, close: &[u8], lines: Lines) -> Result<String, String> {
-        let start = self.at;
-        while let Some(byte) = self.peek() {
-            if self.matches(close) {
-                let text = self.slice(start);
-                for _ in close {
-                    self.bump();
-                }
-                return Ok(text);
-            }
-            if byte == b'\n' && lines == Lines::One {
-                break;
-            }
-            if byte == b'\\' && close.first() == Some(&b'"') {
-                self.bump();
-            }
-            self.bump();
-        }
-        Err(self.fault("a string with no closing quote"))
-    }
-
-    /// A list of strings, or `Other` for an array holding anything else; the only lists this gate
-    /// reads are flags.
-    fn array(&mut self) -> Result<Value, String> {
-        let mut items = Vec::new();
-        let mut plain = true;
-        self.each(b']', "an array with no closing bracket", |me| {
-            match me.value()? {
-                Value::Text(text) => items.push(text),
-                Value::Bool(_)
-                | Value::Int(_)
-                | Value::List(_)
-                | Value::Table(_)
-                | Value::Other => plain = false,
-            }
-            Ok(())
-        })?;
-        Ok(if plain {
-            Value::List(items)
-        } else {
-            Value::Other
-        })
-    }
-
-    fn inline(&mut self) -> Result<Value, String> {
-        let mut entries = Vec::new();
-        self.each(b'}', "an inline table with no closing brace", |me| {
-            let (key, value, line) = me.entry()?;
-            entries.extend(key.map(|key| (key, value, line)));
-            Ok(())
-        })?;
-        Ok(Value::Table(entries))
-    }
-
-    /// Reads each comma-separated item up to `close`, from the byte that opens them; `unclosed`
-    /// names what the text ends inside.
-    fn each(
-        &mut self,
-        close: u8,
-        unclosed: &str,
-        mut item: impl FnMut(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.bump();
-        loop {
-            self.skip_gap();
-            match self.peek() {
-                None => return Err(self.fault(unclosed)),
-                Some(next) if next == close => {
-                    self.bump();
-                    return Ok(());
-                }
-                Some(b',') => self.bump(),
-                Some(_) => item(self)?,
-            }
-        }
-    }
-
-    /// An unquoted value: a boolean, an integer, or `Other` (a float or date). It ends with the
-    /// statement, array or inline table.
-    fn bare(&mut self) -> Result<Value, String> {
-        let start = self.at;
-        while !matches!(self.peek(), None | Some(b',' | b']' | b'}' | b'\n' | b'#')) {
-            self.bump();
-        }
-        let token = self.slice(start).trim().to_string();
-        if token.is_empty() {
-            return Err(self.fault("a key with no value"));
-        }
-        Ok(match token.as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            _ => token
-                .replace('_', "")
-                .parse::<i64>()
-                .map_or(Value::Other, Value::Int),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gates::testing::Files;
     use crate::project::workspace::Target;
 
     #[test]
     fn a_rustflag_allowing_a_lint_that_keeps_a_panic_out_is_caught() {
         for lint in NEVER_SHIPPED {
-            assert_eq!(
-                neutralizing(&["-A".to_string(), lint.to_string()]),
-                vec![ALLOW_SHIPPED],
-                "{lint}"
-            );
-            assert_eq!(
-                neutralizing(&[format!("-A{lint}")]),
-                vec![ALLOW_SHIPPED],
-                "{lint}"
-            );
-            assert_eq!(
-                neutralizing(&[format!("--allow={lint}")]),
-                vec![ALLOW_SHIPPED],
-                "{lint}"
-            );
+            let spellings = [
+                vec!["-A".to_string(), lint.to_string()],
+                vec![format!("-A{lint}")],
+            ];
+            for flags in spellings
+                .into_iter()
+                .chain([vec![format!("--allow={lint}")]])
+            {
+                assert_eq!(neutralizing(&flags), vec![ALLOW_SHIPPED], "{flags:?}");
+            }
         }
     }
 
     #[test]
     fn a_rustflag_allowing_an_ordinary_lint_is_left_alone() {
-        assert_eq!(
-            neutralizing(&["-A".to_string(), "dead_code".to_string()]),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            neutralizing(&["-Adead_code".to_string()]),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            neutralizing(&["-C".to_string(), "debuginfo=0".to_string()]),
-            Vec::<&str>::new()
-        );
+        for flags in [
+            &["-A", "dead_code"][..],
+            &["-Adead_code"],
+            &["-C", "debuginfo=0"],
+        ] {
+            let flags: Vec<String> = flags.iter().map(ToString::to_string).collect();
+            assert_eq!(neutralizing(&flags), Vec::<&str>::new(), "{flags:?}");
+        }
     }
 
     #[test]
@@ -1028,10 +678,15 @@ mod tests {
     }
 
     fn with_lints(member: &str) -> Sources {
+        with_members(&[("Cargo.toml", member)])
+    }
+
+    /// A root that takes every free win, with `members` as its members' manifests.
+    fn with_members(members: Files<'_>) -> Sources {
         let mut sources = from(FREE);
-        sources
-            .members
-            .insert("Cargo.toml".to_string(), member.to_string());
+        for (path, text) in members {
+            sources.members.insert(path.to_string(), text.to_string());
+        }
         sources
     }
 
@@ -1107,65 +762,50 @@ mod tests {
         );
     }
 
+    /// A manifest taking every free win says nothing, with no cargo configuration, debug symbols
+    /// stripped again, an unread lint table or table array, or the wins as one inline table.
     #[test]
-    fn a_release_profile_taking_every_free_win_passes() {
-        assert_eq!(failures(&from(FREE)), Vec::<String>::new());
+    fn each_manifest_taking_every_free_win_says_nothing() {
+        let lints = "\n[workspace.lints.clippy]\nall = \"allow\"\n";
+        for extra in ["", "debug = 2\n", lints, "\n[[bin]]\nname = \"demo\"\n"] {
+            let manifest = format!("{FREE}{extra}");
+            assert_eq!(settings(&from(&manifest)), Vec::<String>::new(), "{extra}");
+        }
+        let inline = "[profile]\nrelease = { strip = true, lto = true, codegen-units = 1, overflow-checks = true }\n";
+        assert_eq!(settings(&from(inline)), Vec::<String>::new());
     }
 
+    /// Each release profile written below, and the free wins it declines.
     #[test]
-    fn a_release_profile_with_no_strip_is_reported() {
-        let manifest = "[profile.release]\nlto = true\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), ["profile.release.strip"]);
-    }
-
-    #[test]
-    fn a_release_profile_that_turns_strip_off_is_reported() {
-        let manifest = "[profile.release]\nstrip = false\nlto = true\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), ["profile.release.strip"]);
-    }
-
-    #[test]
-    fn strip_spelled_as_a_mode_rather_than_a_boolean_counts_as_stripping() {
-        let manifest = "[profile.release]\nstrip = \"symbols\"\nlto = true\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_release_profile_with_no_link_time_optimisation_is_reported() {
-        let manifest =
-            "[profile.release]\nstrip = true\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), ["profile.release.lto"]);
-    }
-
-    #[test]
-    fn link_time_optimisation_turned_off_by_name_is_reported() {
-        let manifest = "[profile.release]\nstrip = true\nlto = \"off\"\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), ["profile.release.lto"]);
-    }
-
-    #[test]
-    fn thin_link_time_optimisation_counts_as_optimising_at_the_link() {
-        let manifest = "[profile.release]\nstrip = true\nlto = \"thin\"\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_release_profile_leaving_the_codegen_units_at_the_default_is_reported() {
-        let manifest = "[profile.release]\nstrip = true\nlto = true\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), ["profile.release.codegen-units"]);
-    }
-
-    #[test]
-    fn a_manifest_with_no_release_profile_is_advised_once_per_free_win_and_for_overflow() {
-        assert_eq!(
-            settings(&from("[package]\nname = \"demo\"\n")),
-            [
-                "profile.release.strip",
-                "profile.release.lto",
-                "profile.release.codegen-units",
-                "profile.release.overflow-checks",
-            ]
-        );
+    fn each_free_win_a_release_profile_declines_is_reported() {
+        for (written, declined) in [
+            (
+                "lto = true\ncodegen-units = 1",
+                &["profile.release.strip"][..],
+            ),
+            (
+                "strip = false\nlto = true\ncodegen-units = 1",
+                &["profile.release.strip"],
+            ),
+            ("strip = \"symbols\"\nlto = true\ncodegen-units = 1", &[]),
+            ("strip = true\ncodegen-units = 1", &["profile.release.lto"]),
+            (
+                "strip = true\nlto = \"off\"\ncodegen-units = 1",
+                &["profile.release.lto"],
+            ),
+            ("strip = true\nlto = \"thin\"\ncodegen-units = 1", &[]),
+            (
+                "strip = true\nlto = true",
+                &["profile.release.codegen-units"],
+            ),
+            (
+                "debug = 1\nstrip = false\nlto = true\ncodegen-units = 1",
+                &["profile.release.strip"],
+            ),
+        ] {
+            let manifest = format!("[profile.release]\n{written}\noverflow-checks = true\n");
+            assert_eq!(settings(&from(&manifest)), declined, "{written}");
+        }
     }
 
     #[test]
@@ -1235,12 +875,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn debug_symbols_that_are_stripped_again_are_not_reported() {
-        let manifest = format!("{FREE}debug = 2\n");
-        assert_eq!(settings(&from(&manifest)), Vec::<String>::new());
-    }
-
     /// The only case reaching `is_full_debug`'s level arm: no stripped or line-table build does.
     #[test]
     fn full_symbols_left_unstripped_carry_build_paths_out_of_the_build() {
@@ -1255,12 +889,6 @@ mod tests {
                 "debug = {level}"
             );
         }
-    }
-
-    #[test]
-    fn line_table_debug_information_is_not_the_full_symbols_that_carry_build_paths() {
-        let manifest = "[profile.release]\ndebug = 1\nstrip = false\nlto = true\ncodegen-units = 1\noverflow-checks = true\n";
-        assert_eq!(settings(&from(manifest)), ["profile.release.strip"]);
     }
 
     #[test]
@@ -1307,12 +935,11 @@ mod tests {
 
     #[test]
     fn a_profile_in_a_member_manifest_is_not_reported_because_cargo_ignores_it() {
-        let mut sources = from(FREE);
-        sources.members.insert(
-            "crates/one/Cargo.toml".to_string(),
-            "[profile.release]\nstrip = false\n".to_string(),
+        let member = (
+            "crates/one/Cargo.toml",
+            "[profile.release]\nstrip = false\n",
         );
-        assert_eq!(settings(&sources), Vec::<String>::new());
+        assert_eq!(settings(&with_members(&[member])), Vec::<String>::new());
     }
 
     #[test]
@@ -1363,22 +990,17 @@ mod tests {
         );
     }
 
+    /// Line tables, or no debug information whatever build scripts use, need no advice; full
+    /// information already split off the link is advised only to trim it.
     #[test]
-    fn a_dev_profile_with_line_tables_only_says_nothing() {
-        let manifest = "[profile.dev]\ndebug = \"line-tables-only\"\n";
-        assert_eq!(dev_advice(manifest), Vec::<String>::new());
-    }
-
-    #[test]
-    fn full_dev_debug_info_already_split_off_the_link_is_advised_only_to_trim_it() {
-        let manifest = "[profile.dev]\ndebug = true\nsplit-debuginfo = \"unpacked\"\n";
-        assert_eq!(dev_advice(manifest), ["advisory, profile.dev.debug"]);
-    }
-
-    #[test]
-    fn debug_info_switched_off_needs_no_advice_whatever_build_scripts_use() {
-        let manifest = "[profile.dev]\ndebug = 0\n\n[profile.dev.build-override]\nopt-level = 0\n";
-        assert_eq!(dev_advice(manifest), Vec::<String>::new());
+    fn a_dev_profile_is_advised_only_the_debug_information_win_it_declines() {
+        let off = "debug = 0\n\n[profile.dev.build-override]\nopt-level = 0\n";
+        for quiet in ["debug = \"line-tables-only\"\n", off] {
+            let manifest = format!("[profile.dev]\n{quiet}");
+            assert_eq!(dev_advice(&manifest), Vec::<String>::new(), "{quiet}");
+        }
+        let split = "[profile.dev]\ndebug = true\nsplit-debuginfo = \"unpacked\"\n";
+        assert_eq!(dev_advice(split), ["advisory, profile.dev.debug"]);
     }
 
     #[test]
@@ -1409,10 +1031,29 @@ mod tests {
         );
     }
 
+    /// Each member lint table, and the rules it is reported for: a catalogued rule or a group
+    /// allowed in any spelling, but no rule outside the catalogue and no `deny` or `warn`.
     #[test]
-    fn a_lint_table_allowing_a_catalogued_clippy_rule_is_reported() {
-        let sources = with_lints("[lints.clippy]\nptr_arg = \"allow\"\n");
-        assert_eq!(settings(&sources), ["clippy::ptr_arg"]);
+    fn each_lint_table_is_reported_for_the_catalogued_rules_it_allows() {
+        for (tool, table, allowed) in [
+            ("clippy", "ptr_arg = \"allow\"", &["clippy::ptr_arg"][..]),
+            ("clippy", "type_complexity = \"allow\"", &[]),
+            ("clippy", "all = \"deny\"\nptr_arg = \"warn\"", &[]),
+            (
+                "clippy",
+                "all = { level = \"allow\", priority = -1 }",
+                &["clippy::all"],
+            ),
+            (
+                "rust",
+                "future-incompatible = \"allow\"",
+                &["rust::future-incompatible"],
+            ),
+            ("rust", "warnings = \"allow\"", &["rust::warnings"]),
+        ] {
+            let member = format!("[lints.{tool}]\n{table}\n");
+            assert_eq!(settings(&with_lints(&member)), allowed, "{member}");
+        }
     }
 
     #[test]
@@ -1432,36 +1073,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_outside_the_catalogue_is_a_projects_own_call_and_is_left_alone() {
-        let sources = with_lints("[lints.clippy]\ntype_complexity = \"allow\"\n");
-        assert_eq!(settings(&sources), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_lint_set_to_deny_or_to_warn_silences_nothing_and_is_not_reported() {
-        let sources = with_lints("[lints.clippy]\nall = \"deny\"\nptr_arg = \"warn\"\n");
-        assert_eq!(settings(&sources), Vec::<String>::new());
-    }
-
-    #[test]
-    fn the_detailed_spelling_of_a_lint_entry_is_read_through_its_level() {
-        let sources = with_lints("[lints.clippy]\nall = { level = \"allow\", priority = -1 }\n");
-        assert_eq!(settings(&sources), ["clippy::all"]);
-    }
-
-    #[test]
-    fn a_lint_named_with_hyphens_is_the_same_rule_as_one_named_with_underscores() {
-        let sources = with_lints("[lints.rust]\nfuture-incompatible = \"allow\"\n");
-        assert_eq!(settings(&sources), ["rust::future-incompatible"]);
-    }
-
-    #[test]
-    fn allowing_every_rustc_warning_is_reported() {
-        let sources = with_lints("[lints.rust]\nwarnings = \"allow\"\n");
-        assert_eq!(settings(&sources), ["rust::warnings"]);
-    }
-
-    #[test]
     fn a_member_inheriting_the_workspace_lints_is_judged_once_at_the_root() {
         let mut sources = from(&format!(
             "{FREE}\n[workspace.lints.clippy]\nall = \"allow\"\n"
@@ -1471,43 +1082,17 @@ mod tests {
         assert_eq!(failure(&sources).split(':').next(), Some("Cargo.toml"));
     }
 
-    #[test]
-    fn a_workspace_lint_table_nobody_inherits_is_not_judged() {
-        let sources = from(&format!(
-            "{FREE}\n[workspace.lints.clippy]\nall = \"allow\"\n"
-        ));
-        assert_eq!(settings(&sources), Vec::<String>::new());
-    }
-
+    /// A member that does not inherit is judged under its own path, alone or behind one that does.
     #[test]
     fn a_member_that_does_not_inherit_is_judged_under_its_own_path() {
-        let mut sources = from(FREE);
-        sources.members.insert(
-            "crates/one/Cargo.toml".to_string(),
-            "[lints.clippy]\nall = \"allow\"\n".to_string(),
-        );
-        assert_eq!(
-            failure(&sources).split(':').next(),
-            Some("crates/one/Cargo.toml")
-        );
-    }
-
-    #[test]
-    fn a_member_that_inherits_does_not_stop_the_one_behind_it_being_judged() {
-        let mut sources = from(FREE);
-        sources.members.insert(
-            "crates/one/Cargo.toml".to_string(),
-            "[lints]\nworkspace = true\n".to_string(),
-        );
-        sources.members.insert(
-            "crates/two/Cargo.toml".to_string(),
-            "[lints.clippy]\nall = \"allow\"\n".to_string(),
-        );
-        assert_eq!(settings(&sources), ["clippy::all"]);
-        assert_eq!(
-            failure(&sources).split(':').next(),
-            Some("crates/two/Cargo.toml")
-        );
+        let own = ("crates/two/Cargo.toml", "[lints.clippy]\nall = \"allow\"\n");
+        let inherits = ("crates/one/Cargo.toml", "[lints]\nworkspace = true\n");
+        for members in [vec![own], vec![inherits, own]] {
+            let sources = with_members(&members);
+            assert_eq!(settings(&sources), ["clippy::all"], "{members:?}");
+            let failed = failure(&sources);
+            assert!(failed.starts_with("crates/two/Cargo.toml:"), "{failed}");
+        }
     }
 
     #[test]
@@ -1520,11 +1105,13 @@ mod tests {
         );
     }
 
-    /// Each spelling of a flag that allows every warning or turns overflow checks off.
+    /// Each spelling of a flag that caps every lint, allows every warning or turns overflow checks
+    /// off.
     #[test]
     fn rustflags_allowing_every_warning_or_unchecked_overflow_are_reported_however_spelled() {
         let (warnings, overflow) = ("\"-A warnings\"", "\"-C overflow-checks=off\"");
         for (flags, said) in [
+            ("\"--cap-lints=allow\"", "\"--cap-lints allow\""),
             ("[\"-A\", \"warnings\"]", warnings),
             ("\"-Awarnings\"", warnings),
             ("\"--allow=warnings\"", warnings),
@@ -1541,10 +1128,17 @@ mod tests {
         }
     }
 
+    /// A flag outside the closed list says nothing, nor does a value of a shape cargo refuses.
     #[test]
     fn a_rustflag_outside_the_closed_list_is_left_alone() {
-        let sources = with_config("[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n");
-        assert_eq!(failures(&sources), Vec::<String>::new());
+        for flags in [
+            "[\"-C\", \"target-cpu=native\"]",
+            "[1, \"-Awarnings\"]",
+            "true",
+        ] {
+            let sources = with_config(&format!("[build]\nrustflags = {flags}\n"));
+            assert_eq!(failures(&sources), Vec::<String>::new(), "{flags}");
+        }
     }
 
     #[test]
@@ -1570,11 +1164,6 @@ mod tests {
             "{:?}",
             failures(&sources)
         );
-    }
-
-    #[test]
-    fn a_project_with_no_cargo_configuration_is_silent_rather_than_unreadable() {
-        assert_eq!(failures(&from(FREE)), Vec::<String>::new());
     }
 
     #[test]
@@ -1610,10 +1199,22 @@ mod tests {
         );
     }
 
+    /// Each text stops inside a string or a statement, and is refused at its line.
     #[test]
     fn a_string_that_never_closes_is_refused_rather_than_swallowing_the_file() {
-        let manifest = "[profile.release]\nstrip = \"symbols\nlto = true\n";
-        assert!(parse(manifest).is_err(), "{:?}", parse(manifest));
+        let unclosed = "a string with no closing quote";
+        for (text, said) in [
+            (
+                "[profile.release]\nstrip = \"symbols\nlto = true\n",
+                format!("line 2: {unclosed}"),
+            ),
+            ("a = \"x\\", format!("line 1: {unclosed}")),
+            ("a b = 1\n", "line 1: a key with no value".to_string()),
+            ("= 1\n", "line 1: a key with no name".to_string()),
+            ("a =", "line 1: a key with no value".to_string()),
+        ] {
+            assert_eq!(parse(text), Err(said), "{text}");
+        }
     }
 
     #[test]
@@ -1647,34 +1248,22 @@ mod tests {
     }
 
     #[test]
-    fn an_inline_table_reaches_the_same_setting_as_a_table_header_would() {
-        let manifest = "[profile]\nrelease = { strip = true, lto = true, codegen-units = 1, overflow-checks = true }\n";
-        assert_eq!(settings(&from(manifest)), Vec::<String>::new());
-    }
-
-    #[test]
     fn an_array_of_tables_where_a_profile_belongs_is_refused() {
         assert!(parse("[[profile.release]]\nstrip = true\n").is_err());
     }
 
-    #[test]
-    fn an_array_of_tables_the_gate_never_reads_is_carried_without_complaint() {
-        let manifest = format!("{FREE}\n[[bin]]\nname = \"demo\"\n");
-        assert_eq!(settings(&from(&manifest)), Vec::<String>::new());
-    }
-
+    /// A quoted key holding a dot is one key, so a quoted `"profile.release"` is not that profile.
     #[test]
     fn a_quoted_key_holding_a_dot_is_not_split_into_two() {
-        let doc = parse("[target.\"a.b\"]\nrustflags = []\n").unwrap();
-        assert_eq!(doc.get("target.a.b.rustflags"), None);
-        assert_eq!(doc.tables.get("target.a.b"), None);
-    }
-
-    #[test]
-    fn a_quoted_profile_table_is_not_read_as_the_profile_of_that_name() {
-        let doc = parse("[\"profile.release\"]\nlto = true\n").unwrap();
-        assert_eq!(doc.get("profile.release.lto"), None);
-        assert_eq!(doc.tables.get("profile.release"), None);
+        for (text, key) in [
+            ("[target.\"a.b\"]\nrustflags = []\n", "target.a.b"),
+            ("[\"profile.release\"]\nlto = true\n", "profile.release"),
+        ] {
+            let doc = parse(text).unwrap();
+            assert_eq!(doc.tables.get(key), None, "{text}");
+            let setting = doc.keys.keys().find(|path| path.starts_with(key));
+            assert_eq!(setting, None, "{text}");
+        }
     }
 
     #[test]
@@ -1691,5 +1280,7 @@ mod tests {
             doc.get("profile.release.codegen-units"),
             Some(&Value::Int(1))
         );
+        let quoted = parse("a = \"x\\\" # y\"\n").unwrap();
+        assert_eq!(quoted.get("a"), Some(&Value::Text("x\\\" # y".to_string())));
     }
 }

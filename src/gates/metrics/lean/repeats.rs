@@ -348,7 +348,8 @@ impl Corpus {
         let outlive = firsts
             .iter()
             .map(|&first| self.outliving(first, length))
-            .max()?;
+            .max()
+            .unwrap_or_default();
         let moves =
             |run: &&[Unit], at| run.get(at).is_some_and(|unit: &Unit| unit.symbol.is_none());
         let escapes = gap.is_some_and(|at| runs.iter().any(|run| moves(run, at)));
@@ -624,10 +625,8 @@ fn reach(shown: &str) -> String {
 
 /// The lines from the first unit of `run` through its last.
 fn height(run: &[Unit]) -> u32 {
-    let (Some(first), Some(last)) = (run.first(), run.last()) else {
-        return 0;
-    };
-    last.last.saturating_add(1).saturating_sub(first.line)
+    let first = run.first().map_or(0, |unit| unit.line);
+    (run.last()).map_or(0, |unit| unit.last.saturating_add(1).saturating_sub(first))
 }
 
 /// Keeps the group that removes most lines first, then each that shares no line with one kept.
@@ -1239,10 +1238,12 @@ mod tests {
             "a run that ends its block has nothing after it"
         );
         assert_eq!(corpus.outliving(7, 1), 0, "the last block ends the corpus");
+        let differing = |corpus: &Corpus, runs: &[&[Unit]]| -> Vec<String> {
+            let differs = corpus.differs(runs, None).unwrap();
+            differs.iter().map(|tuple| corpus.shown(tuple)).collect()
+        };
         let runs: Vec<&[Unit]> = corpus.units.chunks(2).take(2).collect();
-        let differs = corpus.differs(&runs, None).unwrap();
-        let shown: Vec<String> = differs.iter().map(|tuple| corpus.shown(tuple)).collect();
-        assert_eq!(shown, ["`a` / `2`"]);
+        assert_eq!(differing(&corpus, &runs), ["`a` / `2`"]);
         let around = corpus.differs(&runs, Some(1));
         assert_eq!(
             around,
@@ -1255,6 +1256,16 @@ mod tests {
         assert_eq!(corpus.shown(&many), "`1` / `2` / `3` / `4` and 2 more");
         let long = corpus.ids(vec!["a".repeat(30)]);
         assert_eq!(corpus.shown(&long), format!("`{}…`", "a".repeat(24)));
+        // A name the next statement binds, or a statement past the block reads, is not left
+        // behind; copies compare their values up to the shortest copy.
+        let mut apart = Corpus::default();
+        let src = "fn f() {\n    let a = 1;\n    let b = b + 1;\n}\nfn g() {\n    use_it(a);\n    \
+                   h(a, 1);\n    h(a, 2, 5);\n    h(a, 3, 6);\n}\n";
+        apart.add("src/lib.rs", src, Code::Production);
+        assert_eq!(apart.outliving(0, 1), 0, "bound next, or read past");
+        let runs: Vec<&[Unit]> = apart.units.get(3..).unwrap_or_default().chunks(1).collect();
+        let unequal = differing(&apart, &runs);
+        assert_eq!(unequal, ["`1` / `2` / `3`"], "copies of unequal length");
     }
 
     #[test]

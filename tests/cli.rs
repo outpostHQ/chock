@@ -19,7 +19,7 @@ use chock::cli::VERSION;
 use chock::project::config::Config;
 use chock::project::document;
 use chock::run::baseline::{Baseline, Series};
-use chock::run::report::{GateReport, Run, SCHEMA, Verdict};
+use chock::run::report::{GateReport, LAST_RUN, Run, SCHEMA, Verdict};
 use scratch_guard::{Scratch, put};
 
 /// Three comment lines, escaped: as real comments they would trip `slop` on this file.
@@ -254,16 +254,11 @@ fn gate_of<'a>(run: &'a Run, name: &str) -> &'a GateReport {
 }
 
 #[test]
-fn the_version_flag_prints_the_crate_version_and_exits_zero() {
+fn the_version_and_help_flags_print_their_text_and_exit_zero() {
     let dir = scratch("version");
     for flag in ["--version", "-V"] {
         assert_eq!(clean(&dir, &[flag]), format!("chock {VERSION}\n"), "{flag}");
     }
-}
-
-#[test]
-fn the_help_flag_prints_the_usage_and_exits_zero() {
-    let dir = scratch("help");
     for usage in ["--help", "-h"].map(|flag| clean(&dir, &[flag])) {
         for line in USAGE_LINES {
             says(&usage, line);
@@ -271,35 +266,27 @@ fn the_help_flag_prints_the_usage_and_exits_zero() {
     }
 }
 
+/// A usage error exits two and names the problem on stderr. It is refused before chock looks for
+/// a project, so a bare scratch directory is enough.
 #[test]
-fn no_arguments_exits_two_and_names_the_problem() {
-    let said = ["chock: no command given", "chock run [GATE...]"];
-    assert_eq!(
-        refused(&scratch("no-arguments"), &[], &said).out,
-        "",
-        "a usage error belongs on stderr"
-    );
-}
-
-#[test]
-fn an_unknown_command_exits_two_and_names_it() {
-    let said = ["chock: unknown command `doctr`", "chock doctor"];
-    assert_eq!(
-        refused(&scratch("unknown-command"), &["doctr"], &said).out,
-        ""
-    );
-}
-
-/// Refused before chock looks for a project, so a bare scratch directory is enough.
-#[test]
-fn an_argument_a_subcommand_does_not_take_is_named_rather_than_ignored() {
-    let dir = scratch("stray-argument");
-
-    let said = ["chock: unknown option `--deep`"];
-    refused(&dir, &["run", "--deep"], &said);
-
-    let said = ["chock: gates takes no argument `all`"];
-    refused(&dir, &["gates", "all"], &said);
+fn a_command_chock_cannot_take_exits_two_and_names_the_problem() {
+    let dir = scratch("usage-errors");
+    let none = ["chock: no command given", "chock run [GATE...]"];
+    let unknown = ["chock: unknown command `doctr`", "chock doctor"];
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&[], &none),
+        (&["doctr"], &unknown),
+        (&["run", "--deep"], &["chock: unknown option `--deep`"]),
+        (&["gates", "all"], &["chock: gates takes no argument `all`"]),
+        (
+            &["slop", "src", "tests"],
+            &["chock: slop takes at most one path"],
+        ),
+    ];
+    for (args, said) in cases {
+        let out = refused(&dir, args, said).out;
+        assert_eq!(out, "", "{args:?}: a usage error belongs on stderr");
+    }
 }
 
 #[test]
@@ -382,12 +369,6 @@ fn slop_given_something_that_is_not_a_directory_exits_two() {
     let said = format!("chock: slop: {path} is not a directory");
     let said = [said.as_str()];
     assert_eq!(refused(&dir, &["slop", &path], &said).out, "");
-}
-
-#[test]
-fn slop_takes_at_most_one_path() {
-    let said = ["chock: slop takes at most one path"];
-    refused(&scratch("slop-two-paths"), &["slop", "src", "tests"], &said);
 }
 
 /// `f` only hands its argument to `g`, and `h` is its one caller.
@@ -588,6 +569,24 @@ fn doctor_reports_a_pin_no_machine_can_satisfy_as_missing_in_text_and_in_json() 
     );
 }
 
+/// Doctor reports the editor hook chock wired before any edit, asks Outpost about its hook where
+/// Outpost holds the tree, and refuses a pin file that does not parse.
+#[test]
+fn doctor_reads_the_wiring_chock_wrote_and_refuses_a_pin_file_it_cannot_parse() {
+    let dir = project(
+        "doctor-wired",
+        &[("tool-versions.env", ""), (".chock/last-edit", "")],
+    );
+    put(&dir, ".claude/settings.json", "chock edited --hook");
+    assert!(git(&dir, &["init", "-q"]).status.success());
+    let awaited = "no edit since `chock init --local` wired it";
+    says(&chock(&dir, &["doctor"]).out, awaited);
+    put(&dir, ".outpost/config.toml", "");
+    says(&chock(&dir, &["doctor"]).out, "editor hook");
+    put(&dir, "tool-versions.env", "not a pin\n");
+    refused(&dir, &["doctor"], &["tool-versions.env: "]);
+}
+
 /// An upgrade that changes what a gate counts leaves its old record behind. Doctor names that
 /// record with the command that re-records it, before a commit refuses.
 #[test]
@@ -614,6 +613,19 @@ fn run_refuses_a_gate_name_that_does_not_exist_and_offers_the_one_it_is_close_to
     let typed = exits(&dir, &["run", "typo"], 2);
     let meant = format!("chock: no gate named `typo` {listed}; did you mean `typos`?");
     assert_eq!(typed.err.trim(), meant);
+}
+
+/// A survey reports every gate it measured, a passing one too, and writes no record. A record
+/// that does not read stops it, and `explain`, before either reads the tree.
+#[test]
+fn survey_reports_each_gate_and_a_record_that_does_not_read_stops_it() {
+    let dir = project("survey", &[("src/lib.rs", "pub fn f() {}\n")]);
+    let run = parsed(&chock(&dir, &["survey", "--json"]).out);
+    assert_eq!(gate_of(&run, "slop").verdict, Verdict::Pass);
+    assert!(!dir.join(chock::run::baseline::FILE).exists());
+    put(&dir, chock::run::baseline::FILE, "not json");
+    refused(&dir, &["survey"], &["baseline.json"]);
+    refused(&dir, &["explain"], &["baseline.json"]);
 }
 
 #[test]
@@ -646,6 +658,11 @@ fn explain_refuses_a_last_run_that_lacks_the_gate_or_does_not_read() {
     put(&dir, ".chock/last-run.json", "not a record");
     let said = [".chock/last-run.json is not a chock run record"];
     refused(&dir, &["explain", "slop"], &said);
+
+    let unstamped = Run::new(VERSION, vec![GateReport::new("slop", Verdict::Pass, "")]);
+    put(&dir, LAST_RUN, &unstamped.render_json());
+    let told = exits(&dir, &["explain", "slop"], 0).out;
+    assert!(!told.contains("measured"), "no time, so no age: {told}");
 }
 
 #[test]
@@ -1186,6 +1203,35 @@ fn a_hook_name_chock_does_not_run_is_refused() {
     // No message file and none being composed leaves nothing to check, which is not a pass.
     let said = ["git names no message being composed"];
     refused(&dir, &["hook", "commit-msg"], &said);
+    let said = ["chock hook does not run `post-merge`"];
+    refused(&dir, &["hook", "post-merge", "--project", "."], &said);
+    // A push that only deletes a branch publishes no commit, so no gate runs.
+    let gone = "0".repeat(40);
+    let deleted = format!("refs/heads/old {gone} refs/heads/old {gone}\n");
+    let pushed = fed(&dir, &["hook", "pre-push", "origin", "url"], deleted);
+    assert_eq!(pushed.code, 0, "{}", pushed.err);
+    says(&pushed.err, "publishes no commit that origin lacks");
+}
+
+/// A config that does not read stops `enable`, and a `.chock` nobody may write stops `enable` and
+/// `baseline`, each naming the file.
+#[cfg(unix)]
+#[test]
+fn a_config_that_does_not_read_or_a_file_chock_cannot_write_stops_the_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = lib_on("unwritable", &["slop"]);
+    put(&dir, ".chock/run.lock", "");
+    let set =
+        |mode| std::fs::set_permissions(dir.join(".chock"), std::fs::Permissions::from_mode(mode));
+    set(0o555).unwrap();
+    let enabled = chock(&dir, &["enable", "slop"]);
+    let recorded = chock(&dir, &["baseline", "slop"]);
+    set(0o755).unwrap();
+    for ran in [enabled, recorded] {
+        says(&exited(ran, 2).err, "cannot write");
+    }
+    put(&dir, chock::project::config::FILE, "{");
+    refused(&dir, &["enable", "slop"], &["config.json"]);
 }
 
 #[cfg(unix)]
@@ -1548,12 +1594,7 @@ fn edited_reports_a_file_at_its_line_and_says_nothing_about_a_clean_one() {
     let font = exits(&dir, &["edited", "src/font.woff2", "src/bad.rs"], 1);
     assert!(font.out.contains("src/bad.rs:1"), "{}", font.out);
     assert_eq!(exits(&dir, &["edited", "src/font.woff2"], 0).out, "");
-}
-
-/// With no path, `edited` says what it takes.
-#[test]
-fn edited_refuses_a_path_it_cannot_open_rather_than_reporting_it_clean() {
-    let dir = project("edited-absent", &[]);
+    // With no path, `edited` says what it takes, and a path it cannot open is not clean.
     refused(&dir, &["edited"], &["one or more paths"]);
     refused(&dir, &["edited", "src/gone.rs"], &["cannot read"]);
 }
@@ -1566,6 +1607,9 @@ fn the_hook_reads_the_file_the_editor_names_and_answers_where_the_agent_hears_it
     let ran = hook(&dir, "Edit", Path::new("src/bad.rs"));
     assert_eq!((ran.code, ran.out.as_str()), (2, ""));
     assert!(ran.err.contains("src/bad.rs:1"), "{}", ran.err);
+    // A write chock has no rule for is quiet.
+    let quiet = hook(&dir, "Write", Path::new("logo.png"));
+    assert_eq!((quiet.code, quiet.out.as_str()), (0, ""));
 }
 
 /// Feeds the editor hook the JSON of a `tool` call on `file`.
@@ -1611,17 +1655,6 @@ fn the_hook_is_silent_in_a_crate_not_set_up_for_chock() {
         "chock wrote a `.chock` into a crate that never ran init"
     );
     exited(asked, 1);
-}
-
-#[test]
-fn the_hook_is_quiet_about_a_write_chock_has_no_rule_for() {
-    let ran = hook(
-        &project("edited-hook-quiet", &[]),
-        "Write",
-        Path::new("logo.png"),
-    );
-    assert_eq!(ran.code, 0);
-    assert_eq!(ran.out, "");
 }
 
 /// A gate name chock does not have is refused, not written into the config.
@@ -2140,6 +2173,8 @@ fn admits_records_a_lean_sorry_and_trips_on_one_more_unchecked_step() {
     says(&grew.out, "axiom");
 }
 
+/// A gate a filter drops is refused, never an empty or partial success, and CI cannot silently
+/// drop a gate named `local_only` either.
 #[test]
 fn an_explicit_gate_filtered_out_never_becomes_an_empty_or_partial_success() {
     let dir = project("filtered-explicit", &[("src/lib.rs", "pub fn f() {}\n")]);
@@ -2147,12 +2182,18 @@ fn an_explicit_gate_filtered_out_never_becomes_an_empty_or_partial_success() {
         vec!["run", "--fast", "lint", "codeslop", "--json"],
         vec!["run", "--fast", "lint", "manifest", "--json"],
     ] {
-        assert_eq!(
-            refused(&dir, &args, &["leaves out what you named", "lint"]).out,
-            ""
-        );
+        let ran = refused(&dir, &args, &["leaves out what you named", "lint"]);
+        assert_eq!(ran.out, "", "{args:?}");
         assert!(!dir.join(".chock/last-run.json").exists());
     }
+    let local_only = Some(vec!["manifest".to_string()]);
+    let config = Config {
+        local_only,
+        ..Config::of(["manifest"])
+    };
+    put_config(&dir, &config);
+    let said = ["manifest", "leaves out what you named"];
+    refused(&dir, &["run", "--ci", "manifest", "--json"], &said);
 }
 
 #[test]
@@ -2163,27 +2204,8 @@ fn an_empty_user_run_is_not_the_same_as_a_hook_with_no_assigned_checks() {
     let hook = exits(&dir, &["hook", "pre-commit"], 0);
     says(&hook.err, "nothing was measured");
     assert!(!dir.join(".chock/last-run.json").exists());
-    let valid = exits(&dir, &["run", "--fast", "modcheck", "--json"], 0);
-    assert_eq!(
-        gate_of(&parsed(&valid.out), "modcheck").verdict,
-        Verdict::Pass
-    );
-}
-
-#[test]
-fn ci_cannot_silently_exclude_an_explicit_local_only_gate() {
-    let dir = project("ci-explicit", &[("src/lib.rs", "pub fn f() {}\n")]);
-    let local_only = Some(vec!["manifest".to_string()]);
-    put_config(
-        &dir,
-        &Config {
-            local_only,
-            ..Config::of(["manifest"])
-        },
-    );
-    let said = ["manifest", "leaves out what you named"];
-    let asked = ["run", "--ci", "manifest", "--json"];
-    refused(&dir, &asked, &said);
+    let valid = parsed(&exits(&dir, &["run", "--fast", "modcheck", "--json"], 0).out);
+    assert_eq!(gate_of(&valid, "modcheck").verdict, Verdict::Pass);
 }
 
 #[cfg(unix)]
@@ -2800,6 +2822,9 @@ fn lsp_answers_an_editor_until_its_input_ends() {
     let ran = fed(&dir, &["lsp"], &framed);
     assert_eq!((ran.code, ran.err.as_str()), (0, ""));
     assert!(ran.out.contains(r#""capabilities""#), "{}", ran.out);
+    // A server behind that ends at once ends the bridge as well.
+    let behind = fed(&dir, &["lsp", "--with", "rustc", "--version"], "");
+    assert_eq!((behind.code, behind.err.as_str()), (0, ""));
 }
 
 #[test]

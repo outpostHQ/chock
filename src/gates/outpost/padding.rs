@@ -78,7 +78,7 @@ fn comparable(scale: Scale, bar: Option<&super::Bar>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::outpost::{checked_from, untested};
+    use crate::gates::outpost::{checked_from, checked_with, untested};
 
     /// These sides with nothing found, each with its verdict.
     fn sides(verdicts: &[(&str, &str)]) -> crate::gates::outpost::Check {
@@ -89,8 +89,7 @@ mod tests {
                     "cannot_run_reason": "the grammar could not open the tree"}}"#
             ));
         }
-        let rows = rows.join(", ");
-        checked_from(&format!(r#"{{"contract": 1, "measures": [{rows}]}}"#))
+        checked_with(&rows.join(", "))
     }
 
     /// Whether a test bar stays put or moves with the tree.
@@ -138,12 +137,11 @@ mod tests {
 
     #[test]
     fn an_entity_over_the_trees_density_is_keyed_by_its_name_and_valued_by_its_excess() {
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "excess_lines_production", "verdict": "passed", "findings": [
+        let check = checked_with(
+            r#"{"measure": "excess_lines_production", "verdict": "passed", "findings": [
                 {"file": "src/hooks.rs", "line": 28, "item": "hook_bodies", "measured": 7},
                 {"file": "src/gates/profile.rs", "line": 105, "item": "free_wins", "measured": 1}]},
-              {"measure": "excess_lines_unknown", "verdict": "passed", "findings": []}]}"#,
+              {"measure": "excess_lines_unknown", "verdict": "passed", "findings": []}"#,
         );
         let series = over_the_bar(&check, &untested).unwrap();
         assert_eq!(series.get("src/hooks.rs#hook_bodies"), Some(7));
@@ -175,14 +173,13 @@ mod tests {
         let source = "fn opened() {}\n#[cfg(test)]\nmod t {\n    fn checked() {}\n}\n";
         let files = [("Cargo.toml", ""), ("src/lib.rs", source)];
         let ctx = crate::testdir::Held::tree("padding-unplaced", &files);
-        let check = checked_from(
-            r#"{"contract": 1, "measures": [
-              {"measure": "excess_lines_production", "verdict": "passed", "findings": [
+        let check = checked_with(
+            r#"{"measure": "excess_lines_production", "verdict": "passed", "findings": [
                 {"file": "src/lib.rs", "line": 4, "item": "shipped", "measured": 2}]},
               {"measure": "excess_lines_unknown", "verdict": "passed", "findings": [
                 {"file": "src/lib.rs", "line": 1, "item": "opened", "measured": 7},
                 {"file": "src/lib.rs", "line": 4, "item": "checked", "measured": 8},
-                {"file": "py/app.py", "item": "read", "measured": 3}]}]}"#,
+                {"file": "py/app.py", "item": "read", "measured": 3}]}"#,
         );
         assert!(ctx.checked.set(Ok(check)).is_ok());
         let expected = [

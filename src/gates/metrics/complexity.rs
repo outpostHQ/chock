@@ -11,7 +11,10 @@ use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-use syn::{Attribute, BinOp, Block, Expr, ExprBinary, ExprIf, Signature, Stmt};
+use syn::{Attribute, Block, Expr, Signature, Stmt};
+
+mod scorer;
+use scorer::Scorer;
 
 /// Score past which a function is hard to follow; splitting it into helpers only hides the number.
 pub const HARD_TO_FOLLOW: u32 = 15;
@@ -180,36 +183,28 @@ pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
 }
 
 /// One function and its body. A function defined inside another is measured as part of its host.
-pub struct Body<'ast> {
+pub(crate) struct Body<'ast> {
     /// What the source calls the function.
-    pub name: String,
+    pub(crate) name: String,
     /// Where the function starts, counted from 1.
-    pub line: u32,
+    pub(crate) line: u32,
     /// The statements that the gates measure.
-    pub body: &'ast Block,
+    pub(crate) block: &'ast Block,
     /// Declared in an `impl` or a trait, where a bare call of its own name is some other function.
-    pub method: bool,
+    pub(crate) method: bool,
     /// The parameters and return type, as written.
-    pub sig: &'ast Signature,
+    pub(crate) sig: &'ast Signature,
     /// The attributes written on the function.
-    pub attrs: &'ast [Attribute],
-}
-
-impl std::fmt::Debug for Body<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // syn's tree types have no `Debug` without its `extra-traits` feature.
-        f.debug_struct("Body")
-            .field("name", &self.name)
-            .field("line", &self.line)
-            .field("method", &self.method)
-            .finish_non_exhaustive()
-    }
+    pub(crate) attrs: &'ast [Attribute],
 }
 
 /// Every function in a parsed file, outside modules whose attributes `skip` names. `nesting` and
 /// `duplication` share this list, so all three gates see the same shapes.
 #[must_use]
-pub fn bodies<'ast>(file: &'ast syn::File, skip: &dyn Fn(&[Attribute]) -> bool) -> Vec<Body<'ast>> {
+pub(crate) fn bodies<'ast>(
+    file: &'ast syn::File,
+    skip: &dyn Fn(&[Attribute]) -> bool,
+) -> Vec<Body<'ast>> {
     let mut collector = Collector {
         found: Vec::new(),
         skip,
@@ -237,13 +232,13 @@ impl<'ast> Collector<'ast, '_> {
         &mut self,
         sig: &'ast Signature,
         attrs: &'ast [Attribute],
-        body: &'ast Block,
+        block: &'ast Block,
         form: Form,
     ) {
         self.found.push(Body {
             name: sig.ident.to_string(),
             line: line_number(sig.ident.span().start().line),
-            body,
+            block,
             method: form == Form::Method,
             sig,
             attrs,
@@ -273,25 +268,17 @@ impl<'ast> Visit<'ast> for Collector<'ast, '_> {
     }
 }
 
-fn scorer(found: &Body<'_>) -> Scorer {
-    Scorer {
-        name: found.name.clone(),
-        method: found.method,
-        ..Scorer::default()
-    }
-}
-
 fn score(found: &Body<'_>) -> u32 {
-    let mut scorer = scorer(found);
-    scorer.visit_block(found.body);
+    let mut scorer = Scorer::of(found);
+    scorer.visit_block(found.block);
     scorer.score.saturating_add(u32::from(scorer.recursive))
 }
 
 /// The top-level statement that adds the most, the first of equals; `None` where none adds any.
 fn costliest(found: &Body<'_>) -> Option<Costliest> {
     let mut best: Option<Costliest> = None;
-    for stmt in &found.body.stmts {
-        let mut scorer = scorer(found);
+    for stmt in &found.block.stmts {
+        let mut scorer = Scorer::of(found);
         scorer.visit_stmt(stmt);
         if scorer.score > best.as_ref().map_or(0, |held| held.score) {
             let span = stmt.span();
@@ -317,166 +304,6 @@ fn what(stmt: &Stmt) -> &'static str {
         Stmt::Local(_) => "`let`",
         Stmt::Expr(..) | Stmt::Item(_) | Stmt::Macro(_) => "statement",
     }
-}
-
-#[derive(Default)]
-struct Scorer {
-    score: u32,
-    nesting: u32,
-    /// The function being scored, so a call to itself is recognised as recursion.
-    name: String,
-    method: bool,
-    recursive: bool,
-}
-
-impl Scorer {
-    /// A structure costs one, plus one for each structure it sits inside.
-    fn structure(&mut self) {
-        self.score = self.score.saturating_add(self.nesting.saturating_add(1));
-    }
-
-    /// Walks what a structure owns one nesting level deeper.
-    fn nested(&mut self, walk: impl FnOnce(&mut Self)) {
-        self.nesting = self.nesting.saturating_add(1);
-        walk(self);
-        self.nesting = self.nesting.saturating_sub(1);
-    }
-
-    /// The `if` pays the nesting increment; each `else if` and `else` after it costs a flat one.
-    fn chain(&mut self, node: &ExprIf, increment: u32) {
-        self.score = self.score.saturating_add(increment.saturating_add(1));
-        self.visit_expr(&node.cond);
-        self.nested(|s| s.visit_block(&node.then_branch));
-        match node.else_branch.as_ref().map(|(_, e)| &**e) {
-            Some(Expr::If(next)) => self.chain(next, 0),
-            Some(other) => {
-                self.score = self.score.saturating_add(1);
-                self.nested(|s| s.visit_expr(other));
-            }
-            None => {}
-        }
-    }
-
-    /// The operators of one boolean expression in source order. An operand that is not part of the
-    /// run is visited as usual, so a parenthesised group becomes a run of its own.
-    fn operators(&mut self, node: &ExprBinary, ops: &mut Vec<Logic>) {
-        self.operand(&node.left, ops);
-        ops.extend(logic(&node.op));
-        self.operand(&node.right, ops);
-    }
-
-    fn operand(&mut self, expr: &Expr, ops: &mut Vec<Logic>) {
-        if let Expr::Binary(inner) = expr
-            && logic(&inner.op).is_some()
-        {
-            self.operators(inner, ops);
-        } else {
-            self.visit_expr(expr);
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for Scorer {
-    fn visit_expr_if(&mut self, node: &'ast ExprIf) {
-        self.chain(node, self.nesting);
-    }
-
-    /// A `match` costs one however many arms it has.
-    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        self.structure();
-        self.visit_expr(&node.expr);
-        self.nested(|s| {
-            for arm in &node.arms {
-                s.visit_arm(arm);
-            }
-        });
-    }
-
-    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
-        self.structure();
-        self.nested(|s| s.visit_block(&node.body));
-    }
-
-    /// `while let` is a `while`: syn carries the pattern in the condition, so both forms land here.
-    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.structure();
-        self.visit_expr(&node.cond);
-        self.nested(|s| s.visit_block(&node.body));
-    }
-
-    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
-        self.structure();
-        self.visit_expr(&node.expr);
-        self.nested(|s| s.visit_block(&node.body));
-    }
-
-    /// A run of `&&` or `||` costs one however long it is, and a change of operator starts another.
-    /// A run takes no nesting increment.
-    fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {
-        if logic(&node.op).is_none() {
-            syn::visit::visit_expr_binary(self, node);
-            return;
-        }
-        let mut ops = Vec::new();
-        self.operators(node, &mut ops);
-        self.score = self.score.saturating_add(runs(&ops));
-    }
-
-    /// A labelled `break` or `continue` costs one; an unlabelled one costs nothing.
-    fn visit_expr_break(&mut self, node: &'ast syn::ExprBreak) {
-        self.score = self.score.saturating_add(u32::from(node.label.is_some()));
-        syn::visit::visit_expr_break(self, node);
-    }
-
-    fn visit_expr_continue(&mut self, node: &'ast syn::ExprContinue) {
-        self.score = self.score.saturating_add(u32::from(node.label.is_some()));
-    }
-
-    /// Recursion costs one in total. A free function recurses by its bare name; a method only
-    /// through `Self::` or `self.`, since a bare name inside a method is another function.
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let Expr::Path(called) = &*node.func {
-            let names = crate::gates::rules::names(&called.path);
-            self.recursive |= match names.as_slice() {
-                [only] => !self.method && *only == self.name,
-                [owner, own] => self.method && owner == "Self" && *own == self.name,
-                _ => false,
-            };
-        }
-        syn::visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let on_self = matches!(&*node.receiver, Expr::Path(path) if path.path.is_ident("self"));
-        self.recursive |= self.method && on_self && node.method == self.name;
-        syn::visit::visit_expr_method_call(self, node);
-    }
-
-    /// A closure, or a function nested in a body, costs nothing itself but deepens what it holds.
-    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.nested(|s| s.visit_expr(&node.body));
-    }
-
-    crate::gates::rules::visit_each!(|me, node, _| me.nested(|s| s.visit_block(&node.block)));
-}
-
-/// The two operators cognitive complexity counts. `&` and `|` are arithmetic, not control flow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Logic {
-    And,
-    Or,
-}
-
-fn logic(op: &BinOp) -> Option<Logic> {
-    if let BinOp::And(_) = op {
-        return Some(Logic::And);
-    }
-    matches!(op, BinOp::Or(_)).then_some(Logic::Or)
-}
-
-fn runs(ops: &[Logic]) -> u32 {
-    let changes = ops.array_windows().filter(|[a, b]| a != b).count();
-    u32::try_from(changes.saturating_add(usize::from(!ops.is_empty()))).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -644,13 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn a_body_shows_its_name_line_and_kind_but_not_its_tree() {
-        let file = syn::parse_file("fn f() {}\n").unwrap();
-        let shown = format!("{:?}", bodies(&file, &|_| false));
-        assert_eq!(shown, r#"[Body { name: "f", line: 1, method: false, .. }]"#);
-    }
-
-    #[test]
     fn a_method_is_found_by_its_own_name_and_a_trait_method_needs_a_body() {
         let source = "struct S; impl S { fn m(&self, a: bool) { if a { g(); } } }";
         assert_eq!(names(source), vec!["m".to_string()]);
@@ -778,16 +598,14 @@ fn f(a: bool, b: Option<u8>) {
                 listed.map(|path| (path, with_ifs("loud", 17))).collect(),
                 &[("b.rs#loud", 17), ("lib.rs#loud", 17), ("main.rs#loud", 17)],
             ),
-            // A file cargo never compiles is passed over, even where the parser rejects it.
+            // A file cargo never compiles is passed over, even where the parser rejects it, and the
+            // files after it are still read.
             (
                 "complexity-corpus",
                 vec![
                     ("Cargo.toml", String::new()),
                     ("src/lib.rs", with_ifs("deep", 20)),
-                    (
-                        "templates/c_macros.rs",
-                        "%%HEADER%%\nfn f() {}\n".to_string(),
-                    ),
+                    ("assets/c_macros.rs", "%%HEADER%%\nfn f() {}\n".to_string()),
                 ],
                 &[("src/lib.rs#deep", 20)],
             ),
