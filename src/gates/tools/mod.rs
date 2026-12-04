@@ -997,7 +997,7 @@ mod tests {
 
     /// `lint` formats, then runs clippy, on a real crate; a clean one passes both.
     #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
     fn a_clean_crate_passes_formatting_and_clippy() {
         let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "pub fn f() {}\n")];
         let dir = crate::testdir::tree("lint-clean", &files);

@@ -439,7 +439,7 @@ mod tests {
 
     /// The measure runs clippy on a real crate, and a clean one has nothing to count.
     #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
     fn a_clean_crate_counts_nothing() {
         let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "")];
         let ctx = crate::testdir::Held::tree("codeslop-clean", &files);

@@ -652,10 +652,7 @@
       "src/tokens.rs": 0,
       "src/usage.rs": 0
     },
-    "dupdeps": {
-      "proc-macro2": 2,
-      "syn": 2
-    },
+    "dupdeps": {},
     "duplicates": {
       "src/copies/find.rs#with": 0,
       "src/copies/lex/reader.rs#Lines": 0,
@@ -741,7 +738,7 @@
       "hazard_unordered_into_ordered": 0
     },
     "lines": {
-      "total": 110966
+      "total": 110964
     },
     "manifest": {},
     "measures": {

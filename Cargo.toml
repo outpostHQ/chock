@@ -32,9 +32,10 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
-# An empty table, so cargo treats this package as its own workspace root rather than joining one it
-# finds in a parent directory — which is what cargo-mutants builds each mutant inside.
+# Its own workspace root, not one found in a parent directory (where cargo-mutants builds mutants).
+# Resolver 1: the macros share syn and proc-macro2 with chock, so each builds once.
 [workspace]
+resolver = "1"
 
 [dependencies]
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
@@ -47,8 +48,8 @@ syn = { version = "3.0.10", features = ["full", "visit"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }
 
-# Size everywhere but the parser chock spends its own time in. `"z"` since 0.4.0: 3.61 MB on Linux
-# rather than 3.85 with `"s"`, for a `chock lean` of this tree 0.03 s slower.
+# Size first. The parser takes `"s"`, not 3, since 0.25.0: 4.97 MB on Linux rather than 5.23, for six
+# parsing gates over this tree about 0.3 s slower (1.3 s to 1.6 s).
 [profile.release]
 codegen-units = 1
 lto = true
@@ -57,10 +58,10 @@ overflow-checks = true
 strip = true
 
 [profile.release.package.proc-macro2]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.syn]
-opt-level = 3
+opt-level = "s"
 
 [profile.dev]
 debug = "line-tables-only"

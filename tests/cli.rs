@@ -208,11 +208,6 @@ fn put_record(dir: &Path, gate: &str, unit: &str, counts: &[(&str, u64)]) -> Ser
     series
 }
 
-/// The record as it is on disk now.
-fn record_of(dir: &Path) -> Baseline {
-    serde_json::from_str(&read(dir, chock::run::baseline::FILE)).unwrap()
-}
-
 /// A crate of one function, where only `gates` are on.
 fn lib_on(name: &str, gates: &[&str]) -> Scratch {
     project_on(name, &[("src/lib.rs", "pub fn f() {}\n")], gates)
@@ -2735,7 +2730,9 @@ fn mutation_target_failure_never_replaces_a_baseline_with_partial_results() {
         assert_eq!((gate.verdict, gate.measured), (Verdict::CannotRun, None));
         says(gate.cannot_run_reason.as_deref().unwrap(), "launch");
         mutation_tool(&dir, &["baseline", "mutest"], code, Harness::Broken, 2);
-        assert_eq!(record_of(&dir).gate("mutest"), series);
+        let record: Baseline =
+            serde_json::from_str(&read(&dir, chock::run::baseline::FILE)).unwrap();
+        assert_eq!(record.gate("mutest"), series);
     }
 }
 
