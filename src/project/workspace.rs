@@ -114,6 +114,14 @@ pub struct Dependency {
     pub uses_default_features: bool,
 }
 
+impl Dependency {
+    /// The name the manifest and its features use: the rename when there is one.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        self.rename.as_deref().unwrap_or(&self.name)
+    }
+}
+
 /// One target of a package, such as its library or a test. A key cargo leaves out is empty.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]

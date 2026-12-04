@@ -12,9 +12,7 @@ pub mod run;
 mod serve;
 pub mod setup;
 pub mod slop;
-pub mod sweep;
 pub mod tokens;
-mod usage;
 
 #[cfg(test)]
 pub mod testdir;

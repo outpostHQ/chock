@@ -150,6 +150,21 @@ where
     Ok(visitor)
 }
 
+/// What `judge` finds in each production source, from the file as shown and what `read` gives.
+/// # Errors
+/// When the tree cannot be walked, or a compiled source cannot be read or parsed.
+pub(crate) fn per_source<T>(
+    ctx: &crate::run::Ctx,
+    read: &dyn Fn(&str) -> Result<T, String>,
+    judge: impl Fn(&str, T) -> Vec<crate::run::report::Finding>,
+) -> Result<Vec<crate::run::report::Finding>, String> {
+    let read = crate::gates::metrics::prodlines::for_each_source(ctx, read)?;
+    Ok(read
+        .into_iter()
+        .flat_map(|(shown, found)| judge(&shown, found))
+        .collect())
+}
+
 pub(crate) fn longer(prefix: &[String], ident: &syn::Ident) -> Vec<String> {
     let mut path = prefix.to_vec();
     path.push(ident.to_string());
@@ -174,6 +189,60 @@ impl Callee {
             .is_none()
             .then(|| Self::Path(aliases.full(&path.path)))
     }
+}
+
+/// One call a rule can name: what it calls, the line it starts on, and where its arguments end.
+pub(crate) struct Call {
+    pub(crate) callee: Callee,
+    pub(crate) line: u32,
+    pub(crate) end: proc_macro2::LineColumn,
+}
+
+/// Hands the call `node` makes to `on` with its first argument, when a rule can name it: a path
+/// call read through the aliases that `aliases` finds in `me`, or a method call. Then walks `node`.
+pub(crate) fn each_call<'ast, V: Visit<'ast>>(
+    me: &mut V,
+    node: &'ast syn::Expr,
+    aliases: fn(&V) -> &Aliases,
+    on: fn(&mut V, Call, Option<&'ast syn::Expr>),
+) {
+    let made = if let syn::Expr::Call(call) = node {
+        let line = line_of(call.paren_token.span.open());
+        Callee::of(call, aliases(me)).map(|callee| (callee, line, call.paren_token, &call.args))
+    } else if let syn::Expr::MethodCall(call) = node {
+        let callee = Callee::Method(call.method.to_string());
+        let line = line_of(call.method.span());
+        Some((callee, line, call.paren_token, &call.args))
+    } else {
+        None
+    };
+    if let Some((callee, line, paren, args)) = made {
+        let end = paren.span.close().end();
+        on(me, Call { callee, line, end }, args.first());
+    }
+    syn::visit::visit_expr(me, node);
+}
+
+/// Each call listed under `key` as a pattern, in order. An empty list, an entry that names no call
+/// and one that gives no `why` are refused.
+pub(crate) fn listed_calls<T>(
+    entries: &[T],
+    key: &str,
+    call_and_why: fn(&T) -> (&str, &str),
+) -> Result<Vec<Pattern>, String> {
+    crate::gates::listed(entries, "call", key)?;
+    entries
+        .iter()
+        .map(|entry| {
+            let (call, why) = call_and_why(entry);
+            let pattern = Pattern::of(call)
+                .ok_or_else(|| format!("the `{key}` entry `{call}` names no call"))?;
+            if why.trim().is_empty() {
+                return Err(format!("the `{key}` entry `{call}` gives no `why`"));
+            }
+            Ok(pattern)
+        })
+        .collect()
 }
 
 /// A call a rule names: `.name` a method call, `a::b` a path call that ends in those segments,

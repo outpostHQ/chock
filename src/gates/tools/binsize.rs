@@ -335,7 +335,7 @@ fn record_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::testing::said;
+    use crate::gates::testing::{FIXTURE, said};
 
     /// Asserts the binaries a workspace ships, and the packages that build them, when `excluded`
     /// is not shipped.
@@ -429,13 +429,21 @@ mod tests {
         );
         assert!(outcome.passed);
         assert_eq!(outcome.said.as_deref(), Some("app 4.2 MiB\nappd 1.1 MiB"));
+        let none = measured_sizes(&[], &[]);
+        assert!(
+            none.passed && none.said.is_none(),
+            "no binary measures none: {none:?}"
+        );
     }
 
+    /// A real crate's binary is built in release and sized by the name of its target.
     #[test]
-    fn a_project_that_ships_no_binary_measures_none_rather_than_refusing() {
-        let outcome = measured_sizes(&[], &[]);
-        assert!(outcome.passed);
-        assert_eq!(outcome.said, None);
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn a_real_crates_binary_is_built_and_sized() {
+        let main = [("Cargo.toml", FIXTURE), ("src/main.rs", "fn main() {}\n")];
+        let series = measure(&Ctx::at(&crate::testdir::tree("binsize", &main))).unwrap();
+        let size = series.get("fixture").unwrap_or_default();
+        assert!(size > 0, "{series:?}");
     }
 
     const BUILT: &str = r#"{"reason":"compiler-artifact","package_id":"cli","executable":"/t/release/tool","target":{"name":"tool","kind":["bin"]}}

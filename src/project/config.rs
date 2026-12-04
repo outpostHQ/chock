@@ -273,6 +273,18 @@ impl Accepted {
     }
 }
 
+#[cfg(test)]
+impl Forbidden {
+    /// `text`, refused for `why` in every file.
+    pub(crate) fn of(text: &str, why: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            why: why.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
 fn schema_url() -> String {
     document::schema_url("config", SCHEMA)
 }

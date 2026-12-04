@@ -7,7 +7,6 @@ pub(crate) mod targets;
 mod testonly;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use syn::Meta;
@@ -111,11 +110,7 @@ fn texts_of(root: &Path, sources: &[PathBuf]) -> Result<Vec<(String, String)>, S
 
 /// The text of the file at `path`, shown as `shown`; none for bytes that are not text.
 pub(crate) fn readable(path: &Path, shown: &str) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(src) => Ok(Some(src)),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
-        Err(e) => Err(format!("{shown}: {e}")),
-    }
+    project::text_or(path, std::io::ErrorKind::InvalidData).map_err(|e| format!("{shown}: {e}"))
 }
 
 /// Modules compiled files declare outside what `is_target` covers, such as a `mod.rs` under
@@ -199,9 +194,9 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// Whether a feature of this file's crate is test-only; in a crate the manifests miss, none is.
-    fn test_only(&self, path: &str) -> impl Fn(&str) -> bool + use<'_> {
-        let held = self.reached.get(&owning_crate(path, self.crates));
+    /// Whether a feature of the crate at `dir` is test-only; in a crate the manifests miss, none is.
+    fn test_only(&self, dir: &str) -> impl Fn(&str) -> bool + use<'_> {
+        let held = self.reached.get(dir);
         move |name: &str| held.is_some_and(|held| !held.contains(name))
     }
 
@@ -211,15 +206,16 @@ impl<'a> Judge<'a> {
         } else {
             Delivery::Unshipped
         };
+        let dir = owning_crate(path, self.crates);
         let owner = Owner {
-            test_only: &self.test_only(path),
-            promise: self.promises.get(&owning_crate(path, self.crates)).copied(),
+            test_only: &self.test_only(&dir),
+            promise: self.promises.get(&dir).copied(),
         };
         judged_with(path, src, delivery, gated, &owner)
     }
 
     fn test_modules(&self, path: &str, src: &str) -> Vec<String> {
-        test_modules(src, path, &self.test_only(path))
+        test_modules(src, path, &self.test_only(&owning_crate(path, self.crates)))
     }
 }
 
@@ -303,9 +299,6 @@ struct Seen {
     to: usize,
     line: u32,
     allow: Option<Reading>,
-    /// Every lint this attribute switches off, through `allow`, `expect` or `cfg_attr`.
-    suppresses: Vec<String>,
-    in_tests: bool,
 }
 
 /// The lints that keep panics and `unsafe` out of shipped code. Allowing one outside test code is a
@@ -317,25 +310,16 @@ pub(crate) const NEVER_SHIPPED: [&str; 4] = [
     "unsafe_code",
 ];
 
-fn shipped(path: &str, attrs: &[Seen]) -> Vec<Finding> {
-    attrs
+/// The finding at `seen` when one of the lints it switches off, `suppresses`, is never shipped.
+fn shipped(path: &str, seen: &Seen, suppresses: &[String]) -> Option<Finding> {
+    let named: Vec<&str> = suppresses
         .iter()
-        .filter(|seen| !seen.in_tests)
-        .filter_map(|seen| {
-            let named: Vec<&str> = seen
-                .suppresses
-                .iter()
-                .map(String::as_str)
-                .filter(|lint| NEVER_SHIPPED.contains(lint))
-                .collect();
-            if named.is_empty() {
-                return None;
-            }
-            let what = "lets a panic or an unsafe block into shipped code, which a stated reason \
-                        does not change";
-            Some(said(path, seen, &named.join(", "), what, SHIPPED_SAFETY))
-        })
-        .collect()
+        .map(String::as_str)
+        .filter(|lint| NEVER_SHIPPED.contains(lint))
+        .collect();
+    let what = "lets a panic or an unsafe block into shipped code, which a stated reason does not \
+                change";
+    (!named.is_empty()).then(|| said(path, seen, &named.join(", "), what, SHIPPED_SAFETY))
 }
 
 /// The finding of `rule` at `seen`: the allow as written, naming `lints`, then `what` it does.
@@ -1323,27 +1307,20 @@ mod tests {
                    /// Docs, which say what `c` does and not why it may be dead.\n\
                    #[allow(dead_code)]\nfn c() {}\n\
                    // short\n#[allow(unused)]\nfn d() {}\n";
-        let unreasoned = |promise| {
-            let found = judged(
-                "src/lib.rs",
-                src,
-                Delivery::Shipped,
-                Release::parse(promise),
-            )
-            .unwrap();
-            let lines = found
+        let found = |promise| judged("src/lib.rs", src, Delivery::Shipped, promise).unwrap();
+        // The lines of each finding `item` names, or of every finding.
+        let lines = |found: &[Finding], item: Option<&str>| -> Vec<u32> {
+            let named = found
                 .iter()
-                .filter(|f| f.item.as_deref() == Some(UNREASONED));
-            lines.filter_map(|f| f.line).collect::<Vec<u32>>()
+                .filter(|f| item.is_none() || f.item.as_deref() == item);
+            named.filter_map(|f| f.line).collect()
         };
+        let unreasoned = |promise| lines(&found(Release::parse(promise)), Some(UNREASONED));
         assert_eq!(unreasoned("1.70"), [7, 10]);
         assert_eq!(unreasoned("1.81"), [2, 4, 7, 10]);
-        let newest = judged("src/lib.rs", src, Delivery::Shipped, None).unwrap();
-        assert_eq!(
-            newest.iter().filter_map(|f| f.line).collect::<Vec<u32>>(),
-            [2, 4, 7, 10]
-        );
-        let below = judged("src/lib.rs", src, Delivery::Shipped, Release::parse("1.70")).unwrap();
+        let newest = found(None);
+        assert_eq!(lines(&newest, None), [2, 4, 7, 10]);
+        let below = found(Release::parse("1.70"));
         assert!(
             below.first().unwrap().message.ends_with(
                 "; rust-version 1.70 cannot build `reason = \"…\"`, so write the reason in a `//` \
@@ -1529,13 +1506,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_source_file_that_is_not_text_is_stepped_over_rather_than_ending_the_gate() {
-        let err = readable(Path::new("/nonexistent-chock-root/a.rs"), "a.rs").unwrap_err();
-        assert!(err.starts_with("a.rs: "), "{err}");
-        let nowhere = crate::run::Ctx::at(Path::new("/nonexistent-chock-root"));
-        assert!(sources(&nowhere).is_err());
         let lib = ("src/lib.rs", "#![allow(dead_code)]\n");
         let it = ("tests/it.rs", "mod common;\n");
         let ctx = crate_of(MANIFEST, &[lib, it, ("tests/common/mod.rs", "")]);
+        let missing = ctx.root.join("missing");
+        let err = readable(&missing.join("a.rs"), "a.rs").unwrap_err();
+        assert!(err.starts_with("a.rs: "), "{err}");
+        assert!(sources(&crate::run::Ctx::at(&missing)).is_err());
         for binary in ["src/binary.rs", "tests/common/mod.rs"] {
             std::fs::write(ctx.root.join(binary), [0xff, 0xfe, 0x00]).unwrap();
         }

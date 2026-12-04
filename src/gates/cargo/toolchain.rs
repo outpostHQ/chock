@@ -13,7 +13,7 @@ pub const GATE: Gate = Gate::new(
     "each rust-toolchain file names an exact release or a dated nightly, not a channel that \
      moves",
 )
-.reading(Reads::tree_and(&[]).versioned("toolchain-v1").only(pins));
+.reading(Reads::tree("toolchain-v1").only(pins));
 
 /// The names rustup reads a toolchain from, in any directory.
 const FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];

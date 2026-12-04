@@ -9,7 +9,7 @@ use syn::visit::Visit;
 use syn::{Fields, GenericArgument, Item, ItemImpl, Macro, PathArguments, Type, Visibility};
 
 use super::report::Cut;
-use crate::gates::metrics::prodlines::{self, Code};
+use crate::gates::metrics::prodlines::Code;
 
 /// A struct or a trait: its name, where it is, and a struct's field names in order of name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,19 +124,16 @@ fn field_names(fields: &Fields) -> Vec<String> {
 }
 
 impl Seen {
-    /// Reads one file of `code`. A production file whose every item is a `pub use` is a
+    /// Reads one parsed file of `code`. A production file whose every item is a `pub use` is a
     /// re-export module, unless it is `lib.rs`, the crate's interface.
-    pub(crate) fn read(&mut self, shown: &str, src: &str, code: Code) {
-        let Ok(file) = prodlines::parse_rust(src) else {
-            return;
-        };
+    pub(crate) fn read(&mut self, shown: &str, file: &syn::File, code: Code) {
         let public =
             |item: &Item| matches!(item, Item::Use(it) if !matches!(it.vis, Visibility::Inherited));
         let only_uses = !file.items.is_empty() && file.items.iter().all(public);
         if only_uses && code == Code::Production && !shown.ends_with("lib.rs") {
             self.reexports.push(shown.to_string());
         }
-        Macros(&mut self.impls).visit_file(&file);
+        Macros(&mut self.impls).visit_file(file);
         self.items(&file.items, shown, code.within(&file.attrs));
     }
 
@@ -256,7 +253,9 @@ mod tests {
             } else {
                 Code::Production
             };
-            seen.read(shown, src, code);
+            if let Ok(file) = crate::gates::metrics::prodlines::parse_rust(src) {
+                seen.read(shown, &file, code);
+            }
             lines.insert(
                 (*shown).to_string(),
                 u64::try_from(src.lines().count()).unwrap_or(u64::MAX),

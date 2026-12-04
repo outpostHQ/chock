@@ -56,7 +56,6 @@ pub struct Check {
     #[serde(default)]
     pub read_around: Vec<String>,
     /// The bar a `relative` measure was judged against; `None` from an outpost too old to say.
-    #[serde(default)]
     pub bar: Option<Bar>,
 }
 
@@ -79,10 +78,8 @@ pub struct Measure {
     /// Outpost's verdict; `cannot_run` means the measure did not run.
     pub verdict: String,
     /// Why the measure could not run, when Outpost says.
-    #[serde(default)]
     pub cannot_run_reason: Option<String>,
     /// Outpost's own total, which a census reads because a measure at zero has no findings.
-    #[serde(default)]
     pub measured: Option<u64>,
     /// Each place the measure flags.
     #[serde(default)]
@@ -95,7 +92,6 @@ pub struct Measure {
     #[serde(default)]
     pub below_modularity_floor: bool,
     /// The tree's modularity, carried beside such a measure.
-    #[serde(default)]
     pub modularity: Option<f64>,
 }
 
@@ -105,19 +101,14 @@ pub struct Finding {
     /// The file, from the root.
     pub file: String,
     /// The item in the file, such as a function, when the measure names one.
-    #[serde(default)]
     pub item: Option<String>,
     /// The size this finding counts, such as excess lines; `None` for a measure of occurrences.
-    #[serde(default)]
     pub measured: Option<u64>,
     /// A hazard's `note`, `warn` or `deny`. When absent, the finding counts as debt.
-    #[serde(default)]
     pub severity: Option<String>,
     /// The line of the place, counted from 1.
-    #[serde(default)]
     pub line: Option<u32>,
     /// What Outpost says about the place.
-    #[serde(default)]
     pub message: Option<String>,
 }
 
@@ -176,6 +167,13 @@ pub fn series(findings: &[&Finding]) -> crate::run::baseline::Series {
 /// The side of a measure that holds what Outpost cannot place in shipped code or in test code, such
 /// as a module this machine does not build, or a language it has no analyzer for.
 pub const UNKNOWN: &str = "unknown";
+
+/// The files an Outpost answer lists under `unknown`: those it could not read.
+#[derive(Default, serde::Deserialize)]
+struct Unanswered {
+    #[serde(default)]
+    unknown: Vec<Unread>,
+}
 
 /// Files the reference graph has no answer for, and why.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -251,25 +249,27 @@ impl Check {
         Ok(found)
     }
 
-    /// The non-advisory sites of each measure whose count rose past its record, so a rise names
-    /// where to look.
+    /// `now` with `notes`, then the non-advisory sites of each measure whose count rose past its
+    /// record `was`, so a rise names where to look.
     #[must_use]
-    pub fn sites_over(
+    pub fn with_sites(
         &self,
-        now: &crate::run::baseline::Series,
+        now: crate::run::baseline::Series,
         was: &crate::run::baseline::Series,
-    ) -> Vec<crate::run::report::Finding> {
-        now.0
+        mut notes: Vec<crate::run::report::Finding>,
+    ) -> crate::run::Measurement {
+        let rose = now
+            .0
             .iter()
-            .filter(|(name, count)| **count > was.get(name).unwrap_or(0))
-            .filter_map(|(name, _)| self.measure(name).ok())
-            .flat_map(|held| {
-                held.findings
-                    .iter()
-                    .filter(|found| !found.advisory())
-                    .map(|found| found.site(&held.measure))
-            })
-            .collect()
+            .filter(|(name, count)| **count > was.get(name).unwrap_or(0));
+        notes.extend(
+            rose.filter_map(|(name, _)| self.measure(name).ok())
+                .flat_map(|held| {
+                    let sites = held.findings.iter().filter(|found| !found.advisory());
+                    sites.map(|found| found.site(&held.measure))
+                }),
+        );
+        crate::run::Measurement::of(now, notes)
     }
 }
 
@@ -471,11 +471,9 @@ mod tests {
         let series = crate::run::baseline::Series::of;
         let now = series(&[("hazard_loop", 1), ("mixed", 9), ("held", 1)]);
         let was = series(&[("mixed", 7), ("held", 1)]);
-        let told: Vec<String> = check
-            .sites_over(&now, &was)
-            .iter()
-            .map(crate::run::report::Finding::render)
-            .collect();
+        let told = crate::run::report::Finding::rendered(
+            &check.with_sites(now, &was, Vec::new()).findings,
+        );
         assert_eq!(
             told,
             [
@@ -536,7 +534,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn an_outpost_that_could_not_start_says_the_gate_needs_it_on_path() {
-        let nowhere = std::path::Path::new("/nonexistent-chock-root");
+        let nowhere = &crate::testdir::make("outpost-missing").join("missing");
         let err = spawn(nowhere, &["check"]).unwrap_err();
         assert!(err.starts_with("could not start outpost: "), "{err}");
         assert!(

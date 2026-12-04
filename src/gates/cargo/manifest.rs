@@ -21,13 +21,6 @@ pub const GATE: Gate = Gate::new(
 
 const MANIFEST: &str = "Cargo.toml";
 
-impl Dependency {
-    /// The name the manifest uses: the rename when there is one.
-    fn key(&self) -> &str {
-        self.rename.as_deref().unwrap_or(&self.name)
-    }
-}
-
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     faults(&crate::project::metadata(&ctx.root)?).map(Inspection::debt)
 }
@@ -103,51 +96,49 @@ mod tests {
         format!(r#"{{"name":"{name}","req":"{req}","source":"{source}"}}"#)
     }
 
+    /// A full revision and a real requirement pass; a path dependency carries no source, and a
+    /// package outside the workspace is not this project's, so neither is judged.
     #[test]
     fn a_git_dependency_pinned_to_a_full_revision_passes() {
-        let source = format!("git+https://example.com/x?rev={REV}#{REV}");
-        assert_eq!(faults(&metadata(&dep("x", "*", &source))).unwrap(), vec![]);
+        let crates_io = dep("x", "*", "registry+https://crates.io");
+        let package = format!(r#"{{"id":"other","name":"vendored","dependencies":[{crates_io}]}}"#);
+        let outside = format!(r#"{{"packages":[{package}],"workspace_members":["me"]}}"#);
+        let pinned = dep(
+            "x",
+            "*",
+            &format!("git+https://example.com/x?rev={REV}#{REV}"),
+        );
+        let real = dep("x", "^1.2", "registry+https://crates.io");
+        let path = r#"{"name":"x","req":"*","source":null}"#;
+        for text in [metadata(&pinned), metadata(&real), metadata(path), outside] {
+            assert_eq!(faults(&text).unwrap(), vec![], "{text}");
+        }
     }
 
+    /// A git dependency on a branch, or with no query at all, names no revision that stays put.
     #[test]
     fn a_git_dependency_on_a_branch_is_reported() {
-        let source = "git+https://example.com/x?branch=main#abc";
-        let found = faults(&metadata(&dep("x", "^1", source))).unwrap();
-        assert_eq!(
-            found.first().unwrap().render(),
-            "Cargo.toml: demo: x: git dependency \"x\" names no full commit revision, \
-             and a branch or tag can be force-pushed"
-        );
-    }
-
-    #[test]
-    fn a_git_dependency_with_no_query_at_all_is_reported() {
-        let found = faults(&metadata(&dep("x", "^1", "git+https://example.com/x"))).unwrap();
-        let said = Finding::rendered(&found);
         let why = "names no full commit revision, and a branch or tag can be force-pushed";
-        assert_eq!(
-            said,
-            [format!("Cargo.toml: demo: x: git dependency \"x\" {why}")]
-        );
+        for source in [
+            "git+https://example.com/x?branch=main#abc",
+            "git+https://example.com/x",
+        ] {
+            let found = faults(&metadata(&dep("x", "^1", source))).unwrap();
+            let said = [format!("Cargo.toml: demo: x: git dependency \"x\" {why}")];
+            assert_eq!(Finding::rendered(&found), said, "{source}");
+        }
     }
 
-    #[test]
-    fn a_short_revision_is_not_a_pin() {
-        assert!(!pinned_to_a_revision("git+https://e.com/x?rev=0123456"));
-    }
-
-    #[test]
-    fn a_revision_that_is_not_hexadecimal_is_not_a_pin() {
-        let source = format!("git+https://e.com/x?rev={}", "z".repeat(40));
-        assert!(!pinned_to_a_revision(&source));
-    }
-
+    /// A short revision, one that is not hexadecimal, and one beside a branch, which moves, are
+    /// each no pin.
     #[test]
     fn a_revision_alongside_a_branch_is_not_a_pin_because_the_branch_moves() {
-        for query in [
+        let unhex = format!("rev={}", "z".repeat(40));
+        let (before, after) = (
             format!("branch=main&rev={REV}"),
             format!("rev={REV}&branch=main"),
-        ] {
+        );
+        for query in ["rev=0123456", &unhex, &before, &after] {
             let source = format!("git+https://e.com/x?{query}");
             assert!(!pinned_to_a_revision(&source), "{source}");
         }
@@ -161,34 +152,12 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_dependency_with_a_real_requirement_passes() {
-        let found = faults(&metadata(&dep("x", "^1.2", "registry+https://crates.io"))).unwrap();
-        assert_eq!(found, vec![]);
-    }
-
-    #[test]
-    fn a_path_dependency_carries_no_source_and_is_not_judged() {
-        let text = metadata(r#"{"name":"x","req":"*","source":null}"#);
-        assert_eq!(faults(&text).unwrap(), vec![]);
-    }
-
-    #[test]
     fn a_renamed_dependency_is_reported_under_the_name_the_manifest_uses() {
         let text = metadata(
             r#"{"name":"real","req":"*","source":"registry+https://crates.io","rename":"alias"}"#,
         );
         let found = faults(&text).unwrap();
         assert_eq!(found.first().unwrap().item.as_deref(), Some("demo: alias"));
-    }
-
-    #[test]
-    fn a_dependency_of_a_package_outside_the_workspace_is_not_this_projects_problem() {
-        let text = format!(
-            r#"{{"packages":[{{"id":"other","name":"vendored","dependencies":[{}]}}],
-               "workspace_members":["me"]}}"#,
-            dep("x", "*", "registry+https://crates.io")
-        );
-        assert_eq!(faults(&text).unwrap(), vec![]);
     }
 
     #[test]

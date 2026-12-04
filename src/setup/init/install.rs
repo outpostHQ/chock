@@ -4,10 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use super::Error;
+use super::fetching::{Fetch, fetch_args, kept, not_a_crate, not_fetched, replacing, starting};
 use crate::exec::Start;
-use crate::setup::fetching::{
-    Fetch, fetch_args, kept, not_a_crate, not_fetched, replacing, starting,
-};
 use crate::setup::pins::Pin;
 
 /// A setup line is a command and its arguments split on whitespace. Quoting is unsupported: no
@@ -79,8 +77,8 @@ pub(super) fn install_global(
     let miri = crate::setup::miri::install(start, Path::new("."));
     failed.extend((!reported(&miri)).then(|| crate::setup::miri::NAME.to_string()));
     // Nor is the oldest Rust the crate promises, which the `msrv` gate builds with.
-    let msrv = crate::setup::msrv::install(start, root);
-    failed.extend((!msrv.as_ref().is_none_or(reported)).then(|| crate::setup::msrv::NAME.into()));
+    let msrv = super::msrv::install(start, root);
+    failed.extend((!msrv.as_ref().is_none_or(reported)).then(|| super::msrv::NAME.into()));
     if failed.is_empty() {
         Ok(())
     } else {

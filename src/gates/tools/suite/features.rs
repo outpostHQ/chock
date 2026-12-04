@@ -1,7 +1,7 @@
 //! The configured features that a run of one package keeps. cargo refuses a feature that no
 //! selected package can take, so the workspace's whole list stops a run of one package.
 
-use crate::project::workspace::{Dependency, Metadata, Package};
+use crate::project::workspace::{Metadata, Package};
 
 /// The options a run of `packages` passes: `--package` for `--workspace` or `--all`, and each
 /// feature list cut to what they can take. The members are read only where there is a list to cut.
@@ -109,19 +109,14 @@ fn flagged(flag: &str, list: &str) -> Vec<String> {
 fn takes(member: &Package, feature: &str) -> bool {
     let own = |name: &str| {
         member.features.contains_key(name)
-            || (member.dependencies.iter()).any(|dep| dep.optional && in_toml(dep) == name)
+            || (member.dependencies.iter()).any(|dep| dep.optional && dep.key() == name)
     };
     let Some((dep, feat)) = feature.split_once('/') else {
         return own(feature);
     };
     // `dep?/feat` turns `feat` on only where something else turns `dep` on.
     let dep = dep.strip_suffix('?').unwrap_or(dep);
-    (member.dependencies.iter()).any(|it| in_toml(it) == dep) || (dep == member.name && own(feat))
-}
-
-/// The name a manifest gives a dependency, which a feature uses: its rename, else its package.
-fn in_toml(dep: &Dependency) -> &str {
-    dep.rename.as_deref().unwrap_or(&dep.name)
+    (member.dependencies.iter()).any(|it| it.key() == dep) || (dep == member.name && own(feat))
 }
 
 #[cfg(test)]

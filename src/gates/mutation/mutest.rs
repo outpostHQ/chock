@@ -72,8 +72,11 @@ fn whole(ctx: &Ctx, named: &Series) -> Result<Measurement, String> {
     mutated(ctx, filter.as_deref(), reads, named, read)
 }
 
+/// What a judge reads of a finished run: its output, its results, and the record.
+type Finished<'a> = (&'a exec::Output, Survivors<'a>, &'a Series);
+
 /// How a finished run's output and results are read.
-type Judge<T> = fn(&exec::Output, Survivors<'_>, &Series) -> Result<T, String>;
+type Judge<T> = fn(Finished<'_>) -> Result<T, String>;
 
 /// Runs mutest over `filter`, and reads its results with `judge`.
 fn mutated<T>(
@@ -89,7 +92,7 @@ fn mutated<T>(
     let before = suite::changes_and_new(ctx);
     let tree = Worktree::of(before.as_ref());
     let measured = ran(ctx, ctx.wrapped("cargo", &argv), &|output| {
-        judge(output, &|| results.survivors(), was)
+        judge((output, &|| results.survivors(), was))
             .and_then(|measured| accounted(ctx, output, &results).map(|()| measured))
             .map_err(|error| results.with_stderr(output, &error))
     })
@@ -138,16 +141,11 @@ type Check<'a, T> = &'a dyn Fn(&exec::Output) -> Result<T, String>;
 #[cfg(target_os = "linux")]
 fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) -> Result<T, String> {
     let mut watch = super::watch::Watch::create(&ctx.root)?;
-    let values = watch
-        .environment()?
-        .map(|(name, value)| (name.to_string(), value.to_string()));
-    let pairs: Vec<_> = values.into_iter().chain(paced()).collect();
-    let env: Vec<_> = pairs
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let output = exec::run_watched(program, &args, &ctx.root, &env, &mut watch, moving)
-        .map_err(|error| format!("{error}{}", watch.retained()))?;
+    let output = paced(watch.environment()?, |env| {
+        let pace: Option<exec::Pace> = Some((moving, exec::deadline()));
+        exec::run_full(program, &args, &ctx.root, exec::ALL, env, &mut watch, pace)
+    })
+    .map_err(|error| format!("{error}{}", watch.retained()))?;
     let measured = check(&output).map_err(|error| format!("{error}{}", watch.retained()))?;
     watch.accept()?;
     Ok(measured)
@@ -156,20 +154,27 @@ fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) ->
 /// Runs a command in the project under the deadline, and judges its output with `check`.
 #[cfg(not(target_os = "linux"))]
 fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) -> Result<T, String> {
-    let caps = paced();
-    let env: Vec<_> = caps
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let output = exec::run_paced(program, &args, &ctx.root, &env, (moving, exec::deadline()))
-        .map_err(|error| error.to_string())?;
+    let pace: Option<exec::Pace> = Some((moving, exec::deadline()));
+    let output = paced([], |env| {
+        exec::run_full(program, &args, &ctx.root, exec::ALL, env, &mut (), pace)
+    })
+    .map_err(|error| error.to_string())?;
     check(&output)
 }
 
-/// The lane's caps on test threads and on a driver's cargo jobs, as environment pairs.
-fn paced() -> [(String, String); 2] {
+/// What `run` gives with `more` and the lane's caps on test threads and on a driver's cargo jobs
+/// as its environment.
+fn paced<T>(
+    more: impl IntoIterator<Item = (&'static str, String)>,
+    run: impl FnOnce(&[(&str, &str)]) -> T,
+) -> T {
     let caps = [exec::budget::test_threads(), exec::budget::driver_jobs()];
-    caps.map(|(name, value)| (name.to_string(), value))
+    let pairs: Vec<_> = more.into_iter().chain(caps).collect();
+    let env: Vec<_> = pairs
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    run(&env)
 }
 
 /// Checks that every target cargo tests either wrote results or was named ineligible.
@@ -221,11 +226,7 @@ type Survivors<'a> = &'a dyn Fn() -> Result<Joined, String>;
 
 /// What one run measured: its exit from its output, totals and survivors from what `results` read,
 /// and where each telling survivor past the record `was` is.
-pub(super) fn read(
-    out: &exec::Output,
-    results: Survivors<'_>,
-    was: &Series,
-) -> Result<Measurement, String> {
+pub(super) fn read((out, results, was): Finished<'_>) -> Result<Measurement, String> {
     let found = read_survivors(out, results)?;
     let mut findings = ineligible(out);
     let rerun = if confirmed(out) {
@@ -311,16 +312,12 @@ fn untrusted(out: &exec::Output, totals: &survivors::Totals) -> bool {
 
 /// `read` for a run of only some files, or `None` where their mutations alone pass the timeout
 /// limit: that verdict is the whole crate's to give.
-fn read_within(
-    out: &exec::Output,
-    results: Survivors<'_>,
-    was: &Series,
-) -> Result<Option<Measurement>, String> {
+fn read_within((out, results, was): Finished<'_>) -> Result<Option<Measurement>, String> {
     let totals = results().ok().and_then(|found| found.totals);
     if totals.is_some_and(|totals| untrusted(out, &totals)) {
         Ok(None)
     } else {
-        read(out, results, was).map(Some)
+        read((out, results, was)).map(Some)
     }
 }
 
@@ -488,20 +485,12 @@ mod tests {
             })
         }
 
-        /// The results of a run that detected all ten mutations.
-        pub(super) fn none() -> Result<Joined, String> {
-            Ok(Joined {
-                totals: Some(counts(0, 0, 10)),
-                ..Joined::default()
-            })
-        }
-
         /// The results of a run in which mutest evaluated no target.
         pub(super) fn unevaluated() -> Result<Joined, String> {
             Ok(Joined::default())
         }
     }
-    use results_of::{none, one, unevaluated};
+    use results_of::{one, unevaluated};
 
     /// The results of a run, under `totals`, where `eq_op_invert` survived and `call_delete` timed
     /// out.
@@ -527,7 +516,7 @@ mod tests {
     }
 
     fn unrecorded(out: &exec::Output, results: Survivors<'_>) -> Result<Measurement, String> {
-        read(out, results, &Series::default())
+        read((out, results, &Series::default()))
     }
 
     #[test]
@@ -606,7 +595,7 @@ mod tests {
             &["src/a.rs:7: no test caught: does a thing (eq_op_invert)"],
         );
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        assert_eq!(read(&out, &one, &was).unwrap().findings, Vec::new());
+        assert_eq!(read((&out, &one, &was)).unwrap().findings, Vec::new());
     }
 
     #[test]
@@ -615,13 +604,14 @@ mod tests {
         let gave_up = totalled(&one, Some(counts(1, 4, 10)));
         let halfway = totalled(&one, Some(counts(1, 1, 50)));
         let nearly = totalled(&one, Some(counts(1, 1, 100)));
+        let detected = totalled(&unevaluated, Some(counts(0, 0, 10)));
         let named: Survivors<'_> = &one;
         let cases = [
             (TOTALS, 0, named, Ok(survived.clone())),
             (
                 "mutations: 100.00%. 10 detected; 0 undetected; 10 total\n",
                 0,
-                &none,
+                &detected,
                 Ok(vec![]),
             ),
             (
@@ -670,7 +660,7 @@ mod tests {
         let past = totalled(&one, Some(counts(1, 4, 10)));
         let series = counted(&ran(CONFIRMED_PAST, Some(3)), &past).unwrap();
         assert_eq!(series.get("src/a.rs#eq_op_invert"), Some(1));
-        let within = read_within(&ran(CONFIRMED_PAST, Some(3)), &past, &Series::default());
+        let within = read_within((&ran(CONFIRMED_PAST, Some(3)), &past, &Series::default()));
         assert!(
             within.unwrap().is_some(),
             "confirmed hangs need no whole-crate run"
@@ -684,7 +674,7 @@ mod tests {
     fn timeout_said(text: &str, totals: survivors::Totals, next: &str) -> Measurement {
         let timed = || Ok(timed_out(totals));
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        let some = read(&ran(text, Some(3)), &timed, &was).unwrap();
+        let some = read((&ran(text, Some(3)), &timed, &was)).unwrap();
         let lead = "timed out, so mutest counted it as detected: does a thing (call_delete)";
         assert_rendered(&some.findings, &[&format!("src/a.rs:7: {lead}; {next}")]);
         some
@@ -698,16 +688,16 @@ mod tests {
             read.map(|read| read.map(|read| read.series))
         };
         let past = totalled(&one, Some(counts(1, 4, 10)));
-        let left = read_within(&out, &past, &Series::default());
+        let left = read_within((&out, &past, &Series::default()));
         assert_eq!(series(left), Ok(None));
         let unread = || Err("the results were read".to_string());
-        let refused = read_within(&out, &unread, &Series::default());
+        let refused = read_within((&out, &unread, &Series::default()));
         assert_eq!(series(refused), Err("the results were read".to_string()));
         let at = totalled(&one, Some(counts(1, 1, 50)));
-        let read = series(read_within(&out, &at, &Series::default()));
+        let read = series(read_within((&out, &at, &Series::default())));
         let at_limit = read.unwrap().unwrap();
         assert_eq!(at_limit.get("src/a.rs#eq_op_invert"), Some(1));
-        let nothing = read_within(&ran("", Some(1)), &unevaluated, &Series::default());
+        let nothing = read_within((&ran("", Some(1)), &unevaluated, &Series::default()));
         assert_eq!(
             series(nothing),
             Err(
@@ -727,7 +717,7 @@ mod tests {
             some.findings.first().unwrap().grade,
             crate::run::report::Grade::Candidate
         );
-        let none = read(&ran(TOTALS, Some(2)), &one, &was).unwrap();
+        let none = read((&ran(TOTALS, Some(2)), &one, &was)).unwrap();
         assert!(none.findings.is_empty(), "{:?}", none.findings);
     }
 
@@ -747,7 +737,7 @@ mod tests {
         assert_eq!(
             counted(
                 &ran(nothing, Some(0)),
-                &totalled(&none, Some(counts(0, 0, 0)))
+                &totalled(&unevaluated, Some(counts(0, 0, 0)))
             )
             .unwrap(),
             Series::new()
@@ -794,7 +784,7 @@ mod tests {
     /// survivor, so the run measures clean, as it does with a quiet survivor before the filter.
     #[test]
     fn a_missed_mutation_exit_whose_misses_another_target_settles_measures_clean() {
-        let settled = totalled(&none, Some(counts(1, 0, 10)));
+        let settled = totalled(&unevaluated, Some(counts(1, 0, 10)));
         let quiet = || {
             let survivors = vec![survivor("call_delete")];
             one().map(|found| Joined { survivors, ..found })
@@ -818,7 +808,7 @@ mod tests {
         let mut out = ran(TOTALS, Some(2));
         out.stderr = SKIPPED.to_string();
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        let measured = read(&out, &one, &was).unwrap();
+        let measured = read((&out, &one, &was)).unwrap();
         assert_eq!(measured.series.get("src/a.rs#eq_op_invert"), Some(1));
         assert_eq!(
             measured.findings,
@@ -961,6 +951,54 @@ mod tests {
         assert_eq!(added(&ctx, &results(Reads::VerdictOnly)), ["--timings"]);
     }
 
+    /// A fake mutest: both mutations of the crate `fixture` time out, and its one test binary
+    /// writes the journal of a run that completed.
+    #[cfg(target_os = "linux")]
+    const TIMED_OUT: &str = r#"for arg; do case $arg in --metadata-out-root-dir=*) out=${arg#*=};; esac; done
+mkdir -p "$out/fixture/lib"
+change() { printf '{"mutation_id":%s,"mutation_op":"eq_op_invert","display_name":"change","origin_span":{"path":"src/lib.rs","begin":[1,1],"end":[1,2]}}' "$1"; }
+printf '{"format_version":1,"mutations":[%s,%s]}' "$(change 1)" "$(change 2)" > "$out/fixture/lib/mutations.json"
+printf '{"mutation_runs":[{"mutation_detection_matrix":{"overall_detections":"TT","test_detections":[]}}]}' > "$out/fixture/lib/evaluation.json"
+umask 077
+id=0123456789abcdef0123456789abcdef
+row() { printf '{"schema":"mutest-progress","version":1,"event":"%s","nonce":"%s","instance_id":"%s","seq":%s,"elapsed_ms":0,%s}\n' "$1" "$MUTEST_PROGRESS_NONCE" "$id" "$2" "$3"; }
+start="\"process_start\":{\"kind\":\"linux-proc-starttime\",\"ticks\":$(cut -d' ' -f22 /proc/$$/stat)}"
+limits='"record_limit_bytes":16384,"file_limit_bytes":67108864'
+{
+  row header 0 "\"pid\":$$,$start,\"exe\":\"$(readlink /proc/$$/exe)\",$limits"
+  row phase 1 '"phase":"evaluation"'
+  row terminal 2 '"status":"completed","exit_code":0'
+} > "$MUTEST_PROGRESS_DIR/$MUTEST_PROGRESS_NONCE-$$-$id.jsonl"
+"#;
+
+    /// Files whose mutations alone pass the timeout limit leave the verdict to the whole crate,
+    /// which here gives up on the same timeouts.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn files_past_the_timeout_limit_alone_are_judged_with_the_whole_crate() {
+        let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[workspace]\n";
+        let files = [
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", ""),
+            ("fake.sh", TIMED_OUT),
+        ];
+        let dir = crate::testdir::tree("mutest-widened", &files);
+        let (named, scope) = (Series::new(), ["src/lib.rs".to_string()]);
+        let widened = scoped(&wrapped_by(&dir, "fake.sh"), &scope, &named, &named);
+        let refused = widened.unwrap_err();
+        assert!(refused.starts_with("mutest gave up on 2 of 2"), "{refused}");
+    }
+
+    /// A context whose `test_wrapper` is the shell script `script` in `dir`, run in place of cargo.
+    fn wrapped_by(dir: &Path, script: &str) -> Ctx {
+        let test_wrapper = vec!["sh".to_string(), script.to_string()];
+        Ctx {
+            test_wrapper,
+            ..Ctx::at(dir)
+        }
+    }
+
     /// Only a run of the whole crate asks for each test's verdict. The `test_wrapper` writes down
     /// what mutest was asked and stops.
     #[test]
@@ -971,9 +1009,8 @@ mod tests {
             &[("asked.sh", "printf '%s\\n' \"$@\" > argv.txt\n")],
         );
         let ctx = || Ctx {
-            test_wrapper: vec!["sh".to_string(), "asked.sh".to_string()],
             mutest_args: vec!["--timings".to_string()],
-            ..Ctx::at(&dir)
+            ..wrapped_by(&dir, "asked.sh")
         };
         let exhaustive = || Ctx {
             exhaustive: true,
@@ -1004,7 +1041,7 @@ mod tests {
                 ..joined
             })
         };
-        let measured = read(&ran(TOTALS, Some(2)), &tested, &Series::default()).unwrap();
+        let measured = read((&ran(TOTALS, Some(2)), &tested, &Series::default())).unwrap();
         assert_eq!(measured.findings.last(), Some(&lead));
     }
 
@@ -1023,8 +1060,9 @@ mod tests {
     #[test]
     fn an_exit_reporting_misses_cannot_claim_zero_undetected_mutations() {
         let out = "mutations: 100%. 10 detected; 0 undetected; 10 total\n";
+        let detected = totalled(&unevaluated, Some(counts(0, 0, 10)));
         assert!(
-            unrecorded(&ran(out, Some(2)), &none)
+            unrecorded(&ran(out, Some(2)), &detected)
                 .unwrap_err()
                 .contains("its totals count none")
         );

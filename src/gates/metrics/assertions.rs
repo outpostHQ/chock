@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use syn::parse::Parser;
 use syn::visit::Visit;
 
-use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust};
+use crate::gates::metrics::prodlines::{for_each_source, keyed, parse_rust, visited};
 use crate::gates::rules::{is_test, visit_each};
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
@@ -35,9 +35,7 @@ fn measure(ctx: &Ctx) -> Result<Series, String> {
 
 /// Each function in one source holding a count-only assertion, and how many it holds.
 fn counted(src: &str) -> Result<Vec<(String, u64)>, String> {
-    let file = parse_rust(src)?;
-    let mut count = Count::default();
-    count.visit_file(&file);
+    let count = visited(&parse_rust(src)?, Count::default());
     Ok(count.found.into_iter().collect())
 }
 
@@ -212,12 +210,20 @@ fn assertion_args(input: syn::parse::ParseStream<'_>, arity: usize) -> syn::Resu
     Ok(compared)
 }
 
-fn count_value(expr: &syn::Expr) -> bool {
-    if let syn::Expr::Paren(syn::ExprParen { expr: inner, .. })
-    | syn::Expr::Group(syn::ExprGroup { expr: inner, .. })
-    | syn::Expr::Cast(syn::ExprCast { expr: inner, .. }) = expr
+/// The expression inside the parentheses and invisible groups around it.
+fn bare(mut expr: &syn::Expr) -> &syn::Expr {
+    while let syn::Expr::Paren(syn::ExprParen { expr: inner, .. })
+    | syn::Expr::Group(syn::ExprGroup { expr: inner, .. }) = expr
     {
-        return count_value(inner);
+        expr = inner;
+    }
+    expr
+}
+
+fn count_value(expr: &syn::Expr) -> bool {
+    let expr = bare(expr);
+    if let syn::Expr::Cast(cast) = expr {
+        return count_value(&cast.expr);
     }
     if let syn::Expr::Binary(binary) = expr {
         return count_value(&binary.left) || count_value(&binary.right);
@@ -229,12 +235,7 @@ fn count_value(expr: &syn::Expr) -> bool {
 }
 
 fn count_equality(expr: &syn::Expr) -> bool {
-    if let syn::Expr::Paren(syn::ExprParen { expr: inner, .. })
-    | syn::Expr::Group(syn::ExprGroup { expr: inner, .. }) = expr
-    {
-        return count_equality(inner);
-    }
-    let syn::Expr::Binary(binary) = expr else {
+    let syn::Expr::Binary(binary) = bare(expr) else {
         return false;
     };
     let (left, right) = (&*binary.left, &*binary.right);
@@ -551,9 +552,8 @@ mod tests {
             ("fn t() { assert_eq!(v, [1]); }\n".to_string(), &[]),
         ];
         for (src, expected) in cases {
-            let read = counted(&src).unwrap();
-            let keys: Vec<(&str, u64)> = read.iter().map(|(key, n)| (key.as_str(), *n)).collect();
-            assert_eq!(keys, expected, "{src}");
+            let read: BTreeMap<String, u64> = counted(&src).unwrap().into_iter().collect();
+            assert_eq!(read, crate::testdir::keyed(expected), "{src}");
         }
     }
 

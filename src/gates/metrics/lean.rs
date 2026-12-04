@@ -7,7 +7,8 @@ pub mod report;
 mod shapes;
 mod walk;
 
-pub(crate) use walk::forwarded;
+pub(crate) use repeats::{Resume, placeholders};
+pub(crate) use walk::{forwarded, lone};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,6 @@ use syn::{
 use crate::gates::metrics::prodlines::Code;
 use crate::gates::metrics::{prodlines, splits};
 use crate::gates::rules::line_of;
-use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::baseline::Series;
 use crate::run::report::{Detail, Finding, Place};
@@ -163,8 +163,7 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
 
 /// A file's path as shown and its text, or `None` for a file a tool wrote.
 fn source(ctx: &Ctx, path: &Path) -> Result<Option<(String, String)>, String> {
-    let shown = project::relative(&ctx.root, path);
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
+    let (shown, src) = prodlines::read_shown(&ctx.root, path)?;
     Ok((!generated(&shown, &src)).then_some((shown, src)))
 }
 
@@ -201,7 +200,7 @@ fn generated(shown: &str, src: &str) -> bool {
 /// The forwarders and candidates among one file's production items. `below` says whether a file
 /// below the module names a word; a file that does not parse, or only builds for tests, has neither.
 pub fn scan(src: &str, shown: &str, below: &dyn Fn(&str) -> bool) -> Read {
-    let Ok(file) = prodlines::parse_rust(src) else {
+    let Ok(mut file) = prodlines::parse_rust(src) else {
         return Read::default();
     };
     if prodlines::is_test_gated(&file.attrs) {
@@ -212,6 +211,7 @@ pub fn scan(src: &str, shown: &str, below: &dyn Fn(&str) -> bool) -> Read {
     let mut sites = Sites::default();
     sites.visit_file(&file);
     (sites.0.into_iter()).for_each(|(called, _)| bump(&mut uses.calls, called));
+    prodlines::drop_gated(&mut file.items, &|it| prodlines::is_test_gated(&it.attrs));
     let mut lean = walk::Lean {
         shown,
         widths: src.lines().map(|line| line.chars().count()).collect(),
@@ -336,6 +336,13 @@ mod tests {
         read.candidates.iter().map(line).collect()
     }
 
+    /// The detail for `file`, once its count is checked to be `count` and its line to be `line`.
+    fn told(read: &Measurement, file: &str, count: u64, line: u32) -> Detail {
+        let told = detail(read, file, count);
+        assert_eq!(told.line, Some(line), "{file}");
+        told
+    }
+
     /// A caller for each name, so a forwarder's only use is a call.
     fn called_once(names: &[&str]) -> String {
         let mut calls = String::new();
@@ -361,9 +368,11 @@ mod tests {
         assert_eq!(forwarders(src), ["a self.b 3-3", "c Self::d 4-4"]);
     }
 
+    /// A call that changes, reorders, adds or drops a parameter, and a method that calls on
+    /// anything but `self` or calls itself, forwards nothing.
     #[test]
-    fn a_call_that_changes_reorders_adds_or_drops_a_parameter_forwards_nothing() {
-        let bodies = [
+    fn a_call_that_changes_its_parameters_or_a_method_on_anything_but_self_forwards_nothing() {
+        let free = [
             "fn a(x: u8, y: u8) { b(x + 1, y) }",
             "fn a(x: u8, y: u8) { b(y, x) }",
             "fn a(x: u8, y: u8) { b(x, y, 1) }",
@@ -379,25 +388,18 @@ mod tests {
             "fn a(ref x: u8) { b(x) }",
             "fn a(x @ 1: u8) { b(x) }",
             "async fn a(x: u8) { b(x) }",
-        ];
-        for body in bodies {
-            let src = format!("{body}\n{}", called_once(&["a"]));
-            assert_eq!(forwarders(&src), Vec::<String>::new(), "{body}");
-        }
-    }
-
-    #[test]
-    fn a_method_on_anything_but_self_or_calling_itself_forwards_nothing() {
-        let bodies = [
+        ]
+        .map(|body| format!("{body}\n{}", called_once(&["a"])));
+        let methods = [
             "fn a(&self, x: u8) { other.b(x) }",
             "fn a(&self, x: u8) { self.a(x) }",
             "fn a(&self, x: u8) { Self::a(self, x) }",
             "fn a(&self, x: u8) { self.b::<u8>(x) }",
             "fn a(&self, x: u8) { x.b(self) }",
-        ];
-        for body in bodies {
-            let src = format!("struct T;\nimpl T {{ {body} pub fn e(&self) {{ self.a(1); }} }}\n");
-            assert_eq!(forwarders(&src), Vec::<String>::new(), "{body}");
+        ]
+        .map(|body| format!("struct T;\nimpl T {{ {body} pub fn e(&self) {{ self.a(1); }} }}\n"));
+        for src in free.iter().chain(&methods) {
+            assert_eq!(forwarders(src), Vec::<String>::new(), "{src}");
         }
     }
 
@@ -595,8 +597,7 @@ mod tests {
             ],
         ))
         .unwrap();
-        let told = detail(&read, "src/lib.rs", 2);
-        assert_eq!(told.line, Some(1));
+        let told = told(&read, "src/lib.rs", 2, 1);
         assert_eq!(
             told.places,
             [
@@ -701,10 +702,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(read.series.get("src/b.rs"), Some(2));
-        let told = detail(&read, "src/lib.rs", 4);
-        assert_eq!(told.line, Some(2));
         assert_eq!(
-            told.places,
+            told(&read, "src/lib.rs", 4, 2).places,
             [
                 Place::at("copy 1 of 3", "src/b.rs", 2).through(7),
                 Place::at("copy 2 of 3", "src/lib.rs", 2).through(7),

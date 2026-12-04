@@ -106,8 +106,7 @@ pub fn files(ctx: &Ctx, keep: &dyn Fn(usize) -> bool) -> Result<Vec<Parted>, Str
     };
     let mut out = Vec::new();
     for (path, lines) in kept {
-        let shown = project::relative(&ctx.root, &path);
-        let src = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let (shown, src) = prodlines::read_shown(&ctx.root, &path)?;
         let parts = parts(&src, module_name(&shown), &used_below(&words, &path));
         out.push(Parted {
             shown,

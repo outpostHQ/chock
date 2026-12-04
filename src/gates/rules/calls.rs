@@ -3,8 +3,7 @@
 
 mod broken;
 
-use crate::gates::metrics::prodlines::for_each_source;
-use crate::gates::rules::Pattern;
+use crate::gates::rules::{Pattern, listed_calls, per_source};
 use crate::project::config::Paired;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
@@ -25,14 +24,15 @@ pub const GATE: Gate = Gate::new(
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let rules = rules(&ctx.calls)?;
-    let mut debt = Vec::new();
-    for (shown, broken) in for_each_source(ctx, &|src| broken(src, &rules))? {
+    let debt = per_source(ctx, &|src| broken(src, &rules), |shown, broken| {
+        let mut debt = Vec::new();
         for (function, rules_broken) in broken {
             let found =
-                |(index, line)| Some(finding(&shown, ctx.calls.get(index)?, &function, line));
+                |(index, line)| Some(finding(shown, ctx.calls.get(index)?, &function, line));
             debt.extend(rules_broken.into_iter().filter_map(found));
         }
-    }
+        debt
+    })?;
     Ok(Inspection::debt(debt))
 }
 
@@ -46,13 +46,12 @@ struct Rule {
 
 /// Each entry as a rule. An entry with no call, nothing to pair it with, or no reason is refused.
 fn rules(calls: &[Paired]) -> Result<Vec<Rule>, String> {
-    crate::gates::listed(calls, "call", "calls")?;
-    calls
-        .iter()
-        .map(|entry| {
+    let listed = listed_calls(calls, "calls", |entry| (&entry.call, &entry.why))?;
+    listed
+        .into_iter()
+        .zip(calls)
+        .map(|(call, entry)| {
             let named = &entry.call;
-            let call = Pattern::of(named)
-                .ok_or_else(|| format!("the `calls` entry `{named}` names no call"))?;
             let pattern = |other: Option<&String>, key: &str| match other {
                 None => Ok(None),
                 Some(other) => Pattern::of(other)
@@ -65,9 +64,6 @@ fn rules(calls: &[Paired]) -> Result<Vec<Rule>, String> {
                 return Err(format!(
                     "the `calls` entry `{named}` names no `after` and no `with`"
                 ));
-            }
-            if entry.why.trim().is_empty() {
-                return Err(format!("the `calls` entry `{named}` gives no `why`"));
             }
             Ok(Rule { call, after, with })
         })

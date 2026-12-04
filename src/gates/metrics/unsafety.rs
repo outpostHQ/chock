@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use syn::visit::Visit;
 
 use crate::gates::metrics::prodlines::{
-    for_each_source, is_test_gated, keyed, parse_rust, under_any, visit_mod_unless,
+    drop_gated, for_each_source, is_test_gated, keyed, parse_rust, under_any,
 };
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
@@ -30,31 +30,25 @@ fn measure(ctx: &Ctx) -> Result<Series, String> {
     members_only(&ctx.root, for_each_source(ctx, &sites)?).map(keyed)
 }
 
+/// What `read` holds outside the crates listed in `[workspace] exclude`. They build on their own,
+/// often to confine FFI, so their `unsafe` is not charged to the workspace.
 fn members_only<T>(
     root: &std::path::Path,
     read: Vec<(String, T)>,
 ) -> Result<Vec<(String, T)>, String> {
-    let excluded = excluded(root)?;
+    let excluded_members = crate::gates::cargo::profile::excluded_members;
+    let excluded = super::parsed_if_there(root, crate::project::MANIFEST, excluded_members)?;
     Ok(read
         .into_iter()
         .filter(|(shown, _)| !under_any(shown, &excluded))
         .collect())
 }
 
-/// Crates listed in `[workspace] exclude`. They build on their own, often to confine FFI, so their
-/// `unsafe` is not charged to the workspace.
-fn excluded(root: &std::path::Path) -> Result<Vec<String>, String> {
-    match std::fs::read_to_string(root.join(crate::project::MANIFEST)) {
-        Ok(text) => crate::gates::cargo::profile::excluded_members(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", crate::project::MANIFEST)),
-    }
-}
-
 /// Every `unsafe` site by shape: block, fn, trait, impl, and an `extern` block not marked `unsafe`,
 /// which is implicitly unsafe. A `#[cfg(test)]` module is skipped.
 fn sites(src: &str) -> Result<BTreeMap<&'static str, u64>, String> {
-    let file = parse_rust(src)?;
+    let mut file = parse_rust(src)?;
+    drop_gated(&mut file.items, &|it| is_test_gated(&it.attrs));
     let mut count = Count {
         sites: BTreeMap::new(),
     };
@@ -79,10 +73,6 @@ impl Count {
 }
 
 impl<'ast> Visit<'ast> for Count {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        visit_mod_unless(self, node, &is_test_gated);
-    }
-
     crate::gates::rules::visit_each!(
         [
             visit_expr_unsafe(ExprUnsafe) as site = ("block", true),
@@ -222,11 +212,11 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot open a directory")]
     fn no_manifest_excludes_nothing_and_an_unreadable_one_refuses() {
+        let read = || vec![("ffi/src/lib.rs".to_string(), 1)];
         let bare = crate::testdir::make("unsafety-no-manifest");
-        assert_eq!(excluded(&bare), Ok(Vec::new()));
-        let odd = crate::testdir::make("unsafety-manifest-dir");
-        std::fs::create_dir_all(odd.join("Cargo.toml")).unwrap();
-        let refused = excluded(&odd).unwrap_err();
+        assert_eq!(members_only(&bare, read()), Ok(read()));
+        let odd = crate::testdir::tree("unsafety-manifest-dir", &[("Cargo.toml/x", "")]);
+        let refused = members_only(&odd, read()).unwrap_err();
         assert!(refused.starts_with("Cargo.toml: "), "{refused}");
     }
 }

@@ -542,6 +542,13 @@ impl Ctx {
     pub(crate) fn at(root: &std::path::Path) -> Self {
         Self::for_root(root.to_path_buf(), Baseline::empty("0.1.0"))
     }
+
+    /// This context with every feature on and with `build`, as a project's config sets them.
+    pub(crate) fn building(mut self, build: &[&str]) -> Self {
+        self.features = vec!["--all-features".to_string()];
+        self.build = crate::testdir::owned(build);
+        self
+    }
 }
 
 #[cfg(test)]

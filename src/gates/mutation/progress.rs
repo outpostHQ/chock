@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
             )
         };
         let late = (start(2, 0, 1, "evaluation", Some(60_000)), 60_000);
-        for (case, at, rows, due) in [
+        for (case, phase_at, rows, due) in [
             (
                 "a delayed header",
                 60_000,
@@ -1066,7 +1066,7 @@ pub(crate) mod tests {
                 79_000,
             ),
         ] {
-            let mut progress = begun("evaluation", at, 60_000);
+            let mut progress = begun("evaluation", phase_at, 60_000);
             fed(&mut progress, rows);
             due_at(&progress, due, case);
         }

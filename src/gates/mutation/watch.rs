@@ -77,14 +77,14 @@ impl Watch {
         })
     }
 
-    pub(crate) fn environment(&self) -> Result<[(&str, &str); 2], String> {
+    pub(crate) fn environment(&self) -> Result<[(&'static str, String); 2], String> {
         let path = self
             .directory
             .to_str()
             .ok_or("mutation progress path is not UTF-8")?;
         Ok([
-            ("MUTEST_PROGRESS_DIR", path),
-            ("MUTEST_PROGRESS_NONCE", &self.nonce),
+            ("MUTEST_PROGRESS_DIR", path.to_string()),
+            ("MUTEST_PROGRESS_NONCE", self.nonce.clone()),
         ])
     }
 
@@ -364,8 +364,8 @@ mod tests {
         assert_eq!(
             watch.environment(),
             Ok([
-                ("MUTEST_PROGRESS_DIR", watch.directory.to_str().unwrap()),
-                ("MUTEST_PROGRESS_NONCE", watch.nonce.as_str()),
+                ("MUTEST_PROGRESS_DIR", watch.directory.display().to_string()),
+                ("MUTEST_PROGRESS_NONCE", watch.nonce.clone()),
             ])
         );
         assert_eq!(
@@ -570,7 +570,7 @@ mod tests {
         use super::*;
 
         #[test]
-        fn watchdog_dispatch_reads_appends_and_correlates_the_header() {
+        fn watchdog_dispatch_correlates_a_header_and_takes_one_whose_pid_another_holds_now() {
             let (_root, mut watch, file) = headed();
             let journal = Journal::open(&file, &watch.nonce).unwrap();
             assert!(!journal.correlated);
@@ -585,44 +585,85 @@ mod tests {
             closed(&watch, &file, 0);
             assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
             assert_eq!(crate::exec::Watchdog::complete(&mut watch), Ok(()));
-        }
-
-        #[test]
-        fn watchdog_dispatch_takes_a_header_whose_pid_another_process_holds_now() {
-            let (_root, mut watch, file) = setup();
-            header_at(&watch, &file, 0);
-            ended(&watch, &file, 1, 0);
-            let watchdog: &mut dyn crate::exec::Watchdog = &mut watch;
+            let (_other, mut moved_on, file) = setup();
+            header_at(&moved_on, &file, 0);
+            ended(&moved_on, &file, 1, 0);
+            let watchdog: &mut dyn crate::exec::Watchdog = &mut moved_on;
             assert_eq!(watchdog.poll(), Ok(()));
             assert_eq!(watchdog.complete(), Ok(()));
         }
 
+        /// Appends `bytes` to the journal at `file`.
+        fn appended(file: &Path, bytes: &[u8]) {
+            let mut journal = OpenOptions::new().append(true).open(file).unwrap();
+            journal.write_all(bytes).unwrap();
+        }
+
+        /// Each case says whether the watch reads the journal once before the change.
         #[test]
-        fn observed_journals_reject_bytes_that_are_no_text_truncation_permissions_and_links() {
+        fn each_change_to_a_journal_or_its_directory_is_refused_by_the_next_poll() {
+            use crate::setup::testing::set_mode;
             let changed = "mutation progress was replaced, truncated, or exceeded its bound";
-            for (change, want) in [
-                ("bytes", "mutation progress is not UTF-8"),
-                ("truncate", changed),
-                ("permissions", changed),
-                ("hard-link", changed),
+            let removed = "mutation progress file was removed during execution";
+            for (change, observed, want) in [
+                ("bytes", true, "mutation progress is not UTF-8"),
+                ("truncate", true, changed),
+                ("permissions", true, changed),
+                ("hard-link", true, changed),
+                ("oversized", true, changed),
+                ("removed", true, removed),
+                ("replaced", true, "replaced"),
+                (
+                    "grown",
+                    false,
+                    "mutation progress grew after its terminal row",
+                ),
+                ("readable by others", false, "owner-only"),
+                ("renamed", false, "filename does not match"),
+                (
+                    "directory",
+                    false,
+                    "private mutation progress directory changed",
+                ),
+                ("symlink", false, ""),
             ] {
                 let (root, mut watch, file) = headed();
-                assert_eq!(watch.poll(), Ok(()));
-                match change {
-                    "bytes" => OpenOptions::new()
-                        .append(true)
-                        .open(&file)
-                        .unwrap()
-                        .write_all(&[0xff, b'\n'])
-                        .unwrap(),
-                    "truncate" => written(&file).set_len(0).unwrap(),
-                    "permissions" => {
-                        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))
-                            .unwrap();
-                    }
-                    _ => std::fs::hard_link(&file, root.join("linked-progress")).unwrap(),
+                if observed {
+                    assert_eq!(watch.poll(), Ok(()), "{change}");
                 }
-                assert_eq!(watch.poll(), Err(want.into()), "{change}");
+                match change {
+                    "bytes" => appended(&file, &[0xff, b'\n']),
+                    "truncate" => written(&file).set_len(0).unwrap(),
+                    "permissions" => set_mode(&file, 0o640),
+                    "hard-link" => std::fs::hard_link(&file, root.join("linked-progress")).unwrap(),
+                    "oversized" => written(&file).set_len(FILE_LIMIT + 1).unwrap(),
+                    "removed" => std::fs::remove_file(&file).unwrap(),
+                    "replaced" => {
+                        std::fs::remove_file(&file).unwrap();
+                        assert_eq!(watch.poll(), Err(removed.into()));
+                        header(&watch, &file);
+                    }
+                    "grown" => {
+                        closed(&watch, &file, 0);
+                        assert_eq!(watch.poll(), Ok(()));
+                        assert_eq!(watch.poll(), Ok(()));
+                        append(&watch, &file, 3, "phase", json!({"phase":"evaluation"}));
+                    }
+                    "readable by others" => set_mode(&file, 0o644),
+                    "renamed" => {
+                        let renamed = format!("{}-1-{INSTANCE}.jsonl", watch.nonce);
+                        std::fs::rename(&file, watch.directory.join(renamed)).unwrap();
+                    }
+                    "directory" => set_mode(&watch.directory, 0o755),
+                    _ => {
+                        let target = watch.directory.join("other");
+                        std::fs::rename(&file, &target).unwrap();
+                        std::os::unix::fs::symlink(&target, &file).unwrap();
+                        assert!(Journal::open(&file, &watch.nonce).is_err());
+                    }
+                }
+                let error = watch.poll().unwrap_err();
+                assert!(error.contains(want), "{change}: {error}");
             }
         }
 
@@ -646,6 +687,9 @@ mod tests {
             writer.set_len(FILE_LIMIT + 1).unwrap();
             let changed = "mutation progress was replaced, truncated, or exceeded its bound";
             reads(&mut journal, &file, Err(changed));
+            std::fs::remove_file(&file).unwrap();
+            let gone = journal.update(&file, Instant::now()).unwrap_err();
+            assert!(gone.contains("No such file"), "{gone}");
         }
 
         #[test]
@@ -661,95 +705,37 @@ mod tests {
             reads(&mut journal, &file, Err(OVERLONG));
         }
 
+        /// Only a journal whose harness wrote its terminal row completes a run, and only a
+        /// completed run's journals are removed.
         #[test]
-        fn current_completed_records_are_accepted_and_removed_after_use() {
-            let (_root, mut watch, file) = headed();
-            closed(&watch, &file, 2);
-            assert_eq!(watch.complete(), Ok(()));
-            watch.accept().unwrap();
-            assert!(!kept_after(watch));
-        }
-
-        #[test]
-        fn missing_partial_and_incomplete_records_never_establish_completion() {
-            let (_root, mut watch, file) = setup();
-            assert!(
-                watch
-                    .complete()
-                    .unwrap_err()
-                    .contains("no progress records")
-            );
-            header(&watch, &file);
-            watch.poll().unwrap();
-            assert_eq!(
-                watch.complete(),
-                Err("missing completed terminal event".into())
-            );
-            OpenOptions::new()
-                .append(true)
-                .open(&file)
-                .unwrap()
-                .write_all(b"{")
-                .unwrap();
-            assert_eq!(
-                watch.complete(),
-                Err("mutest ended with a partial progress record".into())
-            );
-            assert!(kept_after(watch));
-        }
-
-        #[test]
-        fn symlinks_and_special_progress_files_are_refused_without_blocking() {
-            let (_root, mut watch, file) = setup();
-            let target = watch.directory.join("other");
-            std::fs::write(&target, b"not a journal").unwrap();
-            std::os::unix::fs::symlink(&target, &file).unwrap();
-            assert!(Journal::open(&file, &watch.nonce).is_err());
-            assert!(watch.poll().is_err());
-        }
-
-        #[test]
-        fn observed_files_cannot_be_removed_or_replaced() {
-            let (_root, mut watch, file) = headed();
-            watch.poll().unwrap();
-            std::fs::remove_file(&file).unwrap();
-            assert_eq!(
-                watch.poll(),
-                Err("mutation progress file was removed during execution".into())
-            );
-            header(&watch, &file);
-            refused(&mut watch, "replaced");
-        }
-
-        #[test]
-        fn progress_permissions_and_size_limits_are_checked() {
-            let (_root, mut watch, file) = headed();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            refused(&mut watch, "owner-only");
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let mut journal = Journal::open(&file, &watch.nonce).unwrap();
-            written(&file).set_len(FILE_LIMIT + 1).unwrap();
-            let refused = journal.update(&file, Instant::now()).unwrap_err();
-            assert!(refused.contains("bound"), "{refused}");
-            std::fs::remove_file(&file).unwrap();
-            let gone = journal.update(&file, Instant::now()).unwrap_err();
-            assert!(gone.contains("No such file"), "{gone}");
-        }
-
-        #[test]
-        fn changed_private_directory_and_header_names_are_refused() {
-            let (_root, mut watch, file) = headed();
-            let renamed = watch
-                .directory
-                .join(format!("{}-1-{INSTANCE}.jsonl", watch.nonce));
-            std::fs::rename(&file, &renamed).unwrap();
-            refused(&mut watch, "filename does not match");
-            std::fs::set_permissions(&watch.directory, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-            assert_eq!(
-                watch.poll(),
-                Err("private mutation progress directory changed".into())
-            );
+        fn only_a_current_completed_record_completes_a_run_and_is_removed_after_use() {
+            for (case, want) in [
+                (
+                    "missing",
+                    Err("mutest wrote no progress records, so no mutation was evaluated"),
+                ),
+                ("incomplete", Err("missing completed terminal event")),
+                (
+                    "partial",
+                    Err("mutest ended with a partial progress record"),
+                ),
+                ("completed", Ok(())),
+            ] {
+                let (_root, mut watch, file) = setup();
+                if case != "missing" {
+                    header(&watch, &file);
+                }
+                match case {
+                    "partial" => appended(&file, b"{"),
+                    "completed" => closed(&watch, &file, 2),
+                    _ => {}
+                }
+                assert_eq!(watch.complete(), want.map_err(str::to_string), "{case}");
+                if want.is_ok() {
+                    watch.accept().unwrap();
+                }
+                assert_eq!(kept_after(watch), want.is_err(), "{case}");
+            }
         }
 
         #[test]
@@ -769,17 +755,6 @@ mod tests {
             );
             assert!(watch.files.values().all(|it| it.file.is_none()));
             assert_eq!(watch.complete(), Ok(()));
-        }
-
-        #[test]
-        fn a_finished_journal_takes_no_byte_after_its_terminal_row() {
-            let (_root, mut watch, file) = setup();
-            finished(&watch, &file);
-            assert_eq!(watch.poll(), Ok(()));
-            assert_eq!(watch.poll(), Ok(()));
-            append(&watch, &file, 3, "phase", json!({"phase":"evaluation"}));
-            let grown = Err("mutation progress grew after its terminal row".into());
-            assert_eq!(watch.poll(), grown);
         }
 
         #[test]

@@ -39,12 +39,7 @@ impl Tools {
     /// `program` run once in `dir`, as `exec::run` runs it.
     /// # Errors
     /// A program that could not run, with the step at which it stopped.
-    pub fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        dir: &Path,
-    ) -> Result<exec::Output, exec::ExecError> {
+    pub fn run(&self, program: &str, args: &[&str], dir: &Path) -> exec::Ran {
         let (first, rest) = self.command(program, args);
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         exec::run(&first, &rest, dir)

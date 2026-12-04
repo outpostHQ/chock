@@ -513,6 +513,12 @@ pub fn is_crate_code(path: &str, crates: &[String]) -> bool {
         .any(|rest| rest.starts_with("src/") || rest == "build.rs")
 }
 
+/// The text of the file at `path`; `None` where reading it fails with `none`.
+pub(crate) fn text_or(path: &Path, none: std::io::ErrorKind) -> std::io::Result<Option<String>> {
+    let read = std::fs::read_to_string(path).map(Some);
+    read.or_else(|e| (e.kind() == none).then_some(None).ok_or(e))
+}
+
 /// Keeps a Rust source file, by its name; a walk passes the path as well.
 #[must_use]
 pub fn rust_source(name: &str, _: &Path) -> bool {
@@ -584,8 +590,10 @@ mod tests {
             "missing".to_string(),
         ];
         let before = contents(&root, &paths);
-        let keys: Vec<&str> = before.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["c.txt", "gen/a.json", "gen/deep/b.json"]);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            ["c.txt", "gen/a.json", "gen/deep/b.json"]
+        );
         assert_eq!(
             before.get("c.txt"),
             before.get("gen/a.json"),

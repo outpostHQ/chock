@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_side_is_a_part_of_its_file() {
-        let file = file(&format!("one();\n{COPY}"));
+        let file = file(&super::super::samples::shifted(&[]));
         let side = Side {
             file: &file,
             span: 4..file.tokens.len(),

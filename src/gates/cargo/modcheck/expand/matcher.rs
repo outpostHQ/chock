@@ -122,10 +122,11 @@ fn repeated(
     input: &[TokenTree],
     bound: &mut Bindings,
 ) -> Result<usize, Miss> {
-    let (mut taken, mut times) = (0, 0_u32);
-    while op != '?' || times == 0 {
+    // Each repeat takes at least one token, so none has matched while `taken` is 0.
+    let mut taken = 0;
+    while op != '?' || taken == 0 {
         let start = match separator {
-            Some(separator) if times > 0 => match input.get(taken) {
+            Some(separator) if taken > 0 => match input.get(taken) {
                 Some(given) if same(separator, given) => taken.saturating_add(1),
                 _ => break,
             },
@@ -133,10 +134,7 @@ fn repeated(
         };
         let kept = bound.len();
         match matched(inner, input.get(start..).unwrap_or_default(), bound) {
-            Ok(used) if used > 0 => {
-                taken = start.saturating_add(used);
-                times = times.saturating_add(1);
-            }
+            Ok(used) if used > 0 => taken = start.saturating_add(used),
             Ok(_) | Err(Miss::Unmatched) => {
                 bound.truncate(kept);
                 break;
@@ -144,7 +142,7 @@ fn repeated(
             Err(Miss::Unreadable) => return Err(Miss::Unreadable),
         }
     }
-    if op == '+' && times == 0 {
+    if op == '+' && taken == 0 {
         return Err(Miss::Unmatched);
     }
     Ok(taken)

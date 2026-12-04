@@ -867,8 +867,10 @@ mod tests {
             into
         };
         let first = read(&dir);
-        let paths: Vec<&str> = first.keys().map(String::as_str).collect();
-        assert_eq!(paths, ["a.txt", "sub", "sub/b.txt"]);
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            ["a.txt", "sub", "sub/b.txt"]
+        );
         assert_eq!(read(&dir), first);
         std::fs::write(dir.join("sub/b.txt"), "changed").unwrap();
         let second = read(&dir);

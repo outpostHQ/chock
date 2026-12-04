@@ -2,7 +2,7 @@
   "name": "chock",
   "displayName": "chock",
   "description": "Shows copied code while you type: each place that another place of the tree also says.",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "publisher": "chock",
   "license": "Apache-2.0",
   "repository": {

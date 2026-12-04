@@ -53,7 +53,7 @@ fn unwired(
     ctx: &Ctx,
     verdict: &dyn Fn(&'static Gate, &Ctx) -> Verdict,
 ) -> Vec<Finding> {
-    super::registry()
+    crate::gates::registry()
         .iter()
         .filter(|gate| !gate.builds && gate.name != GATE.name)
         // Opt-in gates are a choice, and several need a tool that cannot be installed everywhere.

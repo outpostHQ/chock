@@ -1,7 +1,8 @@
 //! Cognitive complexity per function, by Campbell's rules: how hard code is to follow, not how many
 //! paths run through it.
 
-use crate::gates::rules::line_number;
+use crate::gates::metrics::prodlines;
+use crate::gates::rules::{line_number, line_of};
 use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::baseline::Series;
@@ -73,11 +74,10 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let mut details = Details::new();
     let (paths, crates) = walked(ctx)?;
     for path in paths {
-        let shown = project::relative(&ctx.root, &path);
-        let source = std::fs::read_to_string(&path).map_err(|e| format!("reading {shown}: {e}"))?;
+        let (shown, source) = prodlines::read_shown(&ctx.root, &path)?;
         let scored = match functions(&source, &shown) {
             Ok(found) => found,
-            Err(_) if !super::prodlines::compiled_whole(&ctx.root, &shown, &crates) => continue,
+            Err(_) if !prodlines::compiled_whole(&ctx.root, &shown, &crates) => continue,
             Err(why) => return Err(format!("{shown}:{why}")),
         };
         keep_over_bar(scored, &mut series, &mut details);
@@ -170,7 +170,7 @@ fn walked(ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<String>), String> {
 pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
     let parsed = syn::parse_file(source)
         .map_err(|e| format!("{}: {e}", line_number(e.span().start().line)))?;
-    Ok(bodies(&parsed, &|_| false)
+    Ok(bodies(&parsed)
         .into_iter()
         .map(|found| Function {
             file: file.to_string(),
@@ -198,17 +198,11 @@ pub(crate) struct Body<'ast> {
     pub(crate) attrs: &'ast [Attribute],
 }
 
-/// Every function in a parsed file, outside modules whose attributes `skip` names. `nesting` and
-/// `duplication` share this list, so all three gates see the same shapes.
+/// Every function in a parsed file. `nesting` and `duplication` share this list, so all three
+/// gates see the same shapes.
 #[must_use]
-pub(crate) fn bodies<'ast>(
-    file: &'ast syn::File,
-    skip: &dyn Fn(&[Attribute]) -> bool,
-) -> Vec<Body<'ast>> {
-    let mut collector = Collector {
-        found: Vec::new(),
-        skip,
-    };
+pub(crate) fn bodies(file: &syn::File) -> Vec<Body<'_>> {
+    let mut collector = Collector { found: Vec::new() };
     collector.visit_file(file);
     collector.found
 }
@@ -222,12 +216,11 @@ enum Form {
     Method,
 }
 
-struct Collector<'ast, 'a> {
+struct Collector<'ast> {
     found: Vec<Body<'ast>>,
-    skip: &'a dyn Fn(&[Attribute]) -> bool,
 }
 
-impl<'ast> Collector<'ast, '_> {
+impl<'ast> Collector<'ast> {
     fn take(
         &mut self,
         sig: &'ast Signature,
@@ -237,7 +230,7 @@ impl<'ast> Collector<'ast, '_> {
     ) {
         self.found.push(Body {
             name: sig.ident.to_string(),
-            line: line_number(sig.ident.span().start().line),
+            line: line_of(sig.ident.span()),
             block,
             method: form == Form::Method,
             sig,
@@ -246,12 +239,7 @@ impl<'ast> Collector<'ast, '_> {
     }
 }
 
-impl<'ast> Visit<'ast> for Collector<'ast, '_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let skip = self.skip;
-        super::prodlines::visit_mod_unless(self, node, skip);
-    }
-
+impl<'ast> Visit<'ast> for Collector<'ast> {
     crate::gates::rules::visit_each!(
         [
             visit_item_fn(ItemFn) as form = Form::Free,
@@ -308,7 +296,6 @@ fn what(stmt: &Stmt) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::baseline::Keys;
     use crate::testdir::tree;
 
     fn scored(source: &str) -> u32 {
@@ -339,12 +326,18 @@ mod tests {
         assert_eq!(details.get("t.rs#f").unwrap().line, Some(9));
     }
 
+    /// The names of the functions in `source`, which the duplication gate, reading the same
+    /// bodies, must give too.
     fn names(source: &str) -> Vec<String> {
-        functions(source, "t.rs")
+        let scored = functions(source, "t.rs")
             .unwrap()
             .into_iter()
-            .map(|f| f.name)
-            .collect()
+            .map(|f| f.name);
+        let shaped = crate::gates::metrics::duplication::functions(source, "t.rs").unwrap();
+        let shaped: Vec<String> = shaped.into_iter().map(|f| f.name).collect();
+        let scored: Vec<String> = scored.collect();
+        assert_eq!(scored, shaped, "{source}");
+        scored
     }
 
     /// A function of `count` flat `if`s, which scores exactly `count`.
@@ -617,6 +610,8 @@ fn f(a: bool, b: Option<u8>) {
         crate::gates::metrics::each_tree_measures(measure, &cases, "src/lib.rs:1:");
     }
 
+    /// A statement that holds a quarter of the score or more is the place to start; a score spread
+    /// thin over many statements names no one of them.
     #[test]
     fn the_statement_that_holds_most_of_the_score_is_the_place_to_start() {
         let source = "fn f(a: u32, b: bool) {
@@ -629,34 +624,31 @@ fn f(a: bool, b: Option<u8>) {
                 }
             }
         }";
-        let found = functions(source, "t.rs").unwrap().remove(0);
-        assert_eq!(found.score, 8);
-        let told = detail(&found);
-        assert_eq!(told.line, Some(1));
         let place = Place::at("costs most", "t.rs", 3)
             .through(9)
             .item("`for` loop");
-        assert_eq!(told.places, [place]);
-        assert_eq!(
-            told.fix.as_deref(),
-            Some(
+        let cases = [
+            (
+                source.to_string(),
+                8,
+                vec![place],
                 "flatten this `for` loop (6 of 8) with early returns, or move it into a named \
-                 function; what stays scores about 2"
-            )
-        );
-    }
-
-    #[test]
-    fn a_score_spread_thin_over_many_statements_names_no_one_of_them() {
-        let found = functions(&with_ifs("flat", 20), "t.rs").unwrap().remove(0);
-        let told = detail(&found);
-        assert_eq!(told.places, []);
-        assert_eq!(
-            told.fix.as_deref(),
-            Some(
-                "no one statement costs a quarter of the 20; split the function where its steps change"
-            )
-        );
+                 function; what stays scores about 2",
+            ),
+            (
+                with_ifs("flat", 20),
+                20,
+                vec![],
+                "no one statement costs a quarter of the 20; split the function where its steps change",
+            ),
+        ];
+        for (source, score, places, fix) in cases {
+            let found = functions(&source, "t.rs").unwrap().remove(0);
+            assert_eq!(found.score, score, "{source}");
+            let told = detail(&found);
+            let said = (told.line, told.places, told.fix.as_deref());
+            assert_eq!(said, (Some(1), places, Some(fix)), "{source}");
+        }
     }
 
     #[test]
@@ -697,12 +689,5 @@ fn f(a: bool, b: Option<u8>) {
         let read = measure(&Ctx::at(&dir)).unwrap();
         let told = crate::gates::testing::detail(&read, "src/a.rs#deep", 20);
         assert!(told.fix.unwrap().contains("of the 20;"));
-    }
-
-    #[test]
-    fn the_gate_is_a_ratchet_over_items_counted_in_cognitive_points() {
-        assert_eq!(GATE.name, "complexity");
-        assert_eq!(crate::run::rerun(GATE.name), "chock run complexity");
-        assert_eq!(GATE.kind.ratcheted(), Some((Keys::Items, "cognitive")));
     }
 }

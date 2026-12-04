@@ -393,12 +393,18 @@ mod tests {
         }
     }
 
+    /// A `cargo deny` that always runs and gives `answer` for the checks it is asked.
+    fn answering(
+        answer: impl Fn(&[&str]) -> Outcome,
+    ) -> impl Fn(&[&str]) -> Result<Outcome, String> {
+        move |checks| Ok(answer(checks))
+    }
+
     /// The run scm saw: `bans` overflows its stack, and an advisory went unreported with it.
     #[test]
     fn a_check_that_crashes_alone_hides_no_finding_of_the_others() {
         let asked = ["advisories", "bans", "sources"];
-        let deny = |checks: &[&str]| -> Result<Outcome, String> { Ok(answered(checks)) };
-        let found = alone(&asked, crashed(), &deny).unwrap();
+        let found = alone(&asked, crashed(), &answering(answered)).unwrap();
         assert!(!found.passed);
         assert_rendered(
             &found.findings,
@@ -408,13 +414,13 @@ mod tests {
                  bans went unchecked: fatal runtime error",
             ],
         );
-        let clean = |checks: &[&str]| -> Result<Outcome, String> {
-            Ok(if checks == ["bans"] {
+        let clean = answering(|checks| {
+            if checks == ["bans"] {
                 crashed()
             } else {
                 Outcome::passed()
-            })
-        };
+            }
+        });
         let refused = alone(&asked, Outcome::failed(Vec::new()), &clean).unwrap();
         assert_eq!(
             refused,
@@ -423,7 +429,7 @@ mod tests {
         );
         let mut whole = Outcome::failed(Vec::new());
         whole.said = Some("every check together".into());
-        let all = |_: &[&str]| -> Result<Outcome, String> { Ok(crashed()) };
+        let all = answering(|_| crashed());
         assert_eq!(alone(&asked, whole.clone(), &all).unwrap(), whole);
     }
 
@@ -432,24 +438,24 @@ mod tests {
     fn only_a_silent_run_of_several_checks_runs_each_check_again() {
         let asked = ["advisories", "bans", "sources"];
         let calls = &std::cell::Cell::new(0);
-        let deny = |checks: &[&str]| -> Result<Outcome, String> {
+        let deny = answering(|checks| {
             calls.set(calls.get() + 1);
-            Ok(if checks.len() == 3 {
+            if checks.len() == 3 {
                 crashed()
             } else {
                 answered(checks)
-            })
-        };
+            }
+        });
         let found = checked(&asked, &deny).unwrap();
         assert_eq!(calls.get(), 4);
         assert_eq!(found, alone(&asked, crashed(), &deny).unwrap());
         calls.set(0);
         // Each call answers; the count after each check shows that only one call happened.
         let first = |answer: fn() -> Outcome| {
-            move |_: &[&str]| -> Result<Outcome, String> {
+            answering(move |_| {
                 calls.set(calls.get() + 1);
-                Ok(answer())
-            }
+                answer()
+            })
         };
         assert_eq!(checked(&asked, &first(advisory)).unwrap(), advisory());
         assert_eq!(calls.replace(0), 1);

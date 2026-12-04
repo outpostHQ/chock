@@ -186,7 +186,6 @@ fn undocumented_tail(bytes: &[u8], credential: &Credential<'_>) -> usize {
     if documented { 0 } else { tail }
 }
 
-/// The text of a regular UTF-8 file within the size limit; a symlink could leave the tree.
 /// A finding of `rule` at each line of `text` that `fault` has words for.
 fn each_line(
     path: &str,
@@ -194,15 +193,16 @@ fn each_line(
     rule: &str,
     fault: impl Fn(&str) -> Option<String>,
 ) -> Vec<Finding> {
-    let at = |(number, line)| {
+    let finding_at = |(number, line)| {
         let said = fault(line)?;
         let line = u32::try_from(number).unwrap_or(u32::MAX);
         Some(Finding::at(path, &said).line(line).item(rule))
     };
     // `lines` takes off the one carriage return of each Windows line end.
-    (1..).zip(text.lines()).filter_map(at).collect()
+    (1..).zip(text.lines()).filter_map(finding_at).collect()
 }
 
+/// The text of a regular UTF-8 file within the size limit; a symlink could leave the tree.
 fn read_text(root: &Path, path: &str) -> Option<String> {
     let file = root.join(path);
     let about = std::fs::symlink_metadata(&file).ok()?;
@@ -303,14 +303,15 @@ mod tests {
         }
     }
 
-    /// A placeholder, a name that only reads like a secret, a key under a test directory (the
-    /// fixture, not the leak) and an unreadable file hold no leak; nor do Rust source or templates.
+    /// Placeholders, lookalikes (a source `target`, credentials outside cargo), keys in test
+    /// directories (fixtures, not leaks), unreadable files, Rust and templates hold no leak.
     #[test]
     fn a_placeholder_a_lookalike_or_a_file_never_scanned_is_not_a_leak() {
         let unread = ".env.example .env.template .env.sample server.example.pem \
                       src/environment.rs src/keyboard.rs src/monkey.rs docs/credentials.json.md \
                       src/env tests/fixtures/server.pem crates/api/testdata/ca.pem \
-                      examples/demo.key benches/keys/id_rsa deploy/aws.toml";
+                      examples/demo.key benches/keys/id_rsa deploy/aws.toml src/target/mod.rs \
+                      src/target.rs crates/a/target/x.rs src/credentials.rs docs/cargo/credentials";
         let key = Some(format!("key = \"{}\"\n", aws_key()));
         let rust = (
             "src/deploy.rs",
@@ -347,32 +348,32 @@ mod tests {
         assert!(!message.contains(&aws_key()), "{found:?}");
     }
 
-    #[test]
-    fn a_file_reported_by_its_name_does_not_stop_the_scan_at_the_one_behind_it() {
-        let text = format!("key = \"{}\"\n", aws_key());
-        let found = scanned(&[".env", "deploy/aws.toml"], &text);
-        assert_eq!(
-            Finding::rendered(&found),
-            vec![
-                ".env: tracked, and the name marks it as secret-bearing: \
-                 `git rm --cached` it, rotate what it holds, and ignore the name",
-                "deploy/aws.toml:1: AWS access key id: a credential literal: \
-                 remove it and rotate the key",
-            ]
-        );
-    }
-
+    /// A key in a committed config file is reported at its line, and a file reported by its name
+    /// does not stop the scan at the one behind it.
     #[test]
     fn an_aws_key_in_a_committed_config_file_is_reported_at_its_line() {
-        let text = format!("region = \"eu-west-1\"\nkey = \"{}\"\n", aws_key());
-        let found = scanned(&["deploy/aws.toml"], &text);
-        assert_eq!(
-            Finding::rendered(&found),
-            vec![
-                "deploy/aws.toml:2: AWS access key id: a credential literal: \
-                 remove it and rotate the key"
-            ]
-        );
+        let key = format!("key = \"{}\"\n", aws_key());
+        let leak = |line: u32| {
+            format!(
+                "deploy/aws.toml:{line}: AWS access key id: a credential literal: remove it and rotate the key"
+            )
+        };
+        let named = ".env: tracked, and the name marks it as secret-bearing: `git rm --cached` it, \
+                     rotate what it holds, and ignore the name";
+        for (paths, text, said) in [
+            (
+                &[".env", "deploy/aws.toml"][..],
+                key.clone(),
+                vec![named.to_string(), leak(1)],
+            ),
+            (
+                &["deploy/aws.toml"],
+                format!("region = \"eu-west-1\"\n{key}"),
+                vec![leak(2)],
+            ),
+        ] {
+            assert_eq!(Finding::rendered(&scanned(paths, &text)), said, "{paths:?}");
+        }
     }
 
     #[test]
@@ -419,10 +420,22 @@ mod tests {
         }
     }
 
+    /// A prefix inside a longer identifier, a tail too short to tell from prose, and entropy alone
+    /// are each no credential.
     #[test]
     fn a_prefix_inside_a_longer_identifier_is_not_a_credential() {
-        assert_eq!(credential_in(&format!("S{}", aws_key())), None);
-        assert_eq!(credential_in(&format!("doughp_{}", "a".repeat(36))), None);
+        let inside = [
+            format!("S{}", aws_key()),
+            format!("doughp_{}", "a".repeat(36)),
+        ];
+        let (rsa, hex) = (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        );
+        let prose = ["AKIA123", "xoxb-bot", hex, rsa];
+        for text in inside.iter().map(String::as_str).chain(prose) {
+            assert_eq!(credential_in(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -436,18 +449,6 @@ mod tests {
         ];
         let found: Vec<_> = lines.iter().map(|line| credential_in(line)).collect();
         assert_eq!(found, [None, None, Some("GitHub app user token")]);
-    }
-
-    #[test]
-    fn a_short_tail_is_prose_rather_than_a_key() {
-        assert_eq!(credential_in("AKIA123"), None);
-        assert_eq!(credential_in("xoxb-bot"), None);
-    }
-
-    #[test]
-    fn entropy_alone_never_triggers() {
-        assert_eq!(credential_in("9f8e7d6c5b4a39281706f5e4d3c2b1a0"), None);
-        assert_eq!(credential_in("-----BEGIN RSA PRIVATE KEY-----"), None);
     }
 
     #[test]
@@ -499,18 +500,6 @@ mod tests {
             let said = Finding::rendered(&unread(&tracked_paths(paths), on_disk, held));
             assert_eq!(said, want, "{paths:?}");
         }
-    }
-
-    #[test]
-    fn a_source_path_that_merely_contains_target_is_not_build_output() {
-        let paths = tracked_paths(&["src/target/mod.rs", "src/target.rs", "crates/a/target/x.rs"]);
-        assert_eq!(faults(&paths, &|_| None), vec![]);
-    }
-
-    #[test]
-    fn a_cargo_file_named_credentials_elsewhere_is_left_alone() {
-        let paths = tracked_paths(&["src/credentials.rs", "docs/cargo/credentials"]);
-        assert_eq!(faults(&paths, &|_| None), vec![]);
     }
 
     #[test]
@@ -728,14 +717,10 @@ mod tests {
     fn a_declared_secret_too_short_to_tell_from_prose_is_refused() {
         let weak = "needs a `prefix` of at least 3 characters and a `tail` of at least 8, or it \
                     matches prose";
-        assert_eq!(
-            declared(&[secret("k", "ac", 12)]).err(),
-            Some(format!("the secret `k` {weak}"))
-        );
-        assert_eq!(
-            declared(&[secret("k", "acme", 7)]).err(),
-            Some(format!("the secret `k` {weak}"))
-        );
+        for (prefix, tail) in [("ac", 12), ("acme", 7)] {
+            let refused = declared(&[secret("k", prefix, tail)]).err();
+            assert_eq!(refused, Some(format!("the secret `k` {weak}")), "{prefix}");
+        }
         assert_eq!(
             declared(&[secret(" ", "acme", 8)]).err(),
             Some("the `secrets` entry `acme` gives no `name`".to_string())

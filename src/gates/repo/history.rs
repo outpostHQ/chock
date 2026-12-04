@@ -297,6 +297,8 @@ mod tests {
         )
     }
 
+    /// A tree outpost does not hold has no history to walk; one it holds walks, and stops first
+    /// where no repository counts the commits.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_outpost_does_not_hold_has_no_history_to_walk() {
@@ -308,6 +310,9 @@ mod tests {
                  scanner can walk"
             )
         );
+        crate::testdir::put(&root, &[(".outpost/config.toml", "")]);
+        let uncounted = "no repository here, so nothing says how many commits there are";
+        assert_eq!(check(&Ctx::at(&root)).err().as_deref(), Some(uncounted));
     }
 
     /// The walk counts the commits git holds, then reads outpost's scan of them: a scan that

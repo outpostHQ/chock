@@ -330,13 +330,7 @@ mod tests {
             }
         }
 
-        fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            cwd: &Path,
-            env: &[(&str, &str)],
-        ) -> Result<exec::Output, exec::ExecError> {
+        fn run(&self, program: &str, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> exec::Ran {
             let set = env.iter().fold(String::new(), |mut set, (key, value)| {
                 let _ = write!(set, "{key}={value} ");
                 set

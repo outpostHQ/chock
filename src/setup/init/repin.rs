@@ -56,7 +56,7 @@ mod tests {
 
     use super::*;
 
-    const OURS: &str = include_str!("../../tool-versions.env");
+    const OURS: &str = include_str!("../../../tool-versions.env");
 
     /// What `install_pins` makes of a pin file in `dir` that holds `held`.
     fn repinned(dir: &Path, held: &str) -> Pinned {

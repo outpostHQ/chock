@@ -52,11 +52,15 @@ impl Part {
 
 fn checked(ctx: &Ctx) -> Result<Outcome, String> {
     let prepared = asked(ctx).and_then(|asked| limited(ctx, &asked).map(|made| (asked, made)));
+    let run = runner(ctx);
+    prepared.and_then(|(asked, (_limit, args))| suite(ctx, &asked, &args, &run))
+}
+
+/// How the suite runs one cargo command under miri, on the nightly the project pins.
+fn runner(ctx: &Ctx) -> impl Fn(&[String], Duration) -> exec::Ran + Sync + '_ {
     let members = named_members(ctx);
     let nightly = crate::gates::cargo::toolchain::nightly(&ctx.root);
-    let run =
-        |argv: &[String], idle| interpret(ctx, &argued(argv, &nightly, members.as_ref()), idle);
-    prepared.and_then(|(asked, (_limit, args))| suite(ctx, &asked, &args, &run))
+    move |argv: &[String], idle| interpret(ctx, &argued(argv, &nightly, members.as_ref()), idle)
 }
 
 /// `argv` on the nightly the project pins, taking only the features of the members it named.
@@ -82,15 +86,15 @@ fn on(word: &str, nightly: &str) -> String {
 
 /// One cargo command under miri, stopped after its longest wait for progress: its output, or why
 /// it stopped.
-type Interpret<'a> =
-    dyn Fn(&[String], Duration) -> Result<exec::Output, exec::ExecError> + Sync + 'a;
+type Interpret<'a> = dyn Fn(&[String], Duration) -> exec::Ran + Sync + 'a;
 
 /// Runs one command under miri; opt-in, since interpreting costs tens of times a normal run.
-fn interpret(ctx: &Ctx, args: &[String], idle: Duration) -> Result<exec::Output, exec::ExecError> {
+fn interpret(ctx: &Ctx, args: &[String], idle: Duration) -> exec::Ran {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let flags = miriflags(&ctx.miri);
     let env = [("MIRIFLAGS", flags.as_str())];
-    exec::run_paced("cargo", &words, &ctx.root, &env, (moving, idle))
+    let pace: Option<exec::Pace> = Some((moving, idle));
+    exec::run_full("cargo", &words, &ctx.root, exec::ALL, &env, &mut (), pace)
 }
 
 /// The suite in groups, one interpreter each, as many at once as the lane's cores. nextest runs a
@@ -429,14 +433,19 @@ mod tests {
     use super::*;
     use crate::gates::testing::{FIXTURE, said};
 
+    /// The suite's runner starts cargo with the words it is given, beside miri's flags.
+    #[test]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn the_runner_starts_cargo_with_the_words_it_is_given() {
+        let ctx = Ctx::at(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let said = runner(&ctx)(&["--version".to_string()], Duration::from_secs(60)).unwrap();
+        assert!(said.stdout.starts_with("cargo "), "{}", said.stdout);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_target_reaches_the_interpreter_and_a_profile_is_refused() {
-        let mut ctx = Ctx::at(Path::new("/w"));
-        ctx.features = vec!["--all-features".to_string()];
-        ctx.build = ["--target", "x86_64-unknown-linux-gnu"]
-            .map(String::from)
-            .to_vec();
+        let mut ctx = Ctx::at(Path::new("/w")).building(&["--target", "x86_64-unknown-linux-gnu"]);
         assert_eq!(
             asked(&ctx).unwrap(),
             ["--all-features", "--target", "x86_64-unknown-linux-gnu"]
@@ -693,16 +702,24 @@ mod tests {
         assert_eq!(tail(asked, 2), ["-E", filter]);
     }
 
+    /// Groups that pass are the whole run, and a group miri cannot emulate ends the suite; in
+    /// both, one group holds both tests and nextest never starts.
     #[test]
     fn groups_that_pass_are_the_whole_run_and_nextest_never_starts() {
-        let (outcome, asked) = suite_with(
-            &said(0, LISTED, ""),
-            Some(&said(0, "", "")),
-            &said(1, "", ""),
-        );
-        assert!(outcome.unwrap().passed);
-        assert_eq!(verbs(&asked), ["list", "-p"], "one group for both tests");
-        assert_eq!(tail(&asked, 1), ["a", "b"]);
+        let refused = "can't call foreign function `posix_spawn`";
+        let stopped = said(1, "", &format!("error: unsupported operation: {refused}\n"));
+        for (group, ended) in [(said(0, "", ""), Ok(true)), (stopped, Err(true))] {
+            let (outcome, asked) = suite_with(&said(0, LISTED, ""), Some(&group), &said(1, "", ""));
+            let passed = outcome.map(|outcome| outcome.passed);
+            assert_eq!(
+                passed.map_err(|why| why.contains(refused)),
+                ended,
+                "{}",
+                group.stderr
+            );
+            assert_eq!(verbs(&asked), ["list", "-p"], "one group for both tests");
+            assert_eq!(tail(&asked, 1), ["a", "b"]);
+        }
     }
 
     #[test]
@@ -766,19 +783,6 @@ mod tests {
         );
         let passed = with_stopped(Outcome::passed(), &[]);
         assert!(passed.passed && passed.findings.is_empty());
-    }
-
-    #[test]
-    fn a_group_miri_cannot_emulate_ends_the_suite_and_nextest_never_starts() {
-        let refused = "error: unsupported operation: can't call foreign function `posix_spawn`\n";
-        let group = said(1, "", refused);
-        let (outcome, asked) = suite_with(&said(0, LISTED, ""), Some(&group), &said(0, "", ""));
-        let why = outcome.unwrap_err();
-        assert!(
-            why.contains("can't call foreign function `posix_spawn`"),
-            "{why}"
-        );
-        assert_eq!(verbs(&asked), ["list", "-p"]);
     }
 
     #[test]

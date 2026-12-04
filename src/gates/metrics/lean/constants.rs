@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use syn::visit::{self, Visit};
+use syn::visit::Visit;
 use syn::{Attribute, Expr, Item, Lit, StaticMutability, UnOp};
 
 use crate::gates::metrics::{duplication::gated_to_a_harness, prodlines};
+use crate::gates::rules::line_of;
 use crate::run::report::{Finding, Place};
 
 /// Fewest characters of a text that is worth a name of its own: a shorter one repeats by chance.
@@ -93,7 +94,9 @@ impl Constants {
         if let Ok(file) = prodlines::parse_rust(src)
             && !gated_to_a_harness(&file.attrs)
         {
-            Reader { shown, into: self }.visit_file(&file);
+            let mut reader = Reader { shown, into: self };
+            reader.items(&file.items);
+            reader.visit_file(&file);
         }
     }
 
@@ -177,10 +180,6 @@ fn again(all: &[&Declared]) -> Option<Finding> {
     Some(finding)
 }
 
-fn line_of(span: proc_macro2::Span) -> u32 {
-    u32::try_from(span.start().line).unwrap_or(u32::MAX)
-}
-
 /// Reads one file's production items into `Constants`.
 struct Reader<'a> {
     shown: &'a str,
@@ -216,28 +215,18 @@ impl Reader<'_> {
 }
 
 impl<'ast> Visit<'ast> for Reader<'_> {
-    fn visit_file(&mut self, node: &'ast syn::File) {
-        self.items(&node.items);
-        visit::visit_file(self, node);
-    }
-
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if gated_to_a_harness(&node.attrs) {
-            return;
-        }
-        if let Some((_, items)) = &node.content {
-            self.items(items);
-        }
-        visit::visit_item_mod(self, node);
-    }
-
     crate::gates::rules::visit_each!(
         [
-            visit_item_fn(ItemFn),
-            visit_item_impl(ItemImpl),
-            visit_impl_item_fn(ImplItemFn)
+            visit_item_mod(ItemMod) as own = node
+                .content
+                .as_ref()
+                .map_or(&[][..], |(_, items)| items.as_slice()),
+            visit_item_fn(ItemFn) as own = &[],
+            visit_item_impl(ItemImpl) as own = &[],
+            visit_impl_item_fn(ImplItemFn) as own = &[],
         ],
         |me, node, walk| if !gated_to_a_harness(&node.attrs) {
+            me.items(own);
             walk(me, node);
         }
     );
@@ -270,24 +259,22 @@ impl<'ast> Visit<'ast> for Reader<'_> {
 mod tests {
     use super::*;
 
-    /// Each candidate as `file:line item: message`, its places and its fix.
-    fn told(files: &[(&str, &str)]) -> Vec<String> {
+    /// What is told of these files, named `src/a.rs`, `src/b.rs` and `src/c.rs`: each candidate as
+    /// `file:line item: message`, its places and its fix, one to a line.
+    fn of(sources: &[&str]) -> String {
         let mut constants = Constants::default();
-        for (shown, src) in files {
+        for (shown, src) in ["src/a.rs", "src/b.rs", "src/c.rs"]
+            .into_iter()
+            .zip(sources)
+        {
             constants.add(shown, src);
         }
         let shown = |finding: &Finding| {
             let fix = finding.fix.as_deref().unwrap_or_default();
             format!("{}; {fix}", crate::gates::testing::candidate(finding))
         };
-        constants.candidates().iter().map(shown).collect()
-    }
-
-    /// What is told of these files, named `src/a.rs`, `src/b.rs` and `src/c.rs`.
-    fn of(sources: &[&str]) -> String {
-        let names = ["src/a.rs", "src/b.rs", "src/c.rs"];
-        let files: Vec<(&str, &str)> = names.into_iter().zip(sources.iter().copied()).collect();
-        told(&files).join("\n")
+        let told: Vec<String> = constants.candidates().iter().map(shown).collect();
+        told.join("\n")
     }
 
     #[test]

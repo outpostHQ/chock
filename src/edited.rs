@@ -215,7 +215,7 @@ pub fn rules_for(root: Option<&std::path::Path>, path: &str) -> Rules {
         .unwrap_or_default();
     Rules {
         forbidden: crate::gates::text::phrases::applying(&listed, &shown),
-        seams: crate::gates::rules::seams::applying(&seams, &shown),
+        seams: crate::gates::text::phrases::applying(&seams, &shown),
         baseline: crate::project::document::read::<crate::run::baseline::Baseline>(root)
             .ok()
             .flatten(),
@@ -778,11 +778,10 @@ mod tests {
     /// The editor hears about a refused phrase in any language chock reads, not only in Rust.
     #[test]
     fn a_forbidden_phrase_is_reported_as_the_file_is_written() {
-        let listed = [crate::project::config::Forbidden {
-            text: "legacy shim".to_string(),
-            why: "delete it or name what it does".to_string(),
-            ..crate::project::config::Forbidden::default()
-        }];
+        let listed = [crate::project::config::Forbidden::of(
+            "legacy shim",
+            "delete it or name what it does",
+        )];
         for (path, src) in [
             ("src/lib.rs", "// a Legacy Shim\n"),
             ("Cargo.toml", "# a Legacy Shim\n"),
@@ -810,10 +809,8 @@ mod tests {
         assert_eq!(phrases(None, "src/lib.rs"), Vec::new());
         assert_eq!(phrases(Some(&dir), &under(&dir, "src/lib.rs")), Vec::new());
         let listed = vec![crate::project::config::Forbidden {
-            text: "§".to_string(),
-            why: "cite the file".to_string(),
             except: vec!["plans/**".to_string()],
-            ..crate::project::config::Forbidden::default()
+            ..crate::project::config::Forbidden::of("§", "cite the file")
         }];
         configured(&dir, &["phrases"], |config| {
             config.forbidden = Some(listed.clone());

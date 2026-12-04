@@ -3,8 +3,14 @@
 mod args;
 mod around;
 mod edited;
+pub mod evidence;
+pub mod github;
 mod keys;
+pub mod lock;
+pub mod since;
+pub mod sweep;
 mod tree;
+mod usage;
 pub use args::{Command, parse};
 
 use std::path::PathBuf;
@@ -143,7 +149,7 @@ fn emit_to(out: &mut impl std::io::Write, text: &str) {
 /// The problem, then the lines of the command it came from; all of the usage when none was given.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
 fn usage(problem: &str, command: Option<&str>) -> ExitCode {
-    let more = crate::usage::after_problem(command);
+    let more = usage::after_problem(command);
     eprintln!("chock: {problem}\n\n{more}");
     ExitCode::from(2)
 }
@@ -203,8 +209,8 @@ fn context(host: Host) -> Result<(Ctx, Option<Config>), String> {
 
 /// The run lock, then the context. A run writes back the baseline it read, so it reads it under
 /// the lock: a `chock baseline` that ends while this run waits is then in the file it reads.
-fn locked_context(host: Host) -> Result<(crate::run::lock::Held, Ctx, Option<Config>), String> {
-    let held = crate::run::lock::take(&root()?)?;
+fn locked_context(host: Host) -> Result<(lock::Held, Ctx, Option<Config>), String> {
+    let held = lock::take(&root()?)?;
     let (ctx, config) = context(host)?;
     Ok((held, ctx, config))
 }
@@ -466,7 +472,7 @@ fn run_gates_code(names: &[&str], tier: Tier, how: How<'_>) -> u8 {
     let ctx = around::one_suite(ctx, &chosen, config.as_ref());
     let ctx = around::reached_at_push(ctx, tier, &chosen);
     // Read before this run's record replaces it.
-    let before = run::since::before(&ctx.root);
+    let before = since::before(&ctx.root);
     let result = run::run_all(&chosen, &ctx, VERSION, &|done| {
         eprintln!("{}", done.progress());
     });
@@ -477,10 +483,10 @@ fn run_gates_code(names: &[&str], tier: Tier, how: How<'_>) -> u8 {
     {
         eprintln!("{line}");
     }
-    run::github::tell(&result, &ctx.root);
+    github::tell(&result, &ctx.root);
     around::settled(&ctx, &result, how.asker, config.as_ref());
     let code = result.verdict().code();
-    crate::run::evidence::record(&ctx.root, &invocation(names), code);
+    evidence::record(&ctx.root, &invocation(names), code);
     code
 }
 
@@ -498,7 +504,7 @@ fn clear_cache() -> ExitCode {
 /// The count of kept verdicts removed, with the run lock held.
 fn cleared() -> Result<usize, String> {
     let root = root()?;
-    let _held = crate::run::lock::take(&root)?;
+    let _held = lock::take(&root)?;
     crate::run::verdicts::clear(&root).map_err(|e| format!("cannot remove the kept verdicts: {e}"))
 }
 
@@ -637,7 +643,7 @@ fn all_on(config: Option<&Config>) -> Result<Vec<&'static run::Gate>, String> {
 
 fn unknown_gate(name: &str) -> String {
     let known = gates::names();
-    let guess = crate::usage::guess(name, &known, "");
+    let guess = usage::guess(name, &known, "");
     format!("no gate named `{name}` (`chock gates` lists every gate){guess}")
 }
 
@@ -657,12 +663,12 @@ fn skip_unknown(config: &Config) -> Result<(), String> {
     let (removed, stale) = by_age(config.unknown(&known));
     if let Some(typo) = stale
         .iter()
-        .find(|name| crate::usage::closest(name, &known).is_some())
+        .find(|name| usage::closest(name, &known).is_some())
     {
         return Err(format!(
             "{} names what is no gate: {typo}{}",
             project::config::FILE,
-            crate::usage::guess(typo, &known, "")
+            usage::guess(typo, &known, "")
         ));
     }
     for note in [retired(&removed), skipped(&stale)].into_iter().flatten() {
@@ -1010,7 +1016,7 @@ mod tests {
             "moved", "init",
         ] {
             assert!(
-                crate::usage::USAGE.contains(&format!("chock {name}")),
+                usage::USAGE.contains(&format!("chock {name}")),
                 "{name} missing from usage"
             );
         }

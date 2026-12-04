@@ -8,15 +8,15 @@ use crate::run::{self, Ctx};
 
 /// Each gate whose verdict changed since the last run, with the files modified since then.
 #[expect(clippy::print_stderr, reason = "the CLI tells the user on stderr")]
-pub(super) fn told_after(before: &run::since::Last, result: &Run, ctx: &Ctx) {
+pub(super) fn told_after(before: &super::since::Last, result: &Run, ctx: &Ctx) {
     let modified = |at| {
         crate::project::listed_once(&ctx.listing, &ctx.root).map(|tree| tree.modified_since(at))
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let moved = run::since::chock_moved(before.chock.as_deref(), &result.chock);
-    for line in run::since::told(&before.gates, &result.gates, &modified, now) {
+    let moved = super::since::chock_moved(before.chock.as_deref(), &result.chock);
+    for line in super::since::told(&before.gates, &result.gates, &modified, now) {
         eprintln!("{line}{moved}");
     }
 }

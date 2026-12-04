@@ -51,13 +51,24 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
         .filter(|(shown, _)| targets.compiles(shown))
         .map(|(shown, path)| scanned(&shown, &path, &code))
         .collect::<Result<Vec<_>, String>>()?;
-    let mut found: Vec<Finding> = scans.iter().flat_map(per_test::in_file).collect();
-    found.extend(assertionless(&scans));
-    found.extend(early_returns(&scans));
+    let mut found = per_file(&scans);
     found.extend(ambiguous_names(&scans));
     found.extend(shell_harnesses(ctx)?);
     Finding::sort_by_place(&mut found);
     Ok(Inspection::debt(found))
+}
+
+/// What the rules that judge one file at a time find in each of `scans`. A test may assert through
+/// a helper in any of them.
+fn per_file(scans: &[FileScan]) -> Vec<Finding> {
+    let helpers = asserting_helpers(scans);
+    let in_file = |scan: &FileScan| {
+        let checks = assertionless(scan, &helpers).into_iter();
+        checks
+            .chain(early_returns(scan, &helpers))
+            .chain(per_test::in_file(scan))
+    };
+    scans.iter().flat_map(in_file).collect()
 }
 
 /// The scan of one file the crate compiles, `shown` from the root, read from `path`.
@@ -82,45 +93,36 @@ fn waived(t: &TestItem, rule: &str) -> bool {
 
 /// Each test that holds nothing that can fail it, in its own body or in a helper it calls. A test
 /// with generated arguments, `x in strategy`, claims that its body panics for no input.
-fn assertionless(scans: &[FileScan]) -> Vec<Finding> {
-    let helpers = asserting_helpers(scans);
-    let mut found = Vec::new();
-    for scan in scans {
-        let generated =
-            |t: &TestItem| (t.attrs.end..t.body.start).any(|i| scan.lexed.ident(i) == "in");
-        let checks = |t: &TestItem| has_an_assertion(&scan.lexed, &t.body, &helpers);
-        let asserts =
-            |t: &TestItem| generated(t) || per_test::expects_a_panic(scan, t) || checks(t);
-        let silent = |t: &&TestItem| !waived(t, NO_ASSERTION) && !asserts(t);
-        found.extend(scan.tests.iter().filter(silent).map(|t| {
-            let detail = format!("`{}` asserts nothing", t.name);
-            finding(&scan.file, t.line, NO_ASSERTION, &detail)
-        }));
-    }
-    found
+fn assertionless(scan: &FileScan, helpers: &BTreeSet<&str>) -> Vec<Finding> {
+    let generated = |t: &TestItem| (t.attrs.end..t.body.start).any(|i| scan.lexed.ident(i) == "in");
+    let checks = |t: &TestItem| has_an_assertion(&scan.lexed, &t.body, helpers);
+    let asserts = |t: &TestItem| generated(t) || per_test::expects_a_panic(scan, t) || checks(t);
+    let silent = |t: &&TestItem| !waived(t, NO_ASSERTION) && !asserts(t);
+    let said = |t: &TestItem| {
+        let detail = format!("`{}` asserts nothing", t.name);
+        finding(&scan.file, t.line, NO_ASSERTION, &detail)
+    };
+    scan.tests.iter().filter(silent).map(said).collect()
 }
 
 /// Each test that returns before it can fail, with a check after the return that then never runs.
 /// A `return` inside a closure, a nested function or an `async` block leaves only that block.
-fn early_returns(scans: &[FileScan]) -> Vec<Finding> {
-    let helpers = asserting_helpers(scans);
+fn early_returns(scan: &FileScan, helpers: &BTreeSet<&str>) -> Vec<Finding> {
+    let lexed = &scan.lexed;
+    let functions: Vec<Range<usize>> = lexed.functions().into_iter().map(|it| it.1).collect();
     let mut found = Vec::new();
-    for scan in scans {
-        let lexed = &scan.lexed;
-        let functions: Vec<Range<usize>> = lexed.functions().into_iter().map(|it| it.1).collect();
-        for test in scan.tests.iter().filter(|test| !waived(test, EARLY_RETURN)) {
-            let Some(quit) = quitting_return(lexed, &test.body, &functions) else {
-                continue;
-            };
-            if checked_only_after(lexed, &test.body, quit, &helpers) {
-                let detail = format!(
-                    "`{}` returns on line {} before it asserts anything, so it passes without a \
-                     check: fail instead, or drop the return and mark the test `#[ignore = \"why\"]`",
-                    test.name,
-                    lexed.line.get(quit).copied().unwrap_or_default()
-                );
-                found.push(finding(&scan.file, test.line, EARLY_RETURN, &detail));
-            }
+    for test in scan.tests.iter().filter(|test| !waived(test, EARLY_RETURN)) {
+        let Some(quit) = quitting_return(lexed, &test.body, &functions) else {
+            continue;
+        };
+        if checked_only_after(lexed, &test.body, quit, helpers) {
+            let detail = format!(
+                "`{}` returns on line {} before it asserts anything, so it passes without a \
+                 check: fail instead, or drop the return and mark the test `#[ignore = \"why\"]`",
+                test.name,
+                lexed.line.get(quit).copied().unwrap_or_default()
+            );
+            found.push(finding(&scan.file, test.line, EARLY_RETURN, &detail));
         }
     }
     found
@@ -379,15 +381,14 @@ mod tests {
     fn found_in(files: &[(&str, &str)]) -> Vec<String> {
         let scan = |(file, src): &(&str, &str)| scan::scan_source(file, src);
         let scans: Vec<FileScan> = files.iter().map(scan).collect();
-        let mut all = assertionless(&scans);
-        all.extend(scans.iter().flat_map(per_test::in_file));
-        Finding::rendered(&all)
+        Finding::rendered(&per_file(&scans))
     }
 
     /// What the `early-return` rule finds in one file.
     fn early(src: &str) -> Vec<String> {
         let scans = [scan::scan_source("src/thing.rs", src)];
-        Finding::rendered(&early_returns(&scans))
+        let [scan] = &scans;
+        Finding::rendered(&early_returns(scan, &asserting_helpers(&scans)))
     }
 
     #[test]
@@ -459,14 +460,20 @@ mod tests {
         assert_eq!(found(case), [expected]);
     }
 
+    /// Each shape that can fail a test is an assertion, and an assertion the code under test can
+    /// change is no tautology: no body here breaks a rule.
     #[test]
-    fn every_shape_that_can_fail_a_test_is_an_assertion() {
-        let bodies = "assert!(seen); assert_eq!(a, b); prop_assert!(seen); panic!(\"no\"); \
+    fn every_shape_that_can_fail_a_test_is_an_assertion_and_none_that_can_change_is_a_tautology() {
+        let fails = "assert!(seen); assert_eq!(a, b); prop_assert!(seen); panic!(\"no\"); \
             unreachable!(); todo!(); unimplemented!(); verify!(seen); read().unwrap(); \
             read().unwrap_err(); read().expect(\"a file\"); command().debug_assert(); \
             started.assert(); require_some_interleaving(&S, \"x\", f); verify(seen); \
             must_fail(seen);";
-        for body in bodies.split_inclusive(';') {
+        let changes = "assert_ne!(default_seed(), default_seed());|assert_eq!(v![1], v![1]);|\
+            assert_eq!(key(&m(\"a\")), key(&m(\"b\")));|assert_eq!(a, b);|assert_eq!(a, );|\
+            assert!(truth);|assert_eq!(true);|assert!(a, a);|check!(true); assert!(seen);|\
+            let assert_eq = !(a, a); assert!(seen);|debug_assert_eq!(a, a);";
+        for body in fails.split_inclusive(';').chain(changes.split('|')) {
             assert_eq!(broken("#[test]", body), [""; 0], "{body}");
         }
     }
@@ -481,8 +488,15 @@ mod tests {
             found_in(&[("tests/it.rs", &format!("{says}{test}"))]),
             [""; 0]
         );
-        let apart = [("tests/it.rs", test), ("tests/common/mod.rs", says)];
-        assert_eq!(found_in(&apart), [""; 0]);
+        asserts_apart(says, test);
+    }
+
+    /// Checks that a test in `tests/it.rs` asserts through `helper` in `tests/common/mod.rs`,
+    /// whichever file comes first.
+    fn asserts_apart(helper: &str, test: &str) {
+        let (common, it) = (("tests/common/mod.rs", helper), ("tests/it.rs", test));
+        assert_eq!(found_in(&[common, it]), [""; 0]);
+        assert_eq!(found_in(&[it, common]), [""; 0]);
     }
 
     /// A helper asserts for the test that calls it or hands it whole to a runner; `f::<T>(x)` and
@@ -528,9 +542,7 @@ mod tests {
     fn a_helper_that_calls_a_helper_that_asserts_is_followed_to_the_end() {
         let chain = "pub fn outer() { inner() }\npub fn inner() { middle() }\npub fn middle() { unreachable!(\"no\") }\n";
         let test = "#[test]\nfn reads_a_file() { outer(); }\n";
-        let apart = [("tests/common/mod.rs", chain), ("tests/it.rs", test)];
-        assert_eq!(found_in(&apart), [""; 0]);
-        assert_eq!(found_in(&[apart[1], apart[0]]), [""; 0]);
+        asserts_apart(chain, test);
     }
 
     #[test]
@@ -584,17 +596,6 @@ mod tests {
             shape("assert!(seen); assert_eq!(a, a);"),
             "`assert_eq!(a, a)`"
         );
-    }
-
-    #[test]
-    fn an_assertion_the_code_under_test_can_change_is_not_a_tautology() {
-        let bodies = "assert_ne!(default_seed(), default_seed());|assert_eq!(v![1], v![1]);|\
-            assert_eq!(key(&m(\"a\")), key(&m(\"b\")));|assert_eq!(a, b);|assert_eq!(a, );|\
-            assert!(truth);|assert_eq!(true);|assert!(a, a);|check!(true); assert!(seen);|\
-            let assert_eq = !(a, a); assert!(seen);|debug_assert_eq!(a, a);";
-        for body in bodies.split('|') {
-            assert_eq!(broken("#[test]", body), [""; 0], "{body}");
-        }
     }
 
     #[test]
@@ -809,7 +810,7 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_is_judged_file_by_file_then_across_files_then_its_harnesses() {
         let piped = "#!/bin/bash\ncargo test | tail -5\n";
-        let ctx = crate::testdir::Held::tree(
+        let found = debt_in(
             "testlint-inspect",
             &[
                 ("Cargo.toml", ""),
@@ -851,37 +852,39 @@ mod tests {
             "tests/it.rs:3: tautological-assertion: `it_works` contains `assert!(true)`"
                 .to_string(),
         ];
-        assert_eq!(crate::gates::testing::debt(inspect(&ctx)), expected);
+        assert_eq!(found, expected);
+    }
+
+    /// The debt the gate finds in a tree of `files`, each finding rendered.
+    fn debt_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+        Finding::rendered(&crate::gates::testing::inspected(name, inspect, files).debt)
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_helper_in_a_file_only_tests_build_asserts_for_the_tests_that_call_it() {
-        let ctx = crate::testdir::Held::tree(
-            "testlint-gated-helper",
-            &[
-                ("Cargo.toml", ""),
-                (
-                    "src/lib.rs",
-                    "#[cfg(all(test, feature = \"test\"))]\nmod contract;\nmod own;\n\
-                     #[cfg(test)]\nmod tests;\n",
-                ),
-                (
-                    "src/contract/mod.rs",
-                    "pub fn paints_in(seen: bool) {\n    assert!(seen);\n}\n",
-                ),
-                (
-                    "src/own.rs",
-                    "#![cfg(test)]\npub fn says(seen: bool) {\n    assert!(seen);\n}\n",
-                ),
-                (
-                    "src/tests.rs",
-                    "#[test]\nfn the_title_is_large() { crate::contract::paints_in(large()); }\n\
-                     #[test]\nfn the_lead_is_muted() { crate::own::says(muted()); }\n",
-                ),
-            ],
-        );
-        assert_eq!(Finding::rendered(&inspect(&ctx).unwrap().debt), [""; 0]);
+        let files = [
+            ("Cargo.toml", ""),
+            (
+                "src/lib.rs",
+                "#[cfg(all(test, feature = \"test\"))]\nmod contract;\nmod own;\n\
+                 #[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "src/contract/mod.rs",
+                "pub fn paints_in(seen: bool) {\n    assert!(seen);\n}\n",
+            ),
+            (
+                "src/own.rs",
+                "#![cfg(test)]\npub fn says(seen: bool) {\n    assert!(seen);\n}\n",
+            ),
+            (
+                "src/tests.rs",
+                "#[test]\nfn the_title_is_large() { crate::contract::paints_in(large()); }\n\
+                 #[test]\nfn the_lead_is_muted() { crate::own::says(muted()); }\n",
+            ),
+        ];
+        assert_eq!(debt_in("testlint-gated-helper", &files), [""; 0]);
     }
 
     #[test]

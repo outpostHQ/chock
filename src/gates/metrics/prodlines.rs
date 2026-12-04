@@ -67,6 +67,16 @@ pub(crate) fn parse_rust(src: &str) -> Result<syn::File, String> {
     syn::parse_file(src).map_err(|e| format!("line {}: {e}", e.span().start().line))
 }
 
+/// What a visitor gathers from one parsed file, in the order it meets each.
+#[derive(Debug)]
+pub(crate) struct Gathered<T>(pub(crate) Vec<T>);
+
+/// `visitor` after it has walked the whole of `file`.
+pub(crate) fn visited<V: for<'ast> Visit<'ast>>(file: &syn::File, mut visitor: V) -> V {
+    visitor.visit_file(file);
+    visitor
+}
+
 /// Each production file with its line count.
 pub type Counted = Vec<(PathBuf, usize)>;
 
@@ -88,13 +98,14 @@ pub fn parsed(ctx: &crate::run::Ctx) -> Result<(Counted, Vec<String>), String> {
     let mut counted: Vec<(PathBuf, usize, Vec<PathBuf>)> = Vec::new();
     let mut unread = Vec::new();
     for path in paths {
-        let shown = project::relative(root, &path);
-        let src = fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
-        let (lines, mods) = match scan(&src) {
-            Ok(found) => found,
-            Err(_) if !compiled_whole(root, &shown, &crates) => continue,
+        let (shown, src) = read_shown(root, &path)?;
+        let included = || project::only_included(root, &shown);
+        let (lines, mods) = match crate::gates::cargo::parsed(scan(&src), &shown, &crates, included)
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
             Err(why) => {
-                unread.push(format!("{shown}: {why}"));
+                unread.push(why);
                 continue;
             }
         };
@@ -131,32 +142,36 @@ pub fn split(src: &str) -> Result<(String, String), String> {
 /// The line spans only tests compile: each `#[cfg(test)]` module, or the whole file when the file
 /// itself is gated.
 pub(crate) fn test_spans(src: &str) -> Result<Vec<(usize, usize)>, String> {
-    let spans = test_mods(src)?.map(|found| found.iter().map(|m| (m.from, m.to)).collect());
+    let spans = test_mods(src)?.map(|found| spans(&found));
     Ok(spans.unwrap_or_else(|| vec![(1, src.split('\n').count())]))
 }
 
 /// The `#[cfg(test)]` modules of `src`, or `None` where the file itself is gated test-only.
 fn test_mods(src: &str) -> Result<Option<Vec<TestMod>>, String> {
-    let file = parse_rust(src)?;
-    if file.attrs.iter().any(is_test_gate) {
-        return Ok(None);
-    }
-    let mut mods = Mods::default();
-    mods.visit_file(&file);
-    Ok(Some(mods.found))
+    let (found, gated) = test_modules(&parse_rust(src)?);
+    Ok((!gated).then_some(found))
+}
+
+/// The `#[cfg(test)]` modules of a parsed file, and whether its own `#![cfg(test)]` gates it whole.
+fn test_modules(file: &syn::File) -> (Vec<TestMod>, bool) {
+    let Gathered(found) = visited(file, Gathered::<TestMod>(Vec::new()));
+    (found, file.attrs.iter().any(is_test_gate))
+}
+
+/// The first and last line of each test module.
+fn spans(found: &[TestMod]) -> Vec<(usize, usize)> {
+    found.iter().map(|m| (m.from, m.to)).collect()
 }
 
 /// The production line count and the test modules, from one parse. Lines are `split('\n')`, so a
 /// trailing newline adds one.
 fn scan(src: &str) -> Result<(usize, Vec<TestMod>), String> {
-    let file = parse_rust(src)?;
-    let mut mods = Mods::default();
-    mods.visit_file(&file);
-    if file.attrs.iter().any(is_test_gate) {
-        return Ok((0, mods.found));
+    let (found, gated) = test_modules(&parse_rust(src)?);
+    if gated {
+        return Ok((0, found));
     }
-    let covered = merged(mods.found.iter().map(|m| (m.from, m.to)).collect());
-    Ok((src.split('\n').count().saturating_sub(covered), mods.found))
+    let covered = merged(spans(&found));
+    Ok((src.split('\n').count().saturating_sub(covered), found))
 }
 
 /// A `#[cfg(test)]` module: the lines it occupies, and, when it is a `mod x;`, the file it names
@@ -169,18 +184,13 @@ struct TestMod {
     redirect: Option<String>,
 }
 
-#[derive(Debug, Default)]
-struct Mods {
-    found: Vec<TestMod>,
-}
-
-impl<'ast> Visit<'ast> for Mods {
+impl<'ast> Visit<'ast> for Gathered<TestMod> {
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
         if !node.attrs.iter().any(is_test_gate) {
             syn::visit::visit_item_mod(self, node);
             return;
         }
-        self.found.push(TestMod {
+        self.0.push(TestMod {
             from: first_line(node),
             to: node.span().end().line,
             declares: node.semi.is_some().then(|| node.ident.to_string()),
@@ -207,15 +217,17 @@ pub fn is_test_gated(attrs: &[Attribute]) -> bool {
     attrs.iter().any(is_test_gate)
 }
 
-/// Walks into a module unless `gated` holds for its attributes, as it does for a test module's.
-pub(crate) fn visit_mod_unless<'ast, V: Visit<'ast> + ?Sized>(
-    visitor: &mut V,
-    node: &'ast ItemMod,
-    gated: &dyn Fn(&[Attribute]) -> bool,
-) {
-    if !gated(&node.attrs) {
-        syn::visit::visit_item_mod(visitor, node);
-    }
+/// Drops each inline module that `gated` holds for, such as a test module, at any depth.
+pub(crate) fn drop_gated(items: &mut Vec<syn::Item>, gated: &dyn Fn(&ItemMod) -> bool) {
+    items.retain_mut(|item| {
+        let syn::Item::Mod(module) = item else {
+            return true;
+        };
+        if let Some((_, inner)) = &mut module.content {
+            drop_gated(inner, gated);
+        }
+        !gated(module)
+    });
 }
 
 /// Whether a `cfg` turns its item on for tests: `#[cfg(test)]`, or `test` inside any `all`/`any`.
@@ -345,36 +357,28 @@ pub fn for_each_source<T>(
     let (paths, crates) = walked(ctx, Kept::Production)?;
     let mut out = Vec::new();
     for path in &paths {
-        let shown = project::relative(root, path);
-        let src = std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
-        match of(&src) {
-            Ok(found) => out.push((shown, found)),
-            Err(why) if compiled_whole(root, &shown, &crates) => {
-                return Err(format!("{shown}: {why}"));
-            }
-            Err(_) => {}
+        let (shown, src) = read_shown(root, path)?;
+        let included = || project::only_included(root, &shown);
+        if let Some(found) = crate::gates::cargo::parsed(of(&src), &shown, &crates, included)? {
+            out.push((shown, found));
         }
     }
     Ok(out)
+}
+
+/// A file's path as shown from `root`, and its text.
+/// # Errors
+/// `shown: reason` when the file cannot be read.
+pub(crate) fn read_shown(root: &Path, path: &Path) -> Result<(String, String), String> {
+    let shown = project::relative(root, path);
+    let text = fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
+    Ok((shown, text))
 }
 
 /// Whether a crate compiles `shown` as a file of its own, so that a parse error in it stops a gate;
 /// a file no crate holds, or one only an `include!` pulls in, is passed over.
 pub(crate) fn compiled_whole(root: &Path, shown: &str, crates: &[String]) -> bool {
     project::is_crate_code(shown, crates) && !project::only_included(root, shown)
-}
-
-/// Like [`for_each_source`], but leaves out each file that [`TestCode`] calls test code as a whole.
-/// # Errors
-/// As [`for_each_source`] and [`TestCode::of`].
-pub fn for_each_shipped<T>(
-    ctx: &crate::run::Ctx,
-    of: &dyn Fn(&str) -> Result<T, String>,
-) -> Result<Vec<(String, T)>, String> {
-    let code = TestCode::of(ctx)?;
-    let mut read = for_each_source(ctx, of)?;
-    read.retain(|(shown, _)| !code.whole(shown));
-    Ok(read)
 }
 
 /// Where a tree's test code is: a whole file by its path, a parent's `#[cfg(test)] mod x;` or its
@@ -407,15 +411,13 @@ impl TestCode {
             else {
                 continue;
             };
-            let mut mods = Mods::default();
-            mods.visit_file(&file);
-            code.gated.extend(gated_paths(&path, &mods.found));
-            if file.attrs.iter().any(is_test_gate) {
+            let (found, gated) = test_modules(&file);
+            code.gated.extend(gated_paths(&path, &found));
+            if gated {
                 code.gated.extend(module_dir(&path));
                 code.gated.push(path);
             }
-            code.spans
-                .insert(shown, mods.found.iter().map(|m| (m.from, m.to)).collect());
+            code.spans.insert(shown, spans(&found));
         }
         Ok(code)
     }
@@ -446,13 +448,17 @@ where
     I: IntoIterator<Item = (K, u64)>,
     K: std::fmt::Display,
 {
-    let mut series = Series::new();
-    for (shown, found) in read {
-        for (key, count) in found {
-            series.set(&format!("{shown}#{key}"), count);
-        }
-    }
-    series
+    Series(flat(read).map(|(key, count, _)| (key, count)).collect())
+}
+
+/// Each item a file's row holds, under the key `file#item`, with its value and the file.
+fn flat<K: std::fmt::Display, V>(
+    read: Vec<(String, impl IntoIterator<Item = (K, V)>)>,
+) -> impl Iterator<Item = (String, V, String)> {
+    read.into_iter().flat_map(|(shown, found)| {
+        let named = move |(item, value): (K, V)| (format!("{shown}#{item}"), value, shown.clone());
+        found.into_iter().map(named)
+    })
 }
 
 /// Like [`keyed`], but keeps where a hit was made: the first under a key stands for its `line`;
@@ -467,26 +473,26 @@ where
     use crate::run::Details;
     let mut series = Series::new();
     let mut details = Details::new();
-    for (shown, hits) in read {
-        for (sub, line) in hits {
-            let key = format!("{shown}#{sub}");
-            series.add_one(&key);
-            hit(details.entry(key).or_default(), role, &shown, line);
-        }
+    for (key, line, shown) in flat(read) {
+        series.add_one(&key);
+        hit(details.entry(key).or_default(), role, &shown, line);
     }
     (series, details)
 }
 
 /// What a gate of hits measures: each hit that `hits` finds in shipped code, counted under its
-/// file and kind, as [`tallied`] keeps it.
+/// file and kind, as [`tallied`] keeps it; a file of test code as a whole ships nothing.
 /// # Errors
-/// When a file cannot be read or parsed.
+/// When the tree cannot be walked, or a file cannot be read or parsed.
 pub(crate) fn shipped_hits(
     ctx: &crate::run::Ctx,
     hits: &dyn Fn(&str) -> super::Hits,
     role: &str,
 ) -> Result<crate::run::Measurement, String> {
-    let (series, details) = tallied(for_each_shipped(ctx, hits)?, role);
+    let mut read = for_each_source(ctx, hits)?;
+    let code = TestCode::of(ctx)?;
+    read.retain(|(shown, _)| !code.whole(shown));
+    let (series, details) = tallied(read, role);
     Ok(crate::run::Measurement::detailed(series, details))
 }
 

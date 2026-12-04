@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::run::report::{Finding, GateReport, Run, Verdict, plural};
+use crate::run::report::{Finding, GateReport, Verdict, plural};
 use crate::setup::downloads::Download;
 use crate::setup::pins::{Pin, pinned};
 use crate::setup::version;
@@ -876,16 +876,15 @@ fn unmeasured(rows: &[Row]) -> Option<String> {
 #[must_use]
 pub fn render_json(rows: &[Row], chock_version: &str) -> String {
     let rerun = "chock doctor";
-    let mut report = unmeasured(rows).map_or_else(
+    let report = unmeasured(rows).map_or_else(
         || GateReport::new("doctor", verdict(rows), rerun),
         |why| GateReport::cannot_run("doctor", rerun, &why),
     );
     // Every row, not only the failures: what is installed is the answer `doctor` is asked for.
-    report.findings = rows
-        .iter()
-        .map(|row| Finding::at(crate::project::PIN_FILE, &describe(&row.status)).item(&row.command))
-        .collect();
-    Run::new(chock_version, vec![report]).render_json()
+    let shown = rows.iter().map(|row| {
+        Finding::at(crate::project::PIN_FILE, &describe(&row.status)).item(&row.command)
+    });
+    report.run_json(shown, chock_version)
 }
 
 #[cfg(test)]

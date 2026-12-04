@@ -89,21 +89,25 @@ mod tests {
     use crate::gates::outpost::{checked_from, checked_with};
     use crate::run::baseline::{Keys, Series};
 
+    /// A measure at zero holds a row like any other, and a row after a withheld one still counts.
     #[test]
-    fn a_measure_at_zero_holds_a_row_like_any_other() {
+    fn a_measure_at_zero_or_after_a_withheld_row_holds_a_row_like_any_other() {
         let check = checked_with(
             r#"{"measure": "dead_items", "verdict": "passed", "measured": 0},
+              {"measure": "commit_message_faults", "verdict": "cannot_run",
+               "cannot_run_reason": "no remote named `origin`"},
               {"measure": "sparse", "verdict": "passed", "measured": 122}"#,
         );
         let (series, withheld) = counted(&check).unwrap();
         assert_eq!(series.get("dead_items"), Some(0));
         assert_eq!(series.get("sparse"), Some(122));
-        assert_eq!(withheld, Vec::new());
+        let why = "outpost could not measure `commit_message_faults`: no remote named `origin`";
+        assert_eq!(withheld, [("commit_message_faults", why.to_string())]);
         assert_eq!(
-            judged(series.clone(), &withheld, Some(&Series::new())),
+            judged(series.clone(), &[], Some(&Series::new())),
             Ok(series.clone())
         );
-        assert_eq!(judged(series.clone(), &withheld, None), Ok(series));
+        assert_eq!(judged(series.clone(), &[], None), Ok(series));
     }
 
     /// The census `WITHHELD` reads, judged against the record `held`.
@@ -168,25 +172,6 @@ mod tests {
         let check = checked_with(r#"{"measure": "sparse", "verdict": "passed", "measured": 9}"#);
         assert!(ctx.checked.set(Ok(check)).is_ok());
         assert_eq!(super::measure(&ctx).unwrap().get("sparse"), Some(9));
-    }
-
-    #[test]
-    fn rows_after_a_withheld_row_are_still_counted() {
-        let check = checked_with(
-            r#"{"measure": "commit_message_faults", "verdict": "cannot_run",
-               "cannot_run_reason": "no remote named `origin`"},
-              {"measure": "sparse", "verdict": "passed", "measured": 9}"#,
-        );
-        let (ran, withheld) = counted(&check).unwrap();
-        assert_eq!(ran.get("sparse"), Some(9));
-        assert_eq!(
-            withheld,
-            [(
-                "commit_message_faults",
-                "outpost could not measure `commit_message_faults`: no remote named `origin`"
-                    .to_string()
-            )]
-        );
     }
 
     #[test]

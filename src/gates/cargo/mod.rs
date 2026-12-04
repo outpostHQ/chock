@@ -13,7 +13,7 @@ use crate::project::workspace::{Metadata, Package};
 
 /// What a parse of `path` found, or `None` where a file that does not parse is no fault of the
 /// build: outside `src/` it may be test input, and an `include!`d fragment never stands alone.
-fn parsed<T>(
+pub(crate) fn parsed<T>(
     found: Result<T, String>,
     path: &str,
     crates: &[String],

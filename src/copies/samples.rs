@@ -1,10 +1,10 @@
 //! Code for the tests. The same seed gives the same code.
 #![cfg(test)]
 
-use super::asked::{Asked, Lines};
+use super::asked::Asked;
 use super::find::{LIMITS, Pair};
 use super::report::Report;
-use super::{Tree, written};
+use super::{Lines, Tree, written};
 
 /// A generator of numbers that needs no crate.
 #[derive(Debug, Clone)]
@@ -105,3 +105,17 @@ store.put(total + fee * 3);
 for row in rows { print(row, \"paid\"); }
 return store.close(total);
 ";
+
+/// `COPY` one line down, with each `(from, to)` word renamed: the second place of many samples.
+pub(crate) fn shifted(renames: &[(&str, &str)]) -> String {
+    let moved = format!("one();\n{COPY}");
+    renames
+        .iter()
+        .fold(moved, |text, (from, to)| text.replace(from, to))
+}
+
+/// The files `a.rs`, which holds `COPY`, and `b.rs`, which holds `second`, then the `rest`.
+pub(crate) fn beside<'a>(second: &'a str, rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let pair = [("a.rs", COPY), ("b.rs", second)];
+    pair.into_iter().chain(rest.iter().copied()).collect()
+}

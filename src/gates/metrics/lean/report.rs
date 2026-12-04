@@ -5,10 +5,11 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::repeats::{Repeat, Site};
+use super::repeats::Repeat;
 use super::shapes::Seen;
 use super::{Tree, read_tree};
-use crate::gates::metrics::prodlines::Code;
+use crate::copies::Lines;
+use crate::gates::metrics::prodlines::{self, Code};
 use crate::run::Ctx;
 
 /// What the caller asked for: test code too, and the fewest removable lines a listed file has.
@@ -142,8 +143,8 @@ fn copies(repeat: &Repeat) -> Vec<(&str, Cut)> {
     let mut cuts = Vec::new();
     for (at, (site, share)) in repeat.sites.iter().zip(repeat.shares()).enumerate() {
         let other = (repeat.sites.iter().enumerate()).find(|(it, _)| *it != at);
-        let mut cut = Cut::estimate("repeat", (site.line, site.last), share, &fix);
-        cut.twin = other.map(|(_, twin)| format!("{}:{}", twin.file, twin.line));
+        let mut cut = Cut::estimate("repeat", (site.first, site.last), share, &fix);
+        cut.twin = other.map(|(_, twin)| format!("{}:{}", twin.file, twin.first));
         cuts.push((site.file.as_str(), cut));
     }
     cuts
@@ -152,7 +153,7 @@ fn copies(repeat: &Repeat) -> Vec<(&str, Cut)> {
 /// The copies of each repeated group. A group of test code is in only where asked.
 fn repeats<'g>(tree: &Tree, groups: &'g [Repeat], asked: Asked) -> Vec<(&'g str, Cut)> {
     let in_tests = tree.corpus.test_starts();
-    let test = |site: &Site| in_tests.contains(&(site.file.as_str(), site.line));
+    let test = |site: &Lines| in_tests.contains(&(site.file.as_str(), site.first));
     let kept = |repeat: &&Repeat| asked.tests || !repeat.sites.first().is_some_and(test);
     groups.iter().filter(kept).flat_map(copies).collect()
 }
@@ -167,9 +168,16 @@ pub fn survey(ctx: &Ctx, asked: Asked, version: &str) -> Result<Report, String> 
     let mut cuts = forwarders(&tree);
     cuts.extend(repeats(&tree, &groups, asked));
     let production = tree.lines.keys().map(|shown| (shown, Code::Production));
-    for (shown, code) in production.chain(tree.tests.iter().map(|shown| (shown, Code::Test))) {
+    let tests = tree.tests.iter().map(|shown| (shown, Code::Test));
+    // A file that does not parse holds no shape.
+    let parsed = |shown: &str| {
         let src = std::fs::read_to_string(ctx.root.join(shown)).unwrap_or_default();
-        seen.read(shown, &src, code);
+        prodlines::parse_rust(&src).ok()
+    };
+    let files = production.chain(tests);
+    for (shown, file, code) in files.filter_map(|(shown, code)| Some((shown, parsed(shown)?, code)))
+    {
+        seen.read(shown, &file, code);
     }
     cuts.extend(seen.cuts(&tree.lines));
     let whole = |shown: &str| {
@@ -313,11 +321,9 @@ mod tests {
         Cut::estimate(kind, (line, line.saturating_add(1)), removable, "fix it")
     }
 
-    /// A tree of `files` and what a survey with nothing asked found in it.
-    fn surveyed(name: &str, files: &[(&str, &str)]) -> (Held, Report) {
-        let root = Held::tree(name, files);
-        let report = survey(&root, Asked::default(), "1").unwrap();
-        (root, report)
+    /// What a survey of `root` finds with `asked`.
+    fn surveyed(root: &Ctx, asked: Asked) -> Report {
+        survey(root, asked, "1").unwrap()
     }
 
     fn rows(report: &Report) -> Vec<(&str, u64, u64)> {
@@ -426,18 +432,17 @@ mod tests {
             ("src/lib.rs", "pub fn a() {}\n"),
             ("tests/cli.rs", tests.as_str()),
         ];
-        let (root, without) = surveyed("lean-report-tests", &files);
+        let root = Held::tree("lean-report-tests", &files);
+        let without = surveyed(&root, Asked::default());
         assert!(without.rows.is_empty(), "{:?}", without.rows);
         assert!(!without.tests);
-        let with = survey(
+        let with = surveyed(
             &root,
             Asked {
                 tests: true,
                 min: 0,
             },
-            "1",
-        )
-        .unwrap();
+        );
         assert_eq!(rows(&with), [("tests/cli.rs", 28, 6)]);
         assert!(with.tests);
         assert_eq!((with.files, with.lines), (1, 2));
@@ -458,7 +463,7 @@ mod tests {
             ),
             ("src/broken.rs", "fn broken( {\n"),
         ];
-        let (_, report) = surveyed("lean-report-shapes", &files);
+        let report = surveyed(&Held::tree("lean-report-shapes", &files), Asked::default());
         assert_eq!(rows(&report), [("src/lib.rs", 4, 3)]);
         assert_eq!(
             report.rows.first().unwrap().places.first().unwrap().kind,
@@ -478,10 +483,10 @@ mod tests {
                 "struct Fake;\nimpl crate::Probe for Fake {}\n",
             ),
         ];
-        let (root, report) = surveyed("lean-report-test-impl", &files);
-        assert_eq!(rows(&report), [("", 0, 0); 0]);
+        let root = Held::tree("lean-report-test-impl", &files);
+        assert_eq!(rows(&surveyed(&root, Asked::default())), [("", 0, 0); 0]);
         std::fs::write(root.root.join("src/s3/probe_tests.rs"), "").unwrap();
-        let alone = survey(&root, Asked::default(), "1").unwrap();
+        let alone = surveyed(&root, Asked::default());
         assert_eq!(rows(&alone), [("src/lib.rs", 3, 1)]);
     }
 
@@ -533,9 +538,14 @@ mod tests {
         let cuts = vec![("a.rs", twin), ("a.rs", cut("forwarder", 8, 1))];
         let report = tally(&BTreeMap::new(), cuts, Asked::default(), &|_| 20);
         let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
-        assert_eq!(json.get("removable_lines").unwrap(), 3);
-        assert_eq!(json.pointer("/by_kind/repeat").unwrap(), 2);
-        assert_eq!(json.get("lines_counted").unwrap(), COUNTED);
+        let fields: [(&str, serde_json::Value); 3] = [
+            ("/removable_lines", 3.into()),
+            ("/by_kind/repeat", 2.into()),
+            ("/lines_counted", COUNTED.into()),
+        ];
+        for (at, said) in fields {
+            assert_eq!(json.pointer(at), Some(&said), "{at}");
+        }
         let places = json.pointer("/rows/0/places").unwrap();
         assert_eq!(
             places[0],

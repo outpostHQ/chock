@@ -186,7 +186,7 @@ fn rust_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     crate::project::walk(
         root,
         &|name| !crate::project::SKIPPED.contains(&name),
-        &|name, _| Path::new(name).extension().is_some_and(|ext| ext == "rs"),
+        &crate::project::rust_source,
     )
 }
 

@@ -336,14 +336,23 @@ fn linted(formatted: Outcome, clippy: Outcome) -> Outcome {
 }
 
 fn fmt(ctx: &Ctx) -> Result<Outcome, String> {
-    let out = exec::tool(&ctx.root, "cargo", &["fmt", "--all", "--", "--check"])?;
-    formatted(&out, &ctx.root)
+    cargo_run(ctx, &["fmt", "--all", "--", "--check"], formatted)
 }
 
-fn formatted(out: &exec::Output, root: &Path) -> Result<Outcome, String> {
+/// How a gate reads a cargo run that failed, in the project at the path it is given.
+type ReadFailure = fn(&exec::Output, &Path) -> Result<Outcome, String>;
+
+/// Runs cargo with `args` in the project: a run that succeeded passes, and `read` reads one that
+/// failed.
+fn cargo_run(ctx: &Ctx, args: &[&str], read: ReadFailure) -> Result<Outcome, String> {
+    let out = exec::tool(&ctx.root, "cargo", args)?;
     if out.success() {
         return Ok(Outcome::passed());
     }
+    read(&out, &ctx.root)
+}
+
+fn formatted(out: &exec::Output, root: &Path) -> Result<Outcome, String> {
     let findings = unformatted(&out.stdout, root);
     if findings.is_empty() {
         return named_elsewhere(out);
@@ -395,9 +404,7 @@ fn diffed_file(line: &str) -> Option<&str> {
 /// in cackle.toml allows it.
 fn acl(ctx: &Ctx) -> Result<Outcome, String> {
     ctx.default_build("cargo acl")?;
-    acl_args(&ctx.features)
-        .and_then(|args| exec::tool(&ctx.root, "cargo", &args))
-        .and_then(|out| read_acl(&out))
+    acl_args(&ctx.features).and_then(|args| cargo_run(ctx, &args, |out, _| read_acl(out)))
 }
 
 fn acl_args(features: &[String]) -> Result<Vec<&str>, String> {
@@ -413,11 +420,8 @@ fn acl_args(features: &[String]) -> Result<Vec<&str>, String> {
     Ok(args)
 }
 
-/// Reads cargo-acl's answer. A missing cackle.toml or sandbox is a reason it could not run.
+/// Reads cargo-acl's objection. A missing cackle.toml or sandbox is a reason it could not run.
 fn read_acl(out: &exec::Output) -> Result<Outcome, String> {
-    if out.success() {
-        return Ok(Outcome::passed());
-    }
     let text = format!("{}{}", out.stdout, out.stderr);
     if text.contains(SANDBOX) {
         return Err(
@@ -506,8 +510,7 @@ fn unused_deep(ctx: &Ctx) -> Result<Outcome, String> {
         "json",
     ];
     args.extend(ctx.build.iter().map(String::as_str));
-    let out = exec::tool(&ctx.root, "cargo", &args)?;
-    deep_findings(&out, &ctx.root)
+    cargo_run(ctx, &args, deep_findings)
 }
 
 /// What `cargo udeps` printed, less each entry whose features Cargo unifies. Only a finding needs
@@ -1526,17 +1529,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_misspelling_is_counted_against_its_file_and_the_word_itself() {
-        let out = r#"{"type":"typo","path":"./src/a.rs","line_num":12,"typo":"teh","corrections":["the"]}"#;
-        let series = read_typos(&ran(out, Some(2))).unwrap();
-        assert_eq!(series.get("src/a.rs#teh"), Some(1));
-    }
-
-    /// Per word and per place: two words count apart, so fixing one lowers the count; one word
-    /// twice counts twice; and a line of another shape is skipped rather than failing the gate.
+    /// Per word and per place, under the path less its `./`: two words count apart, so fixing one
+    /// lowers the count; one word twice counts twice; and a line of another shape is skipped.
     #[test]
     fn each_misspelling_counts_and_a_line_of_another_shape_is_skipped() {
+        const DOTTED: &str = r#"{"type":"typo","path":"./src/a.rs","line_num":12,"typo":"teh","corrections":["the"]}"#;
         const WORD: &str = r#"{"type":"typo","path":"a.rs","line_num":1,"typo":"teh"}"#;
         const OTHER_WORD: &str = r#"{"type":"typo","path":"a.rs","line_num":9,"typo":"adn"}"#;
         const WORD_AGAIN: &str = r#"{"type":"typo","path":"a.rs","line_num":40,"typo":"teh"}"#;
@@ -1545,6 +1542,7 @@ mod tests {
             ([WORD, OTHER_WORD], vec![("a.rs#adn", 1), ("a.rs#teh", 1)]),
             ([WORD, WORD_AGAIN], vec![("a.rs#teh", 2)]),
             ([OTHER_SHAPE, WORD], vec![("a.rs#teh", 1)]),
+            ([DOTTED, OTHER_SHAPE], vec![("src/a.rs#teh", 1)]),
         ];
         for (lines, counted) in cases {
             let series = read_typos(&ran(&lines.join("\n"), Some(2))).unwrap();
@@ -1644,6 +1642,51 @@ mod tests {
         let read = |name: &str| (name == "CARGO_ENCODED_RUSTFLAGS").then(|| flags.to_string());
         let promise = promised(&Ctx::at(root()), "1.85", &start, &read);
         assert_eq!(promise, Ok(Outcome::passed()));
+    }
+
+    /// The deep check of a real crate with no dependency finds none, whether or not this machine
+    /// holds the nightly and cargo-udeps; a finding in a real tree is kept where cargo unifies none.
+    #[test]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn the_deep_check_of_a_real_tree_keeps_what_cargo_does_not_unify() {
+        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "")];
+        let tree = crate::testdir::tree("tools-deep", &files);
+        let found = unused_deep(&Ctx::at(&tree)).map(|outcome| outcome.findings);
+        assert_eq!(found, Ok(Vec::new()));
+        let json = r#"{"success":false,"unused_deps":{"fixture 0.0.0":{"manifest_path":"Cargo.toml",
+            "normal":["itoa"]}},"note":null}"#;
+        let kept = deep_findings(&ran(json, Some(1)), &tree).unwrap();
+        assert_eq!(crate::gates::testing::items(&kept.findings), ["itoa"]);
+    }
+
+    /// The msrv gate reads the promise from Cargo.toml, refuses a crate that makes none, names a
+    /// release no installed toolchain keeps, and checks on one that keeps it.
+    #[test]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn the_msrv_gate_reads_the_promise_and_finds_the_toolchain_that_keeps_it() {
+        let empty = crate::testdir::make("tools-msrv-none");
+        let unread = msrv(&Ctx::at(&empty)).unwrap_err();
+        assert!(unread.starts_with("cannot read Cargo.toml"), "{unread}");
+        let promise = |version: Option<&str>| {
+            let said = version.map(|version| format!("rust-version = \"{version}\"\n"));
+            let manifest = format!("{FIXTURE}{}", said.unwrap_or_default());
+            let lock = "version = 3\n\n[[package]]\nname = \"fixture\"\nversion = \"0.0.0\"\n";
+            let lib = ("src/lib.rs", "");
+            let files = [("Cargo.toml", &*manifest), ("Cargo.lock", lock), lib];
+            msrv(&Ctx::at(&crate::testdir::tree("tools-msrv", &files)))
+        };
+        assert_eq!(promise(None).unwrap_err(), NO_MSRV);
+        let missing = "this crate promises Rust 0.1, which this machine does not have: run \
+                       `rustup toolchain install 0.1`";
+        assert_eq!(promise(Some("0.1")).unwrap_err(), missing);
+        let listed = exec::run("rustup", &["toolchain", "list"], &empty).map(|out| out.stdout);
+        let listed = listed.unwrap_or_default();
+        let numbered = |line: &&str| line.starts_with(|c: char| c.is_ascii_digit());
+        if let Some(line) = listed.lines().find(numbered) {
+            let version = line.split('-').next().unwrap_or(line);
+            let kept = format!("{:?}", promise(Some(version)));
+            assert!(!kept.contains("does not have"), "{version}: {kept}");
+        }
     }
 
     #[test]
@@ -1873,19 +1916,14 @@ mod tests {
         );
     }
 
+    /// A clean check passes in `cargo_run` before `formatted` reads anything.
     #[test]
-    fn only_a_hunk_trips_formatting_and_a_clean_check_passes() {
+    fn a_hunk_trips_formatting_at_the_file_it_names() {
         let hunk = exec::Output::of(Some(1), "Diff in /w/src/a.rs:3:\n", "");
         let tripped = formatted(&hunk, Path::new("/w")).unwrap();
         let rendered: Vec<String> = Finding::rendered(&tripped.findings);
         assert_eq!(rendered, vec![format!("src/a.rs: {UNFORMATTED}")]);
         assert!(!tripped.passed);
-
-        let clean = exec::Output {
-            code: Some(0),
-            ..hunk
-        };
-        assert!(formatted(&clean, Path::new("/w")).unwrap().passed);
     }
 
     fn coloured(message: &str) -> exec::Output {
@@ -1987,7 +2025,6 @@ mod tests {
         );
         let found = read_acl(&out).unwrap();
         assert!(!found.passed);
-        assert!(read_acl(&ran("", Some(0))).unwrap().passed);
         assert_rendered(
             &found.findings,
             &[

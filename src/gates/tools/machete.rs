@@ -319,17 +319,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_tree_with_no_unused_dependency_passes() {
-        let out = ran(
-            "cargo-machete didn't find any unused dependencies\n",
-            Some(0),
-        );
-        assert_eq!(read_machete(&out, root()).unwrap(), Series::new());
-    }
-
+    /// A tree with no unused dependency passes; an unused one is keyed by its manifest and name.
     #[test]
     fn an_unused_dependency_is_keyed_by_the_manifest_that_declares_it_and_the_name() {
+        let clean = "cargo-machete didn't find any unused dependencies\n";
+        assert_eq!(
+            read_machete(&ran(clean, Some(0)), root()).unwrap(),
+            Series::new()
+        );
         let out = ran("chock -- /w/proj/Cargo.toml:\n\tserde\n\n", Some(1));
         let series = read_machete(&out, root()).unwrap();
         assert_eq!(series.get("Cargo.toml#serde"), Some(1));

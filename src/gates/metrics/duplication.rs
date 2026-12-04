@@ -154,10 +154,6 @@ struct Runs<'a> {
 }
 
 impl<'ast> Visit<'ast> for Runs<'_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        prodlines::visit_mod_unless(self, node, &gated_to_a_harness);
-    }
-
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         if gated_to_a_harness(&node.attrs) {
             return;
@@ -478,28 +474,29 @@ impl Linked {
 /// # Errors
 /// When `source` does not parse as Rust.
 pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
-    Ok(
-        complexity::bodies(&parsed(source, file)?, &gated_to_a_harness)
-            .into_iter()
-            .filter(|found| !gated_to_a_harness(found.attrs))
-            .map(|found| {
-                let braces = found.block.brace_token.span;
-                Function {
-                    file: file.to_string(),
-                    name: found.name,
-                    shape: shape(found.sig, found.block),
-                    line: line_number(found.sig.fn_token.span.start().line),
-                    last: line_number(braces.close().end().line),
-                    bytes: braces.join().byte_range(),
-                }
-            })
-            .collect(),
-    )
+    Ok(complexity::bodies(&parsed(source, file)?)
+        .into_iter()
+        .filter(|found| !gated_to_a_harness(found.attrs))
+        .map(|found| {
+            let braces = found.block.brace_token.span;
+            Function {
+                file: file.to_string(),
+                name: found.name,
+                shape: shape(found.sig, found.block),
+                line: line_number(found.sig.fn_token.span.start().line),
+                last: line_number(braces.close().end().line),
+                bytes: braces.join().byte_range(),
+            }
+        })
+        .collect())
 }
 
+/// The parsed file without the modules only a harness builds.
 fn parsed(source: &str, file: &str) -> Result<syn::File, String> {
-    syn::parse_file(source)
-        .map_err(|e| format!("{file}:{}: {e}", line_number(e.span().start().line)))
+    let mut parsed = syn::parse_file(source)
+        .map_err(|e| format!("{file}:{}: {e}", line_number(e.span().start().line)))?;
+    prodlines::drop_gated(&mut parsed.items, &|it| gated_to_a_harness(&it.attrs));
+    Ok(parsed)
 }
 
 /// Attributes, matched by last path segment, that mark a test, bench or proof harness.
@@ -560,7 +557,6 @@ mod tests {
 
     use super::*;
     use crate::gates::testing::{borrowed, candidate};
-    use crate::run::baseline::Keys;
     use crate::testdir::tree;
 
     fn found(source: &str) -> Vec<Function> {
@@ -954,26 +950,6 @@ mod tests {
         assert_ne!(
             digest("fn f() -> u32 { 1 }"),
             digest("async fn f() -> u32 { 1 }")
-        );
-    }
-
-    #[test]
-    fn a_function_defined_inside_another_is_part_of_its_host_rather_than_a_function_itself() {
-        assert_eq!(
-            names("fn f(a: bool) { fn g(b: bool) { h(b); } g(a); }"),
-            vec!["f".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_method_is_found_by_its_own_name_and_so_is_a_trait_method_with_a_body() {
-        assert_eq!(
-            names("struct S; impl S { fn m(&self) { g(); } }"),
-            vec!["m".to_string()]
-        );
-        assert_eq!(
-            names("trait T { fn bare(&self); fn full(&self) { g(); } }"),
-            vec!["full".to_string()]
         );
     }
 
@@ -1385,12 +1361,5 @@ mod tests {
             "a0 / b0, a1 / b1, a2 / b2, a3 / b3, and 2 more"
         );
         assert_eq!(named(pairs.get(..1).unwrap()), "a0 / b0");
-    }
-
-    #[test]
-    fn the_gate_is_a_ratchet_over_items_counted_in_duplicates() {
-        assert_eq!(GATE.name, "duplication");
-        assert_eq!(crate::run::rerun(GATE.name), "chock run duplication");
-        assert_eq!(GATE.kind.ratcheted(), Some((Keys::Items, "duplicate(s)")));
     }
 }

@@ -93,7 +93,7 @@ fn escaped(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::samples::{COPY, reported};
+    use super::super::samples::{COPY, beside, reported, shifted};
     use super::*;
 
     fn shown(files: &[(&str, &str)]) -> String {
@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn a_page_has_each_group_with_its_code_side_by_side() {
-        let other = format!("one();\n{}", COPY.replace("limit", "most"));
-        let page = shown(&[("a.rs", COPY), ("b.rs", &other)]);
+        let other = shifted(&[("limit", "most")]);
+        let page = shown(&beside(&other, &[]));
         for part in [
             "<!doctype html>\n<html lang=\"en\">",
             "<p>chock copies: 10 of 11 code line(s) (90.9%) are copied, in 1 group(s); 2 file(s) read, 0 left out</p>",

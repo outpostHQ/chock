@@ -3,9 +3,9 @@
 use std::cmp::Reverse;
 use std::path::{Component, Path};
 
-use super::asked::Lines;
 use super::find::{Limits, Span, of};
 use super::group::Place;
+use super::lines::Lines;
 use super::plan::{Side, compare};
 use super::report::{Alike, At, Likes, Two};
 use super::{File, Tree, lang, text};
@@ -147,7 +147,7 @@ pub(crate) fn two(root: &Path, left: &Lines, right: &Lines) -> Result<Two, Strin
 mod tests {
     use super::super::find::LIMITS;
     use super::super::lex::Lang;
-    use super::super::samples::{COPY, code, lines, tree};
+    use super::super::samples::{COPY, beside, code, lines, shifted, tree};
     use super::*;
 
     fn said(likes: &Likes) -> Vec<String> {
@@ -307,13 +307,8 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn two_places_are_compared_wherever_they_are() {
-        let second = format!("one();\n{}", COPY.replace("limit", "most"));
-        let files = [
-            ("a.rs", COPY),
-            ("b.rs", second.as_str()),
-            ("c.rs", "// none\n"),
-        ];
-        let root = crate::testdir::tree("copies-two", &files);
+        let second = shifted(&[("limit", "most")]);
+        let root = crate::testdir::tree("copies-two", &beside(&second, &[("c.rs", "// none\n")]));
         let found = two(&root, &lines("a.rs", 1, 5), &lines("b.rs", 2, 9)).unwrap();
         assert_eq!(found.likeness, Some("renamed"));
         assert_eq!(

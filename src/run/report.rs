@@ -497,6 +497,17 @@ impl GateReport {
         report
     }
 
+    /// This report with `findings`, as the JSON of a run of it alone.
+    #[must_use]
+    pub fn run_json(
+        mut self,
+        findings: impl Iterator<Item = Finding>,
+        chock_version: &str,
+    ) -> String {
+        self.findings = findings.collect();
+        Run::new(chock_version, vec![self]).render_json()
+    }
+
     /// A line per item: each finding, or, for a report with none, what its baseline holds under
     /// `root`, so a pass can be audited as well as a failure.
     #[must_use]

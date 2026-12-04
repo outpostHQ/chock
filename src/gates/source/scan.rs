@@ -67,9 +67,6 @@ impl<'a> Scan<'a> {
         self.attrs.sort_by_key(|seen| seen.from);
         let mut found = self.findings;
         found.extend(unreasoned(self.path, self.src, &self.attrs, self.promise));
-        if self.ships {
-            found.extend(shipped(self.path, &self.attrs));
-        }
         found.extend(stacked(self.path, self.src, &self.attrs));
         Finding::sort_by_place(&mut found);
         found
@@ -104,7 +101,7 @@ impl<'a> Scan<'a> {
     }
 
     fn record(&mut self, attr: &Attribute) {
-        self.attrs.push(Seen {
+        let seen = Seen {
             inner: is_inner(attr),
             from: offset(self.src, &self.starts, attr.pound_token.span.start()),
             to: offset(
@@ -114,9 +111,11 @@ impl<'a> Scan<'a> {
             ),
             line: line_of(attr.pound_token.span.start()),
             allow: allow_reading(attr),
-            suppresses: suppressed_lints(attr),
-            in_tests: self.in_tests(),
-        });
+        };
+        let unsafe_allow = shipped(self.path, &seen, &suppressed_lints(attr));
+        self.findings
+            .extend(unsafe_allow.filter(|_| self.ships && !self.in_tests()));
+        self.attrs.push(seen);
     }
 
     pub(super) fn in_tests(&self) -> bool {

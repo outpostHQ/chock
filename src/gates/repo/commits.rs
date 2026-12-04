@@ -12,7 +12,7 @@ pub const GATE: Gate = Gate::new(
     Kind::Binary(check),
     "every commit not yet upstream has a subject that fits and a body that is not an essay",
 )
-.reading(Reads::tree_and(&[]).and_commits().versioned("commits-v1"));
+.reading(Reads::tree("commits-v1").and_commits());
 
 /// The widest subject that does not wrap in a terminal or most review interfaces.
 pub const SUBJECT: usize = 72;
@@ -146,11 +146,8 @@ mod tests {
 
     #[test]
     fn a_project_that_writes_longer_messages_sets_its_own_limits() {
-        let theirs = Limits::of(Some(crate::project::config::Message {
-            subject: Some(100),
-            body: Some(60),
-            width: Some(100),
-        }));
+        let said = serde_json::from_str(r#"{"subject": 100, "body": 60, "width": 100}"#);
+        let theirs = Limits::of(Some(said.unwrap()));
         let long = format!(
             "{}\n\n{}{}",
             "x".repeat(90),

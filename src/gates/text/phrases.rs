@@ -104,12 +104,26 @@ pub(crate) fn around<'a>(
     })
 }
 
-/// The entries that apply at a path from the project root: those whose `in` names it, or that have
-/// none, less those whose `except` names it.
+/// An entry of the config that applies at some paths only.
+pub trait Scoped: Clone {
+    /// Whether the entry applies at a path from the project root.
+    fn applies(&self, path: &str) -> bool;
+}
+
+impl Scoped for Forbidden {
+    fn applies(&self, path: &str) -> bool {
+        in_scope(&self.within, &self.except, path)
+    }
+}
+
+/// The entries that apply at a path from the project root, for the gate and the editor hook.
 #[must_use]
-pub fn applying(forbidden: &[Forbidden], path: &str) -> Vec<Forbidden> {
-    let applies = |phrase: &&Forbidden| in_scope(&phrase.within, &phrase.except, path);
-    forbidden.iter().filter(applies).cloned().collect()
+pub fn applying<T: Scoped>(entries: &[T], path: &str) -> Vec<T> {
+    entries
+        .iter()
+        .filter(|entry| entry.applies(path))
+        .cloned()
+        .collect()
 }
 
 /// Whether a path from the project root is in scope: `within` names it or names nothing, and
@@ -191,14 +205,6 @@ fn starts(rest: &str, card: Wildcard) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    fn refused(text: &str, why: &str) -> Forbidden {
-        Forbidden {
-            text: text.to_string(),
-            why: why.to_string(),
-            ..Forbidden::default()
-        }
-    }
-
     /// A source whose one line says the phrase that `shimmed` refuses.
     const SHIM: &str = "// a legacy shim\n";
 
@@ -208,7 +214,7 @@ mod tests {
     fn shimmed(dir: &std::path::Path) -> Ctx {
         let shim = Forbidden {
             except: vec!["plans/**".to_string()],
-            ..refused("legacy shim", "delete it or name what it does")
+            ..Forbidden::of("legacy shim", "delete it or name what it does")
         };
         Ctx {
             forbidden: vec![shim],
@@ -220,7 +226,7 @@ mod tests {
     fn a_word_counts_only_where_nothing_joins_it() {
         let rival = [Forbidden {
             word: true,
-            ..refused("dvc", "describe the behaviour")
+            ..Forbidden::of("dvc", "describe the behaviour")
         }];
         let src = "dvc here\nuses DVC.\n(dvc)\nadvc\ndvcs\ndvc-core\nx-dvc\ndvc_x\nx_dvc\n\
                    file.dvc\ndvc2\n advc then dvc\n";
@@ -231,7 +237,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(1), Some(2), Some(3), Some(12)]
         );
-        let shims = found("src/lib.rs", "// shims\n", &[refused("shim", "no")]);
+        let shims = found("src/lib.rs", "// shims\n", &[Forbidden::of("shim", "no")]);
         assert_eq!(Finding::rendered(&shims), ["src/lib.rs:1: shim: no"]);
     }
 
@@ -270,13 +276,13 @@ mod tests {
         let listed = [
             Forbidden {
                 except: vec!["**/vcs/**".to_string()],
-                ..refused("mercurial", "describe the behaviour")
+                ..Forbidden::of("mercurial", "describe the behaviour")
             },
-            refused("§", "cite the file"),
+            Forbidden::of("§", "cite the file"),
         ];
         assert_eq!(
             applying(&listed, "src/vcs/hg.rs"),
-            [refused("§", "cite the file")]
+            [Forbidden::of("§", "cite the file")]
         );
         assert_eq!(applying(&listed, "src/lib.rs"), listed);
     }
@@ -286,7 +292,7 @@ mod tests {
         let scoped = Forbidden {
             within: vec!["crates/core/**".to_string()],
             except: vec!["crates/core/src/vcs/**".to_string()],
-            ..refused("tokio", "the core stays runtime-free")
+            ..Forbidden::of("tokio", "the core stays runtime-free")
         };
         let listed = [scoped.clone()];
         assert_eq!(applying(&listed, "crates/core/src/lib.rs"), [scoped]);
@@ -301,8 +307,8 @@ mod tests {
     #[test]
     fn a_listed_phrase_is_found_on_its_line_whatever_its_case() {
         let listed = [
-            refused("for compatibility", "say what it does instead"),
-            refused("§", "cite the file, not a plan section"),
+            Forbidden::of("for compatibility", "say what it does instead"),
+            Forbidden::of("§", "cite the file, not a plan section"),
         ];
         let src = "fn f() {}\n// Kept For Compatibility with v1\n// see §3.2\n";
         assert_eq!(
@@ -312,12 +318,15 @@ mod tests {
                 "src/lib.rs:3: §: cite the file, not a plan section",
             ]
         );
-        assert_eq!(found("src/lib.rs", src, &[refused("  ", "no")]), Vec::new());
+        assert_eq!(
+            found("src/lib.rs", src, &[Forbidden::of("  ", "no")]),
+            Vec::new()
+        );
     }
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_gate_walks_every_source_file_and_refuses_with_nothing_listed() {
+    fn the_gate_walks_every_text_file_and_refuses_one_it_cannot_read_or_nothing_listed() {
         let dir = crate::testdir::tree(
             "phrases-tree",
             &[
@@ -326,6 +335,7 @@ mod tests {
                 ("plans/shim.toml", "# the legacy shim, planned\n"),
             ],
         );
+        std::fs::write(dir.join("src/bytes.rs"), [0xff, 0xfe, 0x00]).unwrap();
         assert_eq!(debt_in(&dir), [SHIM_FOUND]);
         let absent = dir.join("absent");
         assert_eq!(
@@ -342,28 +352,21 @@ mod tests {
             "no phrase is listed under `forbidden` in .chock/config.json"
         );
         let blank = Ctx {
-            forbidden: vec![refused("", "nothing")],
+            forbidden: vec![Forbidden::of("", "nothing")],
             ..Ctx::at(&dir)
         };
         assert_eq!(
             inspect(&blank).unwrap_err(),
             "a `forbidden` entry has no text, which would match every line"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri prints the code of an OS error twice")]
-    fn bytes_that_are_not_text_are_passed_over_and_a_file_that_cannot_be_read_refuses() {
-        let dir = crate::testdir::make("phrases-unreadable");
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), "// a legacy shim\n").unwrap();
-        std::fs::write(dir.join("src/bytes.rs"), [0xff, 0xfe, 0x00]).unwrap();
-        assert_eq!(debt_in(&dir), [SHIM_FOUND]);
-        std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("src/gone.rs")).unwrap();
-        assert_eq!(
-            inspect(&shimmed(&dir)).unwrap_err(),
-            "src/gone.rs: No such file or directory (os error 2)"
-        );
+        // Miri prints the code of an OS error twice.
+        #[cfg(all(unix, not(miri)))]
+        {
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("src/gone.rs")).unwrap();
+            assert_eq!(
+                inspect(&shimmed(&dir)).unwrap_err(),
+                "src/gone.rs: No such file or directory (os error 2)"
+            );
+        }
     }
 }

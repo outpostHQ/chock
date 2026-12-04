@@ -1,9 +1,8 @@
 //! Paths and crates a project lets only some files or packages use, listed under `seams`. A seam
 //! keeps a dependency behind one module, so replacing it changes one place.
 
-use crate::gates::metrics::prodlines::for_each_source;
-use crate::gates::rules::{Aliases, leaves, line_of, segments, walk_production};
-use crate::gates::text::phrases::{globbed, in_scope};
+use crate::gates::rules::{Aliases, leaves, line_of, per_source, segments, walk_production};
+use crate::gates::text::phrases::{Scoped, globbed, in_scope};
 use crate::project::config::Seam;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
@@ -28,9 +27,9 @@ fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
     let (paths, crates) = split(&ctx.seams)?;
     let mut debt = Vec::new();
     if !paths.is_empty() {
-        for (shown, uses) in for_each_source(ctx, &|src| uses(src, &paths))? {
-            debt.extend(outside(&shown, &uses, &paths));
-        }
+        debt = per_source(ctx, &|src| uses(src, &paths), |shown, uses| {
+            outside(shown, &uses, &paths)
+        })?;
     }
     if !crates.is_empty() {
         debt.extend(depending(&crate::project::resolved(&ctx.root)?, &crates)?);
@@ -282,13 +281,11 @@ pub(crate) fn unresolved() -> String {
     "cargo metadata printed no resolved dependency graph".to_string()
 }
 
-/// The path seams that apply to one file, for the editor hook: those whose `only` does not name it.
-#[must_use]
-pub fn applying(seams: &[Seam], shown: &str) -> Vec<Seam> {
-    let applies = |seam: &&Seam| {
-        seam.krate.is_none() && seam.path.is_some() && in_scope(&[], &seam.only, shown)
-    };
-    seams.iter().filter(applies).cloned().collect()
+/// A path seam applies to each file its `only` does not name; the editor hook reads only those.
+impl Scoped for Seam {
+    fn applies(&self, shown: &str) -> bool {
+        self.krate.is_none() && self.path.is_some() && in_scope(&[], &self.only, shown)
+    }
 }
 
 /// The uses of `seams` in one file, as the gate finds them. A file that does not parse has none.
@@ -367,6 +364,7 @@ mod tests {
             hits("fn broken( {", &[seam("iroh", &[])]),
             Vec::<String>::new()
         );
+        let applying = crate::gates::text::phrases::applying::<Seam>;
         let applies = applying(&[seam("iroh", &["src/net/**"])], "src/net/api.rs");
         assert_eq!(applies, []);
         let elsewhere = applying(&[seam("iroh", &["src/net/**"])], "src/lib.rs");

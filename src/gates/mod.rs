@@ -16,7 +16,6 @@ pub mod source;
 pub(crate) mod testing;
 pub mod text;
 pub mod tools;
-pub mod wiring;
 
 use crate::run::baseline::Keys;
 use crate::run::{Gate, Group, Kind};
@@ -91,7 +90,7 @@ static REGISTRY: &[Gate] = &[
     rules::seams::GATE,
     rules::owners::GATE,
     rules::calls::GATE,
-    wiring::GATE,
+    crate::setup::init::wiring::GATE,
 ];
 
 /// The gates chock 0.21.0 removed when proofhouse took over Kani, TLA+ and Verus. A config that

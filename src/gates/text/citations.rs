@@ -28,13 +28,7 @@ const EXTENSIONS: [&str; 9] = [
 /// Stale citations per file. A ratchet, since a file written at run time looks like one that moved.
 fn measure(ctx: &Ctx) -> Result<Series, String> {
     let mut series = Series::new();
-    for path in project::walked(
-        &ctx.listing,
-        &ctx.root,
-        &|name| !project::SKIPPED.contains(&name),
-        &|name, _| Path::new(name).extension().is_some_and(|ext| ext == "rs"),
-    )? {
-        let shown = project::relative(&ctx.root, &path);
+    for (shown, path) in crate::gates::metrics::prodlines::rust_files(ctx)? {
         let Ok(src) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -48,7 +42,7 @@ fn measure(ctx: &Ctx) -> Result<Series, String> {
 
 /// Whether any file's path ends in the citation, since a comment may write it relative to the
 /// crate, `src/` or the workspace.
-pub(crate) fn anywhere(root: &std::path::Path, cited: &str) -> bool {
+pub(crate) fn anywhere(root: &Path, cited: &str) -> bool {
     if root.join(cited).exists() {
         return true;
     }
@@ -149,8 +143,7 @@ mod tests {
         let ctx = Held::tree("citations-gate", &tree);
         std::fs::write(ctx.root.join("src/binary.rs"), [0xff, 0xfe]).unwrap();
         assert_eq!(rows(&measure(&ctx).unwrap()), [("src/lib.rs", 1)]);
-        let nowhere = crate::run::Ctx::at(Path::new("/nonexistent-chock-root"));
-        assert!(measure(&nowhere).is_err());
+        assert!(measure(&crate::run::Ctx::at(&ctx.root.join("missing"))).is_err());
     }
 
     #[test]

@@ -17,6 +17,22 @@ pub mod splits;
 pub mod testlint;
 pub mod unsafety;
 
+/// What `parse` reads in the text of `file` under `root`, or the default where the tree holds no
+/// such file.
+/// # Errors
+/// When the file is there but cannot be read, or `parse` refuses its text.
+pub(crate) fn parsed_if_there<T: Default>(
+    root: &std::path::Path,
+    file: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    match std::fs::read_to_string(root.join(file)) {
+        Ok(text) => parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("{file}: {e}")),
+    }
+}
+
 /// A tree to measure: its directory name, its files as (path, source), and the rows it should give.
 #[cfg(test)]
 type TreeCase<'a> = (
@@ -53,5 +69,29 @@ fn each_tree_measures(
 fn hits_each(hits: fn(&str) -> Hits, cases: &[(&str, &[(&str, u32)])]) {
     for (src, expected) in cases {
         assert_eq!(hits(src).unwrap(), *expected, "{src}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::Group;
+    use crate::run::baseline::Keys;
+
+    /// Each ratchet here is named and run again alike, sits in the quality group, and says what it
+    /// counts.
+    #[test]
+    fn each_ratchet_is_named_and_rerun_alike_and_says_what_it_counts() {
+        let ratchets = [
+            (bigfiles::GATE, "bigfiles", "production lines"),
+            (complexity::GATE, "complexity", "cognitive"),
+            (duplication::GATE, "duplication", "duplicate(s)"),
+        ];
+        for (gate, name, unit) in ratchets {
+            let said = (gate.name, crate::run::rerun(gate.name), gate.group);
+            let want = (name, format!("chock run {name}"), Group::Quality);
+            assert_eq!(said, want, "{name}");
+            assert_eq!(gate.kind.ratcheted(), Some((Keys::Items, unit)), "{name}");
+        }
     }
 }

@@ -351,7 +351,7 @@ impl Two {
 
 #[cfg(test)]
 mod tests {
-    use super::super::samples::{COPY, code, paired, reported};
+    use super::super::samples::{COPY, beside, code, paired, reported, shifted};
     use super::*;
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -371,9 +371,9 @@ mod tests {
              2 left out\n\nrenamed, 2 place(s), 5 removable line(s)\n  a.rs:1-5\n  b.rs:1-5\n  \
              plan: keep one; 1 value becomes a parameter\n    limit -> most\n"
         );
-        assert_eq!(
-            serde_json::to_value(&report).unwrap(),
-            serde_json::json!({
+        shows(
+            &report,
+            &serde_json::json!({
                 "chock": VERSION, "files": 3, "left_out": 2, "code_lines": 11, "copied_lines": 10,
                 "percent": 90.91, "groups": 1,
                 "rows": [{
@@ -386,19 +386,14 @@ mod tests {
                     "parameters": [{"value": "limit", "others": ["most"]}],
                     "blocks": [],
                 }],
-            })
+            }),
         );
     }
 
     #[test]
     fn a_report_on_changed_lines_counts_only_those() {
-        let second = format!("one();\n{COPY}");
-        let files = [
-            ("a.rs", COPY),
-            ("b.rs", second.as_str()),
-            ("c.rs", COPY),
-            ("d.rs", "x();\ny();\n"),
-        ];
+        let second = shifted(&[]);
+        let files = beside(&second, &[("c.rs", COPY), ("d.rs", "x();\ny();\n")]);
         let since = |changed: &[(&str, Vec<(u32, u32)>)]| {
             let changed = changed
                 .iter()
@@ -547,6 +542,10 @@ mod tests {
         }
     }
 
+    fn shows(answer: &impl Serialize, json: &serde_json::Value) {
+        assert_eq!(&serde_json::to_value(answer).unwrap(), json);
+    }
+
     fn at(file: &str, line: u32, end_line: u32) -> At {
         At {
             file: file.to_string(),
@@ -573,13 +572,13 @@ mod tests {
             "chock copies: 1 place(s) like a.rs:1-5\n  b.rs:7-11  renamed, 46 token(s) the same as \
              lines 1-5\n"
         );
-        assert_eq!(
-            serde_json::to_value(&likes).unwrap(),
-            serde_json::json!({
+        shows(
+            &likes,
+            &serde_json::json!({
                 "chock": VERSION, "like": "a.rs:1-5",
                 "places": [{"likeness": "renamed", "shared_tokens": 46, "file": "b.rs", "line": 7,
                             "end_line": 11, "like": [1, 5]}],
-            })
+            }),
         );
     }
 

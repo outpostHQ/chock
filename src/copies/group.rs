@@ -229,7 +229,7 @@ pub(crate) fn copied(tree: &Tree, pairs: &[Pair]) -> Vec<BTreeSet<u32>> {
 #[cfg(test)]
 mod tests {
     use super::super::find::Run;
-    use super::super::samples::{COPY, code, paired, tree};
+    use super::super::samples::{COPY, beside, code, paired, shifted, tree};
     use super::*;
 
     fn place(file: usize, start: usize, end: usize) -> Place {
@@ -289,9 +289,9 @@ mod tests {
 
     #[test]
     fn every_place_that_says_the_same_is_in_one_group() {
-        let other = format!("one();\n{COPY}");
+        let other = shifted(&[]);
         assert_eq!(
-            rows(&[("a.rs", COPY), ("b.rs", &other), ("c.rs", COPY)]),
+            rows(&beside(&other, &[("c.rs", COPY)])),
             ["identical 10 a.rs:1-5 b.rs:2-6 c.rs:1-5"]
         );
         assert_eq!(rows(&[("a.rs", COPY)]), [""; 0]);

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
-use super::report::{Finding, GateReport, Grade, Run, Verdict};
+use crate::run::report::{Finding, GateReport, Grade, Run, Verdict};
 
 /// GitHub keeps ten error annotations from one step; past that, one notice counts the rest.
 const SHOWN: usize = 10;

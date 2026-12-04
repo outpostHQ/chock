@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::{CLIPPY, MANIFEST, RUST};
-use super::{Doc, Review, Sources, Value, advisory, levels, parse};
+use super::{Doc, Review, Sources, Value, advisory, levels};
 use crate::project::release::{LINT_REASONS, Release};
 use crate::run::report::Finding;
 
@@ -238,7 +238,7 @@ pub(super) fn clippy_config(sources: &Sources, review: &mut Review) -> Result<()
             format!("add a clippy.toml beside this manifest that sets {PARAMS_BOOLS} = 0"),
         ),
         Some((file, text)) => {
-            let doc = parse(text).map_err(|e| format!("{file}: {e}"))?;
+            let doc = super::parsed(file, text)?;
             match (doc.get(PARAMS_BOOLS), doc.line(PARAMS_BOOLS)) {
                 (Some(Value::Int(0)), _) => return Ok(()),
                 (Some(_), Some(line)) => (

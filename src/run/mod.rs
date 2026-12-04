@@ -3,11 +3,7 @@
 
 pub mod baseline;
 pub mod debt;
-pub mod evidence;
-pub mod github;
-pub mod lock;
 pub mod report;
-pub mod since;
 pub mod verdicts;
 
 mod compare;
@@ -1008,12 +1004,9 @@ mod tests {
 
     #[test]
     fn a_configured_build_reaches_cargo_and_a_tool_that_cannot_take_it_refuses() {
-        let mut ctx = ctx_with("slop", &[]);
+        let ctx = ctx_with("slop", &[]);
         assert_eq!(ctx.default_build("cargo miri"), Ok(()));
-        ctx.features = vec!["--all-features".to_string()];
-        ctx.build = ["--target", "wasm32-wasip1", "--profile", "dist"]
-            .map(String::from)
-            .to_vec();
+        let ctx = ctx.building(&["--target", "wasm32-wasip1", "--profile", "dist"]);
         assert_eq!(
             ctx.cargo_args(),
             [

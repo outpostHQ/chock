@@ -135,23 +135,23 @@ mod tests {
     use super::*;
     use crate::gates::testing::said;
 
-    /// What a declared command prints: a pass or a fail, or an object of counts.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Says {
-        /// Its exit code is the verdict.
-        PassFail,
-        /// It prints a JSON object of counts.
-        Counts,
-    }
-
-    fn declared(name: &str, run: &[&str], says: Says, needs: Needs) -> Command {
+    /// A declared command whose exit code is the verdict.
+    fn declared(name: &str, run: &[&str], needs: Needs) -> Command {
         Command {
             name: name.to_string(),
             run: run.iter().map(|arg| (*arg).to_string()).collect(),
-            counts: says == Says::Counts,
+            counts: false,
             builds: needs.builds(),
             outputs: Vec::new(),
             cannot_run_codes: Vec::new(),
+        }
+    }
+
+    /// A declared command that needs no compiler and prints a JSON object of counts.
+    fn counted(name: &str, run: &[&str]) -> Command {
+        Command {
+            counts: true,
+            ..declared(name, run, Needs::NoCompiler)
         }
     }
 
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn a_pass_fail_command_blocks_only_when_it_fails() {
-        let check = declared("shipped-config", &["true"], Says::PassFail, Needs::Compiler);
+        let check = declared("shipped-config", &["true"], Needs::Compiler);
         assert_eq!(judged(&check, &said(0, "", "")), Ok(Inspection::default()));
         let broken = said(101, "error[E0425]: not found", "");
         let failed = judged(&check, &broken).unwrap();
@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_counting_command_charges_each_key_its_count() {
-        let docs = declared("doc-check", &["true"], Says::Counts, Needs::NoCompiler);
+        let docs = counted("doc-check", &["true"]);
         let found = judged(&docs, &said(0, "{\"stale\": 2, \"absent\": 1}\n", "")).unwrap();
         charged(&found, [("absent", 1), ("stale", 2)]);
         assert_eq!(found.blockers, Vec::new());
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri did not end this test in 19 minutes")]
     fn a_count_that_is_not_an_answer_refuses_rather_than_reading_as_zero() {
-        let docs = declared("doc-check", &["true"], Says::Counts, Needs::NoCompiler);
+        let docs = counted("doc-check", &["true"]);
         assert_eq!(
             judged(&docs, &said(0, "all good", "")).unwrap_err(),
             "`doc-check` printed no object of counts: expected value at line 1 column 1"
@@ -272,24 +272,9 @@ mod tests {
         let dir = crate::testdir::make("declared-commands");
         let ctx = Ctx {
             commands: vec![
-                declared(
-                    "quick",
-                    &["sh", "-c", "exit 0"],
-                    Says::PassFail,
-                    Needs::NoCompiler,
-                ),
-                declared(
-                    "slow",
-                    &["sh", "-c", "exit 3"],
-                    Says::PassFail,
-                    Needs::Compiler,
-                ),
-                declared(
-                    "counted",
-                    &["sh", "-c", "echo '{\"warn\": 1}'"],
-                    Says::Counts,
-                    Needs::NoCompiler,
-                ),
+                declared("quick", &["sh", "-c", "exit 0"], Needs::NoCompiler),
+                declared("slow", &["sh", "-c", "exit 3"], Needs::Compiler),
+                counted("counted", &["sh", "-c", "echo '{\"warn\": 1}'"]),
             ],
             ..Ctx::at(&dir)
         };
@@ -313,7 +298,7 @@ mod tests {
             "no command with `builds: false` is declared under `commands` in .chock/config.json"
         );
         let empty = Ctx {
-            commands: vec![declared("nothing", &[], Says::PassFail, Needs::NoCompiler)],
+            commands: vec![declared("nothing", &[], Needs::NoCompiler)],
             ..Ctx::at(&dir)
         };
         assert_eq!(quick_or_reason(&empty), "`nothing` names no command to run");
@@ -327,12 +312,7 @@ mod tests {
         let files = [("gen/a.json", "1\n"), ("gen/b.json", "1\n")];
         let dir = crate::testdir::tree("declared-outputs", &files);
         let script = "echo 2 > gen/a.json; echo 1 > gen/b.json; echo 1 > gen/new.json";
-        let mut writes = declared(
-            "schema",
-            &["sh", "-c", script],
-            Says::PassFail,
-            Needs::NoCompiler,
-        );
+        let mut writes = declared("schema", &["sh", "-c", script], Needs::NoCompiler);
         writes.outputs = vec!["gen/".to_string()];
         let ctx = Ctx {
             commands: vec![writes],

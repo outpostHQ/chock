@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use proc_macro2::TokenTree;
-use quote::ToTokens;
 use syn::visit::Visit;
 
 use crate::gates::metrics::prodlines;
-use crate::gates::rules::{line_number, visit_each};
 
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
+
+mod fns;
+use fns::Fns;
 
 /// The `dead` gate: private functions that nothing in the tree names.
 pub const GATE: Gate = Gate::new(
@@ -114,14 +115,16 @@ struct Read {
 }
 
 fn read(src: &str) -> Result<Read, String> {
-    let file = crate::gates::metrics::prodlines::parse_rust(src)?;
-    let mut found = Read::default();
-    let mut walk = Definitions {
-        found: Vec::new(),
-        exported: false,
+    let mut file = prodlines::parse_rust(src)?;
+    // A test module ships nothing, and what a `pub` module holds may be called from outside.
+    let unjudged = |module: &syn::ItemMod| {
+        prodlines::is_test_gated(&module.attrs) || !matches!(module.vis, syn::Visibility::Inherited)
     };
+    prodlines::drop_gated(&mut file.items, &unjudged);
+    let mut found = Read::default();
+    let mut walk = Fns::default();
     walk.visit_file(&file);
-    found.defined = walk.found;
+    found.defined = walk.defined;
     let stream: proc_macro2::TokenStream = src
         .parse()
         .map_err(|e| format!("cannot read the token stream: {e}"))?;
@@ -165,12 +168,6 @@ fn quoted_name(literal: &str) -> Option<String> {
         .then(|| last.to_string())
 }
 
-/// Collects private functions only, since a `pub` one may be called from outside the crate.
-struct Definitions {
-    found: Vec<(String, u32)>,
-    exported: bool,
-}
-
 /// Whether this source hands `name` to something outside the crate: `main`, a harness or binding
 /// attribute, or a trait impl. A call graph cannot see those callers.
 /// # Errors
@@ -191,161 +188,13 @@ pub fn named_by(src: &str, name: &str) -> Result<BTreeSet<String>, String> {
     Ok(names.into_keys().collect())
 }
 
-fn entry<'a>(src: &str, name: &'a str) -> Result<Entry<'a>, String> {
-    let mut look = Entry {
-        name,
-        found: false,
-        bodies: Vec::new(),
+fn entry<'a>(src: &str, name: &'a str) -> Result<Fns<'a>, String> {
+    let mut look = Fns {
+        name: Some(name),
+        ..Fns::default()
     };
-    look.visit_file(&crate::gates::metrics::prodlines::parse_rust(src)?);
+    look.visit_file(&prodlines::parse_rust(src)?);
     Ok(look)
-}
-
-/// Whether something outside the crate calls a function called `name`, and the tokens of the body
-/// of each, taken from the parsed tree, so a byte order mark or a `#!` line shifts nothing.
-struct Entry<'a> {
-    name: &'a str,
-    found: bool,
-    bodies: Vec<proc_macro2::TokenStream>,
-}
-
-impl<'ast> Visit<'ast> for Entry<'_> {
-    visit_each!(|me, node, walk| {
-        me.take(&node.sig, &node.attrs, &node.block);
-        walk(me, node);
-    });
-
-    /// A trait method is called through the trait, which no call graph or token scan sees.
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        self.found |= node.trait_.is_some() && names_a_method(node, self.name);
-        syn::visit::visit_item_impl(self, node);
-    }
-}
-
-impl Entry<'_> {
-    /// Notes a function called `name`: whether something outside calls it, and where its body is.
-    fn take(&mut self, sig: &syn::Signature, attrs: &[syn::Attribute], block: &syn::Block) {
-        if sig.ident == self.name {
-            self.found |= called_from_outside(self.name, attrs);
-            self.bodies.push(block.to_token_stream());
-        }
-    }
-}
-
-fn names_a_method(block: &syn::ItemImpl, name: &str) -> bool {
-    block
-        .items
-        .iter()
-        .any(|item| matches!(item, syn::ImplItem::Fn(method) if method.sig.ident == name))
-}
-
-/// Whether `name` is `main`, or its attributes export it, hand it to a harness or another language,
-/// or allow `dead_code`.
-fn called_from_outside(name: &str, attrs: &[syn::Attribute]) -> bool {
-    name == "main" || attrs.iter().any(excuses)
-}
-
-/// Attributes that hand a function to something outside this crate: an exported symbol, a bench,
-/// kani, or bounded-proof harness, a binding another language calls, or a `no_std` runtime hook.
-const BY_NAME: [&str; 11] = [
-    "no_mangle",
-    "panic_handler",
-    "alloc_error_handler",
-    "export_name",
-    "bench",
-    "proof",
-    "bounded",
-    "pyfunction",
-    "pymodule",
-    "wasm_bindgen",
-    "napi",
-];
-
-/// Attributes on an `impl` block that hand every method in it to another language, or to a
-/// checker: proofhouse's `#[design]` runs each `#[action]`, `#[invariant]` and `#[reach]`.
-const BY_BLOCK: [&str; 6] = [
-    "design",
-    "pymethods",
-    "pyclass",
-    "wasm_bindgen",
-    "napi",
-    "napi_derive",
-];
-
-/// Whether a block's attributes hand its methods outside the crate, as `#[pymethods]` does.
-fn bound_to_another_language(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path()
-            .segments
-            .last()
-            .is_some_and(|last| BY_BLOCK.contains(&last.ident.to_string().as_str()))
-    })
-}
-
-/// The last word of a path: `no_mangle` for `#[no_mangle]`.
-fn last_word(path: &syn::Path) -> Option<String> {
-    path.segments.last().map(|last| last.ident.to_string())
-}
-
-/// The word an attribute goes by. Edition 2024 writes an exported symbol as `#[unsafe(no_mangle)]`,
-/// so `unsafe(..)` goes by the export it wraps, and by nothing when it wraps no export.
-fn word_of(attr: &syn::Attribute) -> Option<String> {
-    let word = last_word(attr.path())?;
-    if word != "unsafe" {
-        return Some(word);
-    }
-    let list = attr.meta.require_list().ok()?;
-    let inner: syn::Meta = list.parse_args().ok()?;
-    last_word(inner.path()).filter(|word| matches!(word.as_str(), "no_mangle" | "export_name"))
-}
-
-fn excuses(attr: &syn::Attribute) -> bool {
-    let Some(word) = word_of(attr) else {
-        return false;
-    };
-    if word == "allow" || word == "expect" {
-        return attr
-            .meta
-            .require_list()
-            .is_ok_and(|list| list.tokens.to_string().contains("dead_code"));
-    }
-    BY_NAME.contains(&word.as_str()) || word.ends_with("test") || word.starts_with("proc_macro")
-}
-
-impl Definitions {
-    fn take(&mut self, vis: &syn::Visibility, sig: &syn::Signature, attrs: &[syn::Attribute]) {
-        if self.exported || !matches!(vis, syn::Visibility::Inherited) {
-            return;
-        }
-        let name = sig.ident.to_string();
-        if called_from_outside(&name, attrs) {
-            return;
-        }
-        self.found
-            .push((name, line_number(sig.ident.span().start().line)));
-    }
-}
-
-impl<'ast> Visit<'ast> for Definitions {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let was = self.exported;
-        self.exported = was || !matches!(node.vis, syn::Visibility::Inherited);
-        prodlines::visit_mod_unless(self, node, &prodlines::is_test_gated);
-        self.exported = was;
-    }
-
-    visit_each!(|me, node, walk| {
-        me.take(&node.vis, &node.sig, &node.attrs);
-        walk(me, node);
-    });
-
-    /// Skips trait impls, reached through the trait, and blocks bound to another language.
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if node.trait_.is_some() || bound_to_another_language(&node.attrs) {
-            return;
-        }
-        syn::visit::visit_item_impl(self, node);
-    }
 }
 
 #[cfg(test)]
@@ -353,13 +202,15 @@ mod tests {
     use super::*;
     use crate::testdir::Held;
 
-    fn defined(src: &str) -> Vec<String> {
-        read(src)
-            .unwrap()
+    /// Asserts that the names `src` defines are `expected`, and names `case` when they are not.
+    fn assert_defined(src: &str, expected: &[&str], case: &str) {
+        let found = read(src).unwrap();
+        let names: Vec<&str> = found
             .defined
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, expected, "{case}");
     }
 
     /// The laws of a proofhouse design are called by the checker alone, so none is dead; a
@@ -369,21 +220,22 @@ mod tests {
         let src = "#[cfg(proofhouse)]\nmod proofs {\n    #[design]\n    impl Meter {\n        \
                    #[action]\n        fn delete_or_restore(&mut self) {}\n        #[invariant]\n        \
                    fn booked_once(&self) -> bool { true }\n    }\n    fn unused() {}\n}\n";
-        assert_eq!(defined(src), ["unused"]);
+        assert_defined(src, &["unused"], "a helper beside a design");
     }
 
     #[test]
     fn a_method_bound_to_another_language_is_called_from_outside_this_crate() {
-        for block in BY_BLOCK {
+        for block in fns::BY_BLOCK {
             let src = format!(
                 "#[{block}]\nimpl Thing {{\n    fn to_arrow(&self) {{}}\n    fn schema(&self) {{}}\n}}\n"
             );
-            assert_eq!(defined(&src), Vec::<String>::new(), "{block}");
+            assert_defined(&src, &[], block);
         }
         // The control: an ordinary block is still judged.
-        assert_eq!(
-            defined("impl Thing {\n    fn to_arrow(&self) {}\n}\n"),
-            vec!["to_arrow".to_string()]
+        assert_defined(
+            "impl Thing {\n    fn to_arrow(&self) {}\n}\n",
+            &["to_arrow"],
+            "ordinary",
         );
     }
 
@@ -395,7 +247,7 @@ mod tests {
             .chain(runtime)
         {
             let src = format!("#[{named}]\nfn build(x: u8) -> u8 {{ x }}\n");
-            assert_eq!(defined(&src), Vec::<String>::new(), "{named}");
+            assert_defined(&src, &[], named);
         }
     }
 
@@ -456,13 +308,11 @@ mod tests {
             ),
         ];
         for (name, reads, files, expected) in cases {
-            let named = reads(&Held::tree(name, &files)).unwrap();
-            let counts: Vec<(&str, u64)> = (named.iter())
-                .filter(|(key, _)| *key != "fn")
-                .map(|(key, n)| (key.as_str(), *n))
-                .collect();
+            let mut named = reads(&Held::tree(name, &files)).unwrap();
+            named.remove("fn");
+            let expected = crate::testdir::keyed(expected);
             assert_eq!(
-                counts, expected,
+                named, expected,
                 "every name but the keyword `fn`, in {name}"
             );
         }
@@ -639,12 +489,12 @@ mod tests {
             ("#[allow(unused_mut)]\nfn probe() {}\n", &["probe"]),
         ];
         for (src, expected) in cases {
-            assert_eq!(defined(src), expected, "{src}");
+            assert_defined(src, expected, src);
         }
         // Edition 2024 wraps an exported symbol's attribute in `unsafe(..)`.
         for exported in ["no_mangle", "export_name = \"hook\""] {
             let src = format!("#[unsafe({exported})]\nunsafe extern \"system\" fn hook() {{}}\n");
-            assert_eq!(defined(&src), Vec::<String>::new(), "{exported}");
+            assert_defined(&src, &[], exported);
         }
     }
 
@@ -742,6 +592,7 @@ mod tests {
         // The parser drops a shebang line, which the token stream still reads.
         let err = read("#!/bin/sh \"\nfn f() {}\n").unwrap_err();
         assert!(err.starts_with("cannot read the token stream"), "{err}");
-        assert!(names_in_test_files(std::path::Path::new("/nonexistent-chock-root")).is_err());
+        let missing = crate::testdir::make("dead-missing").join("missing");
+        assert!(names_in_test_files(&missing).is_err());
     }
 }

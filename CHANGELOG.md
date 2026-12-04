@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-05
+
 - **`chock lsp --with rust-analyzer` runs both servers as one.** An editor that starts one server
   per language gets rust-analyzer's messages and chock's copies together.
 - **A push of a tag on a pushed commit runs no gate.** The pre-push hook reads what git pushes;
@@ -37,6 +39,20 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `#[cfg_attr(miri, ignore = "why")]` say how a test runs, as an import says what a file needs.
   A skip that runs over several lines is a condition, and it still counts. The judged set gives
   the same answer: 1453 found, 1 of 117 non-copies reported.
+
+- **chock builds `syn` and `proc-macro2` once.** With Cargo resolver 1 the macros share them with
+  chock, and both build for size: the Linux binary goes from 5.23 MB to 4.97 MB.
+- **Windows:** a tool that chock kills exits 1 and reads as killed, and `citations` matches a cited
+  path by its parts, not by a `/` in the text.
+- **`dead` counts `#[panic_handler]` and `#[alloc_error_handler]` as entry points.**
+- **`wrappers` leaves a tree that does not exist as it is.** It made the directory for its call
+  graph under any root, so a root that did not exist came into being.
+- **CI keeps the gates' own output when a job fails.**
+- **chock's own code is cleaner.** Since 0.24.0: copied lines 15287 to 494, `codeslop` 1212 to 0,
+  `clone-abuse` 62 to 0, `duplicates` 45 to 2 lines, `splits` 8 to 0, `boundaries` 7 to 0,
+  `padding`, `scan`, `nesting`, `assertions` and `crap` to 0, and `dupdeps` 4 to 0. Gates are
+  declared with `Gate::new`. The copies left are mostly gate declarations and the heads of syntax
+  visitors; a fold of these needs a macro that hides calls.
 
 ## [0.24.0] - 2026-12-03
 

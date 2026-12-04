@@ -36,8 +36,7 @@ fn read(ctx: &Ctx, budget: usize) -> Result<Measurement, String> {
 mod tests {
     use super::*;
     use crate::gates::testing::{Files, Rows};
-    use crate::run::Group;
-    use crate::run::baseline::{Keys, Series};
+    use crate::run::baseline::Series;
     use crate::testdir::Held;
 
     fn over_budget(ctx: &Ctx, budget: usize) -> Result<Series, String> {
@@ -116,17 +115,6 @@ mod tests {
         assert_eq!(
             told.fix.as_deref(),
             Some("move `a` with the items only it uses (2 items, 155 lines) to `src/big/a.rs`")
-        );
-    }
-
-    #[test]
-    fn the_gate_is_a_ratchet_over_items_counted_in_production_lines() {
-        assert_eq!(GATE.name, "bigfiles");
-        assert_eq!(crate::run::rerun(GATE.name), "chock run bigfiles");
-        assert_eq!(GATE.group, Group::Quality);
-        assert_eq!(
-            GATE.kind.ratcheted(),
-            Some((Keys::Items, "production lines"))
         );
     }
 }

@@ -5,6 +5,8 @@ use proc_macro2::{Literal, Span, TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
+use crate::gates::metrics::lean::{Resume, placeholders};
+
 /// The most lines below its binding where a short name may still be read.
 pub(crate) const REACH: u32 = 5;
 
@@ -112,6 +114,20 @@ impl Names {
         }
     }
 
+    /// Visits `body` in a scope of its own, where each of `pats` binds first, and then the guard of
+    /// a guarded one.
+    fn bound_in<'p>(&mut self, pats: impl IntoIterator<Item = &'p syn::Pat>, body: &syn::Expr) {
+        self.scoped(|names| {
+            for pat in pats {
+                names.bind(pat, Site::Elsewhere);
+                if let syn::Pat::Guard(guarded) = pat {
+                    names.conditions(&guarded.guard);
+                }
+            }
+            names.visit_expr(body);
+        });
+    }
+
     /// Visits `body` in a scope of its own, where `enter` binds first.
     fn scoped_block(&mut self, enter: impl FnOnce(&mut Self), body: &syn::Block) {
         self.scoped(|names| {
@@ -197,12 +213,7 @@ impl<'ast> Visit<'ast> for Names {
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.scoped(|names| {
-            node.inputs
-                .iter()
-                .for_each(|input| names.bind(input, Site::Elsewhere));
-            names.visit_expr(&node.body);
-        });
+        self.bound_in(&node.inputs, &node.body);
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
@@ -222,13 +233,7 @@ impl<'ast> Visit<'ast> for Names {
     }
 
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
-        self.scoped(|names| {
-            names.bind(&node.pat, Site::Elsewhere);
-            if let syn::Pat::Guard(guarded) = &node.pat {
-                names.conditions(&guarded.guard);
-            }
-            names.visit_expr(&node.body);
-        });
+        self.bound_in([&node.pat], &node.body);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
@@ -302,13 +307,8 @@ fn line_of(span: Span) -> u32 {
 /// The names a line of a format string reads inline, as `{name}` or `{name:?}`. `{{` is a brace.
 fn inline(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(open) = rest.find('{') {
-        let after = rest.get(open.saturating_add(1)..).unwrap_or_default();
-        if let Some(escaped) = after.strip_prefix('{') {
-            rest = escaped;
-            continue;
-        }
+    for placeholder in placeholders(line, Resume::Inside) {
+        let after = placeholder.strip_prefix('{').unwrap_or_default();
         let end = after
             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
@@ -319,7 +319,6 @@ fn inline(line: &str) -> Vec<&str> {
         if closed && !name.is_empty() {
             out.push(name);
         }
-        rest = after;
     }
     out
 }

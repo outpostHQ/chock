@@ -27,13 +27,9 @@ impl Kept {
     /// What the file keeps, and nothing with no file. A file that does not parse, or an entry
     /// without a reason, leaves no escape that can be judged.
     pub(super) fn read(root: &Path) -> Result<Self, String> {
-        let text = match std::fs::read_to_string(root.join(FILE)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(format!("{FILE}: {e}")),
-        };
-        let entries: Vec<Entry> =
-            serde_json::from_str(&text).map_err(|e| format!("{FILE}: {e}"))?;
+        let entries: Vec<Entry> = crate::gates::metrics::parsed_if_there(root, FILE, |text| {
+            serde_json::from_str(text).map_err(|e| format!("{FILE}: {e}"))
+        })?;
         let mut kept = Self::default();
         for Entry { path, text, reason } in entries {
             if reason.trim().is_empty() {
@@ -77,8 +73,9 @@ impl Kept {
 mod tests {
     use super::*;
 
-    fn kept(json: &str) -> Result<Kept, String> {
-        let held = crate::testdir::Held::tree("gate-admits-reasons", &[(FILE, json)]);
+    /// What a tree of `files` keeps.
+    fn kept(files: &[(&str, &str)]) -> Result<Kept, String> {
+        let held = crate::testdir::Held::tree("gate-admits-reasons", files);
         Kept::read(&held.root)
     }
 
@@ -90,7 +87,7 @@ mod tests {
             {"path": "a.rs", "text": "kani::assume(x < 3);", "reason": "bounds it again"},
             {"path": "b.lean", "text": "axiom c : False", "reason": "gone since"}
         ]"#;
-        let mut kept = kept(json).unwrap();
+        let mut kept = kept(&[(FILE, json)]).unwrap();
         assert!(kept.take("a.rs", "    kani::assume(x < 3);"));
         assert!(kept.take("a.rs", "kani::assume(x < 3);"));
         assert!(!kept.take("a.rs", "kani::assume(x < 3);"));
@@ -103,17 +100,15 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn no_file_keeps_nothing_and_a_bad_file_or_a_blank_reason_judges_nothing() {
-        let none = crate::testdir::Held::tree("gate-admits-no-reasons", &[("a.rs", "")]);
-        assert_eq!(Kept::read(&none.root).unwrap().unused(), []);
+        assert_eq!(kept(&[("a.rs", "")]).unwrap().unused(), []);
         let blank = r#"[{"path": "a.rs", "text": "x", "reason": " "}]"#;
-        assert!(kept(blank).unwrap_err().contains("gives no reason"));
+        let refused = kept(&[(FILE, blank)]).unwrap_err();
+        assert!(refused.contains("gives no reason"), "{refused}");
         let unknown = r#"[{"path": "a.rs", "text": "x", "reason": "r", "why": "w"}]"#;
-        assert!(kept(unknown).unwrap_err().contains("unknown field `why`"));
-        assert!(kept("{").unwrap_err().starts_with(FILE));
-        let folder = crate::testdir::Held::tree(
-            "gate-admits-reasons-folder",
-            &[(".chock/escapes.json/a", "")],
-        );
-        assert!(Kept::read(&folder.root).unwrap_err().starts_with(FILE));
+        let refused = kept(&[(FILE, unknown)]).unwrap_err();
+        assert!(refused.contains("unknown field `why`"), "{refused}");
+        assert!(kept(&[(FILE, "{")]).unwrap_err().starts_with(FILE));
+        let folder = kept(&[(".chock/escapes.json/a", "")]);
+        assert!(folder.unwrap_err().starts_with(FILE));
     }
 }

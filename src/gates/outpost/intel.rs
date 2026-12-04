@@ -102,9 +102,7 @@ fn unreferenced(ctx: &Ctx) -> Result<Series, String> {
 /// One row per lens, with the sites of any lens counted past its record.
 fn lenses(ctx: &Ctx) -> Result<Measurement, String> {
     let check = super::once(ctx)?;
-    let series = read_lenses(check)?;
-    let findings = check.sites_over(&series, &ctx.record(LENSES.name));
-    Ok(Measurement::of(series, findings))
+    Ok(check.with_sites(read_lenses(check)?, &ctx.record(LENSES.name), Vec::new()))
 }
 
 /// The prefix of every hazard lens; the roster comes from Outpost's response, not a list here.
@@ -171,8 +169,8 @@ struct Dead {
     /// outpost that does not print it may mix them into `found`, so its answer is refused.
     #[serde(default)]
     lines_unknown_callers: Option<u64>,
-    #[serde(default)]
-    unknown: Vec<super::Unread>,
+    #[serde(flatten)]
+    unanswered: super::Unanswered,
 }
 
 #[derive(Deserialize)]
@@ -213,7 +211,7 @@ fn read_unreferenced(out: &exec::Output, ctx: &Ctx) -> Result<Series, String> {
 
 /// Whether what Outpost read of the tree can say that nothing calls an entity.
 fn answers(read: &Dead) -> Result<(), String> {
-    super::answered(&read.unknown)?;
+    super::answered(&read.unanswered.unknown)?;
     if read.files_indexed == 0 {
         return Err(super::nothing_read("reference"));
     }

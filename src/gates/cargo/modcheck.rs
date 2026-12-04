@@ -1,19 +1,19 @@
 //! The `modcheck` gate: every `mod x;` names a file, since a missing one aborts `cargo fmt --all`,
 //! and every module file is declared, since rustc never compiles one that is not.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use syn::ext::IdentExt;
-use syn::spanned::Spanned;
-
-use crate::gates::source::targets::{TARGET_DIRS, join};
+use crate::gates::source::targets::TARGET_DIRS;
 use crate::project;
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
 
 mod expand;
+mod walk;
+mod walked;
+use walked::walked;
 
 /// Counts each `mod` declaration with no file, and each module file that no `mod` declares.
 pub const GATE: Gate = Gate::new(
@@ -146,58 +146,6 @@ fn inspected(tree: &Tree) -> Result<Inspection, String> {
     })
 }
 
-/// Follows each `mod`, `#[path]` and `include!` from every target root of `crates`.
-fn walked(tree: &Tree, crates: &[String]) -> Result<Reach, String> {
-    let mut reach = Reach::default();
-    let mut queue: VecDeque<Site> = crates
-        .iter()
-        .flat_map(|dir| roots(tree, dir))
-        .map(|path| Site {
-            base: base_dir(&path, Role::CrateRoot),
-            path,
-        })
-        .collect();
-
-    while let Some(site) = queue.pop_front() {
-        let held = tree.0.get_key_value(site.path.as_str());
-        if !reach.reached.insert(site.path) {
-            continue;
-        }
-        let Some((path, Some(src))) = held else {
-            continue;
-        };
-        if src.contains(WAIVER) {
-            reach.waived.push(site.base);
-            continue;
-        }
-        let read = reaches(src, &site.base, &beside(path));
-        let Some(found) = super::parsed(read, path, crates, || pulled_in(tree, path))? else {
-            continue;
-        };
-        for (decl, reportable) in found.declarations() {
-            let named = sites(tree, decl);
-            if named.is_empty() && reportable {
-                reach.absent.push(absent(path, decl));
-            }
-            queue.extend(named);
-        }
-        queue.extend(found.spliced);
-    }
-    Ok(reach)
-}
-
-/// A blocker: `cargo fmt --all` aborts on a `mod` with no file, breaking every commit hook.
-fn absent(owner: &str, decl: &Decl) -> Finding {
-    let looked_for = if decl.redirects.is_empty() {
-        format!("{} or {}", flat(decl), nested(decl))
-    } else {
-        decl.redirects.join(" or ")
-    };
-    Finding::at(owner, &format!("names no file — looked for {looked_for}"))
-        .line(decl.line)
-        .item(&decl.name)
-}
-
 /// A file nothing declares is never compiled, so its errors surface only once someone declares it.
 const ORPHAN: &str = "no `mod` declaration reaches this file — rustc never compiles it";
 
@@ -217,137 +165,6 @@ fn compiled(crates: &[String], path: &str) -> bool {
     })
 }
 
-/// Whether another file in the tree `include!`s this one, matched by file name.
-fn pulled_in(tree: &Tree, path: &str) -> bool {
-    let read = tree
-        .0
-        .iter()
-        .filter_map(|(at, src)| Some((at.as_str(), src.as_deref()?)));
-    project::included_elsewhere(read, path)
-}
-
-/// Every file cargo compiles as a crate root of its own: the library, the build script, and each
-/// binary, integration test, example and benchmark target.
-fn roots(tree: &Tree, dir: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for name in ["src/lib.rs", "src/main.rs", "build.rs"] {
-        let path = join(dir, name);
-        if tree.has(&path) {
-            out.insert(path);
-        }
-    }
-    for holder in ["src/bin", "tests", "examples", "benches"] {
-        let holder = join(dir, holder);
-        out.extend(
-            tree.paths()
-                .filter_map(|path| Some((path, project::under(path, &holder)?)))
-                .filter(|(_, rest)| is_target(rest))
-                .map(|(path, _)| path.to_string()),
-        );
-    }
-    out.extend(manifest_targets(tree, dir));
-    out
-}
-
-/// A target directory holds one root per `x.rs` and one per `x/main.rs`; anything deeper is a
-/// module of one of those, not a target of its own.
-fn is_target(rest: &str) -> bool {
-    match rest.split_once('/') {
-        None => Path::new(rest).extension().is_some_and(|ext| ext == "rs"),
-        Some((_, tail)) => tail == "main.rs",
-    }
-}
-
-/// Every `path = "…rs"` a manifest names, in any table. Over-collecting can only excuse a file,
-/// never accuse one.
-fn manifest_targets(tree: &Tree, dir: &str) -> Vec<String> {
-    // A manifest that is not UTF-8 names no target.
-    let manifest = tree.get(&join(dir, "Cargo.toml")).unwrap_or_default();
-    manifest
-        .lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix("path")?;
-            rest.starts_with([' ', '=']).then_some(rest)
-        })
-        .filter_map(quoted)
-        .filter(|value| Path::new(value).extension().is_some_and(|ext| ext == "rs"))
-        .map(|value| normalise(&join(dir, &value)))
-        .collect()
-}
-
-/// The first double-quoted run in a line.
-fn quoted(text: &str) -> Option<String> {
-    let (_, rest) = text.split_once('"')?;
-    let (inside, _) = rest.split_once('"')?;
-    Some(inside.to_string())
-}
-
-/// Where each of a declaration's files sends the walk next.
-fn sites(tree: &Tree, decl: &Decl) -> Vec<Site> {
-    resolve(tree, decl)
-        .into_iter()
-        .map(|path| Site {
-            base: base_dir(&path, Role::Module),
-            path,
-        })
-        .collect()
-}
-
-/// Every file a declaration names that the tree holds. `x.rs` is tried before `x/mod.rs`, the order
-/// rustc resolves them in; a `cfg_attr` redirect names one file per target, so all of them count.
-fn resolve(tree: &Tree, decl: &Decl) -> Vec<String> {
-    if !decl.redirects.is_empty() {
-        return decl
-            .redirects
-            .iter()
-            .filter(|path| tree.has(path))
-            .cloned()
-            .collect();
-    }
-    [flat(decl), nested(decl)]
-        .into_iter()
-        .find(|path| tree.has(path))
-        .into_iter()
-        .collect()
-}
-
-fn flat(decl: &Decl) -> String {
-    normalise(&join(&decl.dir, &format!("{}.rs", decl.name)))
-}
-
-fn nested(decl: &Decl) -> String {
-    normalise(&join(&decl.dir, &format!("{}/mod.rs", decl.name)))
-}
-
-/// What a source file is to its crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
-    /// A target root, such as `src/lib.rs` or `src/main.rs`.
-    CrateRoot,
-    /// A module file that a `mod` declaration reaches.
-    Module,
-}
-
-/// Where a file's children live. A crate root and a `mod.rs` share their own directory; every other
-/// module file owns the directory named after it.
-fn base_dir(path: &str, role: Role) -> String {
-    if role == Role::CrateRoot || stem(path) == "mod" {
-        return beside(path);
-    }
-    path.trim_suffix(".rs").to_string()
-}
-
-/// The directory the file itself sits in, which is the anchor a top-level `#[path]` resolves from.
-fn beside(path: &str) -> String {
-    path.rsplit_once('/')
-        .map_or(String::new(), |(dir, _)| dir.to_string())
-}
-
-fn stem(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.trim_suffix(".rs")
-}
-
 /// `.` and `..` resolved, so a `#[path]` reaching out of its own directory still matches a key.
 fn normalise(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -363,167 +180,11 @@ fn normalise(path: &str) -> String {
     parts.join("/")
 }
 
-/// Everything one file adds to the module graph. Parsed rather than matched: a `mod` in a string
-/// literal or a comment is not a declaration.
-fn reaches(src: &str, base: &str, file_dir: &str) -> Result<Reaches, String> {
-    let file = syn::parse_file(src).map_err(|e| format!("line {}: {e}", e.span().start().line))?;
-    let mut walk = Walk {
-        file_dir,
-        found: Reaches::default(),
-        macros: BTreeMap::new(),
-    };
-    walk.items(&file.items, base, file_dir);
-    Ok(walk.found)
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Reaches {
-    decls: Vec<Decl>,
-    /// Declarations found in a macro's tokens, such as a `mod x;` inside `cfg_if!`, which `syn`
-    /// does not parse.
-    guessed: Vec<Decl>,
-    /// Files spliced in with `include!`, carrying the including module's base, which is where their
-    /// `mod`s resolve from.
-    spliced: Vec<Site>,
-}
-
-impl Reaches {
-    /// Every declaration, with whether to report it when unresolved: only those written in source,
-    /// since a name a macro built may legitimately match no file.
-    fn declarations(&self) -> Vec<(&Decl, bool)> {
-        let source = self.decls.iter().map(|decl| (decl, true));
-        let macros = self.guessed.iter().map(|decl| (decl, false));
-        source.chain(macros).collect()
-    }
-}
-
 /// A file to walk, and the directory its `mod` declarations look in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Site {
     path: String,
     base: String,
-}
-
-/// Walks one file's items. `file_dir` stays fixed because `include!` resolves from the file
-/// holding it, while `dir` moves with each inline `mod`.
-struct Walk<'a> {
-    file_dir: &'a str,
-    found: Reaches,
-    /// The arms of each `macro_rules!` seen so far, by name, for the calls after it.
-    macros: BTreeMap<String, Vec<expand::Arm>>,
-}
-
-impl Walk<'_> {
-    /// An inline `mod x { }` names no file but moves where its children, `#[path]` ones included,
-    /// are looked for.
-    fn items(&mut self, items: &[syn::Item], dir: &str, anchor: &str) {
-        for item in items {
-            if let syn::Item::Mod(item) = item {
-                self.module(item, dir, anchor);
-            } else if let syn::Item::Macro(item) = item {
-                self.splice(&item.mac, dir);
-                self.guess(&item.mac, dir);
-                self.expand(item, dir);
-            }
-        }
-    }
-
-    fn module(&mut self, item: &syn::ItemMod, dir: &str, anchor: &str) {
-        let name = item.ident.unraw().to_string();
-        let redirects = redirects_from(&item.attrs, anchor);
-        let Some((_, inner)) = &item.content else {
-            self.found.decls.push(Decl {
-                name,
-                dir: dir.to_string(),
-                redirects,
-                line: u32::try_from(item.mod_token.span().start().line).unwrap_or(u32::MAX),
-            });
-            return;
-        };
-        let inner_dir = redirects.into_iter().next().unwrap_or(join(dir, &name));
-        self.items(inner, &inner_dir, &inner_dir);
-    }
-
-    /// Records every `mod x;` in a macro's tokens; `cfg_if!` is a common way to declare one module
-    /// per feature.
-    fn guess(&mut self, mac: &syn::Macro, dir: &str) {
-        if mac.path.is_ident("include") {
-            return;
-        }
-        self.guessed(modules_in(&mac.tokens), mac, dir);
-    }
-
-    /// Keeps each `macro_rules!` for the calls after it, and records the modules each call to one
-    /// declares, which resolve from the call.
-    fn expand(&mut self, item: &syn::ItemMacro, dir: &str) {
-        let mac = &item.mac;
-        if let Some(name) = item
-            .ident
-            .as_ref()
-            .filter(|_| mac.path.is_ident("macro_rules"))
-        {
-            self.macros
-                .insert(name.to_string(), expand::arms(&mac.tokens));
-            return;
-        }
-        let Some(arms) = mac
-            .path
-            .get_ident()
-            .and_then(|name| self.macros.get(&name.to_string()))
-        else {
-            return;
-        };
-        let names = expand::modules(arms, &mac.tokens);
-        self.guessed(names, mac, dir);
-    }
-
-    fn guessed(&mut self, names: Vec<String>, mac: &syn::Macro, dir: &str) {
-        let line = u32::try_from(mac.path.span().start().line).unwrap_or(u32::MAX);
-        for name in names {
-            self.found.guessed.push(Decl {
-                name,
-                dir: dir.to_string(),
-                redirects: Vec::new(),
-                line,
-            });
-        }
-    }
-
-    /// Records the file an `include!("x.rs")` splices into this module, which rustc compiles though
-    /// no `mod` names it.
-    fn splice(&mut self, mac: &syn::Macro, dir: &str) {
-        if !mac.path.is_ident("include") {
-            return;
-        }
-        let Ok(named) = mac.parse_body::<syn::LitStr>() else {
-            return;
-        };
-        self.found.spliced.push(Site {
-            path: normalise(&join(self.file_dir, &named.value())),
-            base: dir.to_string(),
-        });
-    }
-}
-
-/// Every path the `#[path]` attributes here could set, resolved from `anchor`, the directory of
-/// the file holding them.
-fn redirects_from(attrs: &[syn::Attribute], anchor: &str) -> Vec<String> {
-    let written = attrs.iter().flat_map(redirects_of);
-    written
-        .map(|value| normalise(&join(anchor, &value)))
-        .collect()
-}
-
-/// The paths one attribute sets: a plain `#[path]`, or every `path = "…"` in a `cfg_attr`, since
-/// chock builds for no particular target.
-fn redirects_of(attr: &syn::Attribute) -> Vec<String> {
-    match &attr.meta {
-        syn::Meta::NameValue(pair) if pair.path.is_ident("path") => {
-            literal(&pair.value).into_iter().collect()
-        }
-        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => redirects_in(&list.tokens),
-        syn::Meta::Path(_) | syn::Meta::List(_) | syn::Meta::NameValue(_) => Vec::new(),
-    }
 }
 
 /// The text of a string literal; `None` for any other expression.
@@ -536,17 +197,6 @@ pub(crate) fn literal(value: &syn::Expr) -> Option<String> {
         return None;
     };
     Some(text.value())
-}
-
-/// Every `path = "…"` in a `cfg_attr`'s arguments, at any depth. Read from tokens because
-/// `syn::Meta` holds those arguments as one opaque list.
-fn redirects_in(tokens: &proc_macro2::TokenStream) -> Vec<String> {
-    scanned(tokens, 3, &assigned_path, &redirects_in)
-}
-
-/// Every `mod x;` in a token stream, at any depth.
-fn modules_in(tokens: &proc_macro2::TokenStream) -> Vec<String> {
-    scanned(tokens, 3, &declared_module, &modules_in)
 }
 
 /// Matches `shape` against every window of `width` tokens, then recurses into each group with
@@ -567,33 +217,14 @@ fn scanned(
     found
 }
 
-/// The text a `path = "…"` window sets.
-fn assigned_path(window: &[proc_macro2::TokenTree]) -> Option<String> {
-    let pair: syn::MetaNameValue = syn::parse2(window.iter().cloned().collect()).ok()?;
-    pair.path
-        .is_ident("path")
-        .then(|| literal(&pair.value))
-        .flatten()
-}
-
-fn declared_module(window: &[proc_macro2::TokenTree]) -> Option<String> {
-    let [
-        proc_macro2::TokenTree::Ident(keyword),
-        proc_macro2::TokenTree::Ident(name),
-        proc_macro2::TokenTree::Punct(end),
-    ] = window
-    else {
-        return None;
-    };
-    (*keyword == "mod" && end.as_char() == ';').then(|| name.unraw().to_string())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::walk::reaches;
+    use super::walked::{Role, base_dir};
     use super::*;
 
-    fn names(src: &str) -> Vec<String> {
-        decls(src).into_iter().map(|decl| decl.name).collect()
+    fn names(found: &[Decl]) -> Vec<&str> {
+        found.iter().map(|decl| decl.name.as_str()).collect()
     }
 
     fn decls(src: &str) -> Vec<Decl> {
@@ -605,12 +236,9 @@ mod tests {
     }
 
     fn tree(files: &[(&str, &str)]) -> Tree {
-        Tree(
-            files
-                .iter()
-                .map(|(path, src)| ((*path).to_string(), Some((*src).to_string())))
-                .collect(),
-        )
+        Tree(crate::gates::testing::keyed_texts(files, |src| {
+            Some(src.to_string())
+        }))
     }
 
     /// `modcheck` finds nothing in `files`: every file there is reached.
@@ -648,7 +276,7 @@ mod tests {
             ),
             ("mod parser; // the one that matters\n", &["parser"]),
         ] {
-            assert_eq!(names(src), declared, "{src}");
+            assert_eq!(names(&decls(src)), declared, "{src}");
         }
     }
 
@@ -659,7 +287,7 @@ mod tests {
         let redirects = &found.first().unwrap().redirects;
         assert_eq!(redirects, &["src/loom/cas_gc_race.rs"]);
         assert_eq!(found.get(1).unwrap().redirects, Vec::<String>::new());
-        assert_eq!(names(src), ["cas_gc_race", "ordinary"]);
+        assert_eq!(names(&found), ["cas_gc_race", "ordinary"]);
     }
 
     #[test]
@@ -676,18 +304,15 @@ mod tests {
         ]);
     }
 
+    /// A path attribute applies only to the next declaration, past an attribute between the two.
     #[test]
     fn a_path_attribute_applies_only_to_the_next_declaration() {
+        let between = decls("#[path = \"a/one.rs\"]\n#[cfg(test)]\n\nmod first;\n");
+        assert_eq!(between.first().unwrap().redirects, ["src/a/one.rs"]);
         let found = decls("#[path = \"a/one.rs\"]\nmod first;\nmod second;\n");
         assert_eq!(found.first().unwrap().redirects, ["src/a/one.rs"]);
         assert_eq!(found.get(1).unwrap().redirects, Vec::<String>::new());
         assert_eq!(found.get(1).unwrap().dir, "src");
-    }
-
-    #[test]
-    fn an_attribute_between_a_path_and_its_declaration_does_not_break_the_redirect() {
-        let found = decls("#[path = \"a/one.rs\"]\n#[cfg(test)]\n\nmod first;\n");
-        assert_eq!(found.first().unwrap().redirects, ["src/a/one.rs"]);
     }
 
     #[test]
@@ -804,7 +429,10 @@ mod tests {
 
     #[test]
     fn a_keyword_module_is_looked_for_under_the_name_without_its_escape() {
-        assert_eq!(names("mod r#async;\nmod r#match;\n"), ["async", "match"]);
+        assert_eq!(
+            names(&decls("mod r#async;\nmod r#match;\n")),
+            ["async", "match"]
+        );
         reached(&[("src/lib.rs", "mod r#async;\n"), ("src/async.rs", "")]);
     }
 
@@ -1147,30 +775,18 @@ mod tests {
         assert_eq!(found.first().unwrap().line, Some(1));
     }
 
+    /// A real tree's missing module blocks at a path relative to its root; a tree whose modules
+    /// all resolve passes, and the modules of a fixture directory are not the crate's own.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn modcheck_reads_a_real_tree_and_reports_paths_relative_to_its_root() {
-        let files = [("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n")];
-        let inspection = crate::gates::testing::inspected("gate-modcheck", inspect, &files);
-        assert_eq!(inspection.debt, Vec::new());
-        crate::gates::testing::first_at(&inspection.blockers, "src/lib.rs", "parser");
-    }
-
-    /// Every module resolves, and the modules of a fixture directory are not the crate's own.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_real_tree_whose_modules_all_resolve_passes() {
-        let cargo = ("Cargo.toml", "");
+        let (cargo, declares) = (("Cargo.toml", ""), ("src/lib.rs", "mod parser;\n"));
         let fixture = ("src/evals/fixtures/before.rs", "mod nothing_here;\n");
-        let trees: [&[(&str, &str)]; 2] = [
-            &[
-                cargo,
-                ("src/lib.rs", "mod parser;\n"),
-                ("src/parser.rs", "fn f() {}\n"),
-            ],
-            &[cargo, ("src/lib.rs", "fn f() {}\n"), fixture],
-        ];
-        crate::gates::testing::each_clean("gate-modcheck", inspect, &trees);
+        let resolved = [cargo, declares, ("src/parser.rs", "fn f() {}\n")];
+        let clean: [&[(&str, &str)]; 2] =
+            [&resolved, &[cargo, ("src/lib.rs", "fn f() {}\n"), fixture]];
+        let blocker = (&[cargo, declares][..], true, "src/lib.rs", "parser");
+        crate::gates::testing::finds_then_clean("gate-modcheck", inspect, blocker, &clean);
     }
 
     /// cargo's output is also named `target`, and the walk once passed over this module's files.

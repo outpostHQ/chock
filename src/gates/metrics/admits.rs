@@ -47,11 +47,7 @@ const ASSUMED: [&str; 3] = ["ASSUME", "ASSUMPTION", "AXIOM"];
 /// A tree with no proof holds no step to count, so the gate stays on in a Rust project.
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let entered = |dir: &str| !project::SKIPPED.contains(&dir) && !FETCHED.contains(&dir);
-    let named = |name: &str, _: &Path| {
-        let extension = Path::new(name).extension().and_then(|it| it.to_str());
-        extension.is_some_and(|it| SCANNED.contains(&it)) && name != "lakefile.lean"
-    };
-    let files = project::walked(&ctx.listing, &ctx.root, &entered, &named)?;
+    let files = project::walked(&ctx.listing, &ctx.root, &entered, &|name, _| scanned(name))?;
     let mut kept = Kept::read(&ctx.root)?;
     let mut covers = Covers::new(&ctx.root, &files);
     let mut details = Details::new();
@@ -90,7 +86,7 @@ fn unkept(
         };
         earlier = (line, nth);
         let mut place = Place::at("escape", shown, u32::try_from(line).unwrap_or(u32::MAX));
-        if Path::new(shown).extension().is_some_and(|ext| ext == "rs") {
+        if extension(shown) == Some("rs") {
             match covers.uncovered(&lines, line, nth)? {
                 Some(why) => place = place.item(&why),
                 None => continue,
@@ -104,7 +100,7 @@ fn unkept(
 
 /// The text of one file, or `None` for a Rust file that is not UTF-8, which holds no proof.
 fn read(path: &Path, shown: &str) -> Result<Option<String>, String> {
-    if Path::new(shown).extension().is_some_and(|ext| ext == "rs") {
+    if extension(shown) == Some("rs") {
         return crate::gates::source::readable(path, shown);
     }
     std::fs::read_to_string(path)
@@ -115,11 +111,21 @@ fn read(path: &Path, shown: &str) -> Result<Option<String>, String> {
 /// The steps of one file with their lines: the escapes of a Rust file, the assumptions of a TLA+
 /// module, the skipped steps of a Lean one.
 fn steps(shown: &str, text: &str) -> Vec<(&'static str, usize)> {
-    match Path::new(shown).extension().and_then(|it| it.to_str()) {
+    match extension(shown) {
         Some("rs") => rust::escapes(text),
         Some("tla") => assumed(text),
         _ => lean::counted(text),
     }
+}
+
+/// Whether a file can hold proof steps: Lake's own build file holds none.
+fn scanned(name: &str) -> bool {
+    extension(name).is_some_and(|it| SCANNED.contains(&it)) && name != "lakefile.lean"
+}
+
+/// What a file's name ends in after its last dot, which says what kind of proof it can hold.
+fn extension(name: &str) -> Option<&str> {
+    Path::new(name).extension().and_then(|it| it.to_str())
 }
 
 /// Each `ASSUME`, `ASSUMPTION` or `AXIOM` at column 0 that names no constant of its module: one that
@@ -148,6 +154,11 @@ mod tests {
     use crate::run::report::Finding;
 
     const BARE: &str = "no `// checked: <crate> <test>` right above it";
+
+    /// What the gate reads in a tree of `files`.
+    fn measured(name: &str, files: &[(&str, &str)]) -> Measurement {
+        measure(&crate::testdir::Held::tree(name, files)).unwrap()
+    }
 
     #[test]
     fn a_tla_assumption_counts_where_it_names_no_constant_of_its_module() {
@@ -198,11 +209,8 @@ mod tests {
         let bare = Place::at("escape", "src/harness.rs", 2).item(BARE);
         assert_eq!(harness.places, [bare]);
         assert_eq!(read.faults, []);
-        let none = crate::testdir::Held::tree("gate-admits-none", &[("src/lib.rs", "")]);
-        assert_eq!(
-            measure(&none).unwrap(),
-            Measurement::of(Series::new(), Vec::new())
-        );
+        let none = measured("gate-admits-none", &[("src/lib.rs", "")]);
+        assert_eq!(none, Measurement::of(Series::new(), Vec::new()));
         let raw = crate::testdir::Held::tree("gate-admits-raw", &[("src/lib.rs", "")]);
         std::fs::write(raw.root.join("Raw.lean"), [0xff, 0xfe]).unwrap();
         assert!(measure(&raw).unwrap_err().starts_with("Raw.lean: "));
@@ -215,7 +223,7 @@ mod tests {
             {"path": "src/h.rs", "text": "kani::assume(n < 9);", "reason": "bounds the loop"},
             {"path": "src/h.rs", "text": "kani::assume(m < 9);", "reason": "a line since gone"}
         ]"#;
-        let ctx = crate::testdir::Held::tree(
+        let read = measured(
             "gate-admits-kept",
             &[
                 (reasons::FILE, reasons),
@@ -225,7 +233,6 @@ mod tests {
                 ),
             ],
         );
-        let read = measure(&ctx).unwrap();
         assert_eq!(
             crate::testdir::rows(&read.series),
             [("src/h.rs#kani::assume", 1)]
@@ -254,7 +261,7 @@ mod tests {
         let package = |name: &str| {
             format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
         };
-        let ctx = crate::testdir::Held::tree(
+        let read = measured(
             "gate-admits-covers",
             &[
                 (
@@ -270,7 +277,6 @@ mod tests {
                 ),
             ],
         );
-        let read = measure(&ctx).unwrap();
         let why = |line, said: &str| Place::at("escape", "law/src/lib.rs", line).item(said);
         let missing = "`// checked: app no_such_test`: crate `app` defines no test `no_such_test`";
         let expected = [

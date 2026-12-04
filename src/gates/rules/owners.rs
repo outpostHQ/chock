@@ -2,7 +2,7 @@
 //! through `std::env::var` in two files drifts apart when one of them changes.
 
 use crate::gates::metrics::prodlines::for_each_source;
-use crate::gates::rules::{Aliases, Callee, Pattern, line_of, walk_production};
+use crate::gates::rules::{Aliases, Call, Pattern, each_call, listed_calls, walk_production};
 use crate::project::config::Owner;
 use crate::run::report::Finding;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
@@ -23,25 +23,9 @@ pub const GATE: Gate = Gate::new(
 .reading(crate::run::verdicts::Reads::tree("owners-v1"));
 
 fn inspect(ctx: &Ctx) -> Result<Inspection, String> {
-    let patterns = patterns(&ctx.owners)?;
+    let patterns = listed_calls(&ctx.owners, "owners", |owner| (&owner.call, &owner.why))?;
     let read = for_each_source(ctx, &|src| reads(src, &patterns))?;
     Ok(Inspection::debt(shared(&read, &ctx.owners)))
-}
-
-/// Each listed call as a pattern. An entry that names no call or gives no reason is refused.
-fn patterns(owners: &[Owner]) -> Result<Vec<Pattern>, String> {
-    crate::gates::listed(owners, "call", "owners")?;
-    owners
-        .iter()
-        .map(|owner| {
-            let pattern = Pattern::of(&owner.call)
-                .ok_or_else(|| format!("the `owners` entry `{}` names no call", owner.call))?;
-            if owner.why.trim().is_empty() {
-                return Err(format!("the `owners` call `{}` gives no `why`", owner.call));
-            }
-            Ok(pattern)
-        })
-        .collect()
 }
 
 /// One read: the listed call by its place in `owners`, the value it reads, and the line.
@@ -65,13 +49,13 @@ struct Reads<'a> {
 }
 
 impl Reads<'_> {
-    fn read(&mut self, callee: &Callee, value: Option<String>, line: u32) {
-        let Some(value) = value else {
+    fn read(&mut self, Call { callee, line, .. }: Call, first: Option<&syn::Expr>) {
+        let Some(value) = first.and_then(value) else {
             return;
         };
         let value: Rc<str> = value.into();
         for (index, pattern) in self.patterns.iter().enumerate() {
-            if pattern.calls(callee) {
+            if pattern.calls(&callee) {
                 self.seen.push((index, Rc::clone(&value), line));
             }
         }
@@ -79,19 +63,8 @@ impl Reads<'_> {
 }
 
 impl<'ast> Visit<'ast> for Reads<'_> {
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let Some(callee) = Callee::of(node, &self.aliases) {
-            let line = line_of(node.paren_token.span.open());
-            self.read(&callee, node.args.first().and_then(value), line);
-        }
-        syn::visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let callee = Callee::Method(node.method.to_string());
-        let line = line_of(node.method.span());
-        self.read(&callee, node.args.first().and_then(value), line);
-        syn::visit::visit_expr_method_call(self, node);
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        each_call(self, node, |me| &me.aliases, Self::read);
     }
 }
 
@@ -204,7 +177,8 @@ mod tests {
     }
 
     #[test]
-    fn each_read_of_a_value_two_files_read_is_found_and_names_the_files() {
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn each_read_of_a_value_two_production_files_read_is_found_and_names_the_files() {
         let owners = [owner("std::env::var"), owner(".lookup")];
         let path = || Rc::from("\"PATH\"");
         let read = |shown: &str, reads: Vec<Read>| (shown.to_string(), reads);
@@ -235,35 +209,6 @@ mod tests {
                 format!("src/e.rs:5: {home_told}"),
             ]
         );
-    }
-
-    #[test]
-    fn an_entry_names_a_call_and_gives_a_reason() {
-        assert_eq!(
-            patterns(&[]).unwrap_err(),
-            "no call is listed under `owners` in .chock/config.json"
-        );
-        assert_eq!(
-            patterns(&[owner("::")]).unwrap_err(),
-            "the `owners` entry `::` names no call"
-        );
-        let unexplained = Owner {
-            why: String::new(),
-            ..owner("env::var")
-        };
-        assert_eq!(
-            patterns(&[unexplained]).unwrap_err(),
-            "the `owners` call `env::var` gives no `why`"
-        );
-        assert_eq!(
-            patterns(&[owner("env::var")]).unwrap(),
-            [Pattern::Path(vec!["env".to_string(), "var".to_string()])]
-        );
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn the_gate_reads_every_production_file() {
         let mut held = crate::testdir::Held::tree(
             "owners-tree",
             &[
@@ -278,6 +223,7 @@ mod tests {
                 ("tests/end.rs", "fn t() { std::env::var(\"HOST\"); }\n"),
             ],
         );
+        assert!(inspect(&held).is_err(), "nothing is listed");
         held.owners = vec![owner("std::env::var")];
         let debt = inspect(&held).unwrap().debt;
         let mut lines: Vec<String> = debt
@@ -286,7 +232,31 @@ mod tests {
             .collect();
         lines.sort();
         assert_eq!(lines, ["src/b.rs:Some(1)", "src/lib.rs:Some(2)"]);
-        held.owners = Vec::new();
-        assert!(inspect(&held).is_err());
+    }
+
+    #[test]
+    fn an_entry_names_a_call_and_gives_a_reason() {
+        let patterns =
+            |owners: &[Owner]| listed_calls(owners, "owners", |owner| (&owner.call, &owner.why));
+        assert_eq!(
+            patterns(&[]).unwrap_err(),
+            "no call is listed under `owners` in .chock/config.json"
+        );
+        assert_eq!(
+            patterns(&[owner("::")]).unwrap_err(),
+            "the `owners` entry `::` names no call"
+        );
+        let unexplained = Owner {
+            why: String::new(),
+            ..owner("env::var")
+        };
+        assert_eq!(
+            patterns(&[unexplained]).unwrap_err(),
+            "the `owners` entry `env::var` gives no `why`"
+        );
+        assert_eq!(
+            patterns(&[owner("env::var")]).unwrap(),
+            [Pattern::Path(vec!["env".to_string(), "var".to_string()])]
+        );
     }
 }

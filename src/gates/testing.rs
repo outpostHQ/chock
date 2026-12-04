@@ -1,5 +1,6 @@
 //! What the tests of several gates share.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::exec;
@@ -109,6 +110,29 @@ pub(crate) fn each_clean(
         let found = inspected(name, inspect, files);
         assert_eq!(found, Inspection::default(), "{files:?}");
     }
+}
+
+/// Asserts that `inspect` finds in a scratch tree of `files` first an `item` at `file`, as a blocker
+/// where `blocks` and as debt where not, with none of the other kind; and nothing in each of `clean`.
+pub(crate) fn finds_then_clean(
+    name: &str,
+    inspect: fn(&Ctx) -> Result<Inspection, String>,
+    (files, blocks, file, item): (Files<'_>, bool, &str, &str),
+    clean: &[Files<'_>],
+) {
+    let mut found = inspected(name, inspect, files);
+    if blocks {
+        std::mem::swap(&mut found.debt, &mut found.blockers);
+    }
+    assert_eq!(found.blockers, Vec::new());
+    first_at(&found.debt, file, item);
+    each_clean(name, inspect, clean);
+}
+
+/// The files of `files` keyed by path, each text as `held` keeps it.
+pub(crate) fn keyed_texts<V>(files: Files<'_>, held: fn(&str) -> V) -> BTreeMap<String, V> {
+    let keyed = |(path, src): &(&str, &str)| ((*path).to_string(), held(src));
+    files.iter().map(keyed).collect()
 }
 
 /// Asserts that the first of `found` is at `file` and names `item`.

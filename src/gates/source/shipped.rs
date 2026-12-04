@@ -115,12 +115,14 @@ mod tests {
         assert!(core.contains("default"));
     }
 
+    /// A feature a shipped member turns on reaches shipped code, and so does whatever it enables
+    /// through the package's own table; one no edge and no default names is test-only.
     #[test]
     fn a_feature_a_shipped_member_turns_on_reaches_shipped_code() {
         let held = reached(WORKSPACE, &[]).unwrap();
-        assert!(held.get("crates/core").unwrap().contains("test-utils"));
-        // And whatever that feature itself enables, through the package's own table.
-        assert!(held.get("crates/core").unwrap().contains("fixtures"));
+        let core = held.get("crates/core").unwrap();
+        let found = ["test-utils", "fixtures", "loom-tests"].map(|feature| core.contains(feature));
+        assert_eq!(found, [true, true, false], "{core:?}");
     }
 
     #[test]
@@ -139,12 +141,6 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_no_edge_and_no_default_names_is_test_only() {
-        let held = reached(WORKSPACE, &[]).unwrap();
-        assert!(!held.get("crates/core").unwrap().contains("loom-tests"));
-    }
-
-    #[test]
     fn a_members_own_default_features_ship_because_building_it_enables_them() {
         let alone = r#"{"workspace_root": "/w", "workspace_members": ["a 0.1.0"], "packages": [
           {"id": "a 0.1.0", "name": "a", "manifest_path": "/w/Cargo.toml",
@@ -154,28 +150,27 @@ mod tests {
         assert!(root.contains("shipped") && !root.contains("helper"));
     }
 
-    #[test]
-    fn a_feature_entry_naming_another_crate_does_not_reach_a_feature_of_this_one() {
-        let table = BTreeMap::from([
-            (
-                "default".to_string(),
-                vec!["serde/std".to_string(), "dep:rand".to_string()],
-            ),
-            ("std".to_string(), Vec::new()),
-        ]);
-        let found = closure(&BTreeSet::from(["default".to_string()]), &table);
-        assert_eq!(found, BTreeSet::from(["default".to_string()]));
-    }
-
-    /// A name met again ends only its own branch of the walk.
+    /// An entry naming another crate reaches no feature of this one, and a table that points at
+    /// itself still finishes: a name met again ends only its own branch of the walk.
     #[test]
     fn a_feature_table_that_points_at_itself_still_finishes() {
-        let table = BTreeMap::from([
-            ("a".to_string(), vec!["d".to_string(), "b".to_string()]),
-            ("b".to_string(), vec!["a".to_string()]),
-        ]);
-        let found = closure(&BTreeSet::from(["a".to_string()]), &table);
-        assert_eq!(found, BTreeSet::from(["a", "b", "d"].map(String::from)));
+        use crate::testdir::owned;
+        type Table<'a> = &'a [(&'a str, &'a [&'a str])];
+        let cases: [(Table<'_>, &str, &[&str]); 2] = [
+            (
+                &[("default", &["serde/std", "dep:rand"]), ("std", &[])],
+                "default",
+                &["default"],
+            ),
+            (&[("a", &["d", "b"]), ("b", &["a"])], "a", &["a", "b", "d"]),
+        ];
+        for (entries, start, reached) in cases {
+            let table = entries
+                .iter()
+                .map(|(name, to)| ((*name).to_string(), owned(to)));
+            let found = closure(&owned(&[start]), &table.collect());
+            assert_eq!(found, owned(reached), "{entries:?}");
+        }
     }
 
     #[test]

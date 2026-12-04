@@ -8,8 +8,8 @@ use std::path::Path;
 use crate::project::workspace::{Metadata, Package};
 
 use crate::gates::source::NEVER_SHIPPED;
-use crate::project;
 use crate::project::release::{self, Release};
+use crate::project::{self, MANIFEST};
 use crate::run::report::Finding;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
@@ -31,8 +31,6 @@ pub const GATE: Gate = Gate::new(
 )
 .reading(Reads::cargo("profile-v1"));
 
-const MANIFEST: &str = "Cargo.toml";
-
 /// Read from the workspace root only, because cargo ignores `[profile]` in a member manifest.
 const RELEASE: &str = "profile.release";
 
@@ -50,7 +48,7 @@ fn check(ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 /// The gate's findings, split by whether they fail it; notes are only advisory.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Review {
     /// The findings that fail the gate.
     pub failures: Vec<Finding>,
@@ -98,11 +96,16 @@ pub struct Sources {
     pub promises: BTreeMap<String, Release>,
 }
 
+/// Parses `text` as TOML, naming `file` in the error.
+fn parsed(file: &str, text: &str) -> Result<Doc, String> {
+    parse(text).map_err(|e| format!("{file}: {e}"))
+}
+
 /// Applies every rule to the gathered text. A file that does not parse is an error, never a pass.
 /// # Errors
 /// Returns `Err` when a manifest, the cargo config or the clippy config does not parse.
 pub fn review(sources: &Sources) -> Result<Review, String> {
-    let root = parse(&sources.root).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let root = parsed(MANIFEST, &sources.root)?;
     let mut review = Review::default();
     release_profile(&root, sources, &mut review);
     lints(sources, &root, &mut review)?;
@@ -226,7 +229,7 @@ fn dev_profile(doc: &Doc) -> Vec<Finding> {
 
 /// The directories `[workspace] exclude` keeps out of this workspace, as the manifest writes them.
 pub(crate) fn excluded_members(manifest: &str) -> Result<Vec<String>, String> {
-    let doc = parse(manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let doc = parsed(MANIFEST, manifest)?;
     Ok(match doc.get("workspace.exclude") {
         Some(Value::List(dirs)) => dirs
             .iter()
@@ -346,7 +349,7 @@ fn lint_tables(sources: &Sources, root: &Doc, review: &mut Review) -> Result<(),
     // The promise of each member that inherits the workspace lints.
     let mut inheriting = Vec::new();
     for (path, text) in &sources.members {
-        let doc = parse(text).map_err(|e| format!("{path}: {e}"))?;
+        let doc = parsed(path, text)?;
         let promise = project::crate_dir(path).and_then(|dir| sources.promises.get(&dir).copied());
         if doc.get("lints.workspace") == Some(&Value::Bool(true)) {
             inheriting.push(promise);
@@ -415,7 +418,7 @@ fn rustflags(sources: &Sources, review: &mut Review) -> Result<(), String> {
     let Some((file, text)) = &sources.config else {
         return Ok(());
     };
-    let doc = parse(text).map_err(|e| format!("{file}: {e}"))?;
+    let doc = parsed(file, text)?;
     let carry_flags = doc.keys.iter().filter(|(key, _)| {
         key.as_str() == "build.rustflags"
             || (key.starts_with("target.") && key.ends_with(".rustflags"))
@@ -908,19 +911,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_release_profile_that_turns_overflow_checks_off_is_reported() {
-        let manifest = FREE.replace("overflow-checks = true", "overflow-checks = false");
-        assert_eq!(
-            settings(&from(&manifest)),
-            ["profile.release.overflow-checks"]
-        );
-    }
-
     /// cargo's release default wraps on overflow too, so an absent key is advised once and never
-    /// failed; `true` says nothing, and `false` fails as the test above shows.
+    /// failed; `true` says nothing, and `false` fails.
     #[test]
     fn a_release_profile_that_leaves_overflow_checks_unwritten_is_advised_and_never_failed() {
+        let off = FREE.replace("overflow-checks = true", "overflow-checks = false");
+        assert_eq!(settings(&from(&off)), ["profile.release.overflow-checks"]);
         let unwritten = from(&FREE.replace("overflow-checks = true\n", ""));
         assert_eq!(failures(&unwritten), Vec::<String>::new());
         assert_eq!(
@@ -942,31 +938,26 @@ mod tests {
         assert_eq!(settings(&with_members(&[member])), Vec::<String>::new());
     }
 
+    /// Aborting on panic and optimising for size are each advised and never fail the gate;
+    /// optimising for speed says nothing at all.
     #[test]
     fn aborting_on_panic_is_an_advisory_and_never_fails_the_gate() {
-        let manifest = format!("{FREE}panic = \"abort\"\n");
-        let review = review(&from(&manifest)).unwrap();
-        assert!(review.failures.is_empty(), "{:?}", review.failures);
-        assert_eq!(
-            review.notes.first().unwrap().render(),
-            "Cargo.toml:6: advisory, profile.release.panic: `panic = \"abort\"` removes \
-             unwinding: a panic can no longer be caught and destructors stop running"
-        );
-    }
-
-    #[test]
-    fn optimising_for_size_is_an_advisory_and_never_fails_the_gate() {
-        let manifest = format!("{FREE}opt-level = \"z\"\n");
-        let review = review(&from(&manifest)).unwrap();
-        assert!(review.failures.is_empty(), "{:?}", review.failures);
-        let note = review.notes.first().unwrap().render();
-        assert!(note.contains("optimises for size"), "{:?}", review.notes);
-    }
-
-    #[test]
-    fn optimising_for_speed_says_nothing_at_all() {
-        let manifest = format!("{FREE}opt-level = 3\n");
-        assert_eq!(review(&from(&manifest)).unwrap().notes, Vec::new());
+        let abort = "Cargo.toml:6: advisory, profile.release.panic: `panic = \"abort\"` removes \
+                     unwinding: a panic can no longer be caught and destructors stop running";
+        let cases = [
+            ("panic = \"abort\"", Some(abort)),
+            ("opt-level = \"z\"", Some("optimises for size")),
+            ("opt-level = 3", None),
+        ];
+        for (line, said) in cases {
+            let review = review(&from(&format!("{FREE}{line}\n"))).unwrap();
+            assert!(review.failures.is_empty(), "{line}: {:?}", review.failures);
+            let note = review.notes.first().map_or_default(Finding::render);
+            match said {
+                Some(said) => assert!(note.contains(said), "{line}: {note}"),
+                None => assert_eq!(note, "", "{line}"),
+            }
+        }
     }
 
     fn dev_advice(root: &str) -> Vec<String> {
@@ -978,22 +969,15 @@ mod tests {
             .collect()
     }
 
-    /// No `[profile.dev]` is cargo's default: full debug information, passed through the linker.
-    #[test]
-    fn a_manifest_without_a_dev_profile_is_advised_both_debug_info_wins() {
-        assert_eq!(
-            dev_advice(FREE),
-            [
-                "advisory, profile.dev.debug",
-                "advisory, profile.dev.split-debuginfo"
-            ]
-        );
-    }
-
-    /// Line tables, or no debug information whatever build scripts use, need no advice; full
-    /// information already split off the link is advised only to trim it.
+    /// No `[profile.dev]` gets both debug wins; line tables, or no debug information whatever build
+    /// scripts use, need no advice; full information split off the link is advised to trim it.
     #[test]
     fn a_dev_profile_is_advised_only_the_debug_information_win_it_declines() {
+        let both = [
+            "advisory, profile.dev.debug",
+            "advisory, profile.dev.split-debuginfo",
+        ];
+        assert_eq!(dev_advice(FREE), both);
         let off = "debug = 0\n\n[profile.dev.build-override]\nopt-level = 0\n";
         for quiet in ["debug = \"line-tables-only\"\n", off] {
             let manifest = format!("[profile.dev]\n{quiet}");
@@ -1106,7 +1090,7 @@ mod tests {
     }
 
     /// Each spelling of a flag that caps every lint, allows every warning or turns overflow checks
-    /// off.
+    /// off, in an array or in one string split into arguments.
     #[test]
     fn rustflags_allowing_every_warning_or_unchecked_overflow_are_reported_however_spelled() {
         let (warnings, overflow) = ("\"-A warnings\"", "\"-C overflow-checks=off\"");
@@ -1118,6 +1102,10 @@ mod tests {
             ("[\"-C\", \"overflow-checks=off\"]", overflow),
             ("[\"-Coverflow-checks=no\"]", overflow),
             ("[\"--codegen=overflow-checks=0\"]", overflow),
+            (
+                "\"-D dead_code --cap-lints allow\"",
+                "\"--cap-lints allow\"",
+            ),
         ] {
             let sources = with_config(&format!("[build]\nrustflags = {flags}\n"));
             assert!(
@@ -1154,16 +1142,6 @@ mod tests {
     fn a_rustflags_array_spanning_several_lines_is_read_whole() {
         let config = "[build]\nrustflags = [\n  \"-D\",\n  \"warnings\",\n  \"-Awarnings\",\n]\n";
         assert_eq!(settings(&with_config(config)), ["build.rustflags"]);
-    }
-
-    #[test]
-    fn rustflags_written_as_one_string_are_split_into_arguments() {
-        let sources = with_config("[build]\nrustflags = \"-D dead_code --cap-lints allow\"\n");
-        assert!(
-            failure(&sources).contains("\"--cap-lints allow\""),
-            "{:?}",
-            failures(&sources)
-        );
     }
 
     #[test]

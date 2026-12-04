@@ -20,11 +20,7 @@ pub const GATE: Gate = Gate::new(
     "a GitHub Actions workflow or action runs an action or an image by a name that its owner \
      can move",
 )
-.reading(
-    Reads::tree_and(&[])
-        .versioned("workflows-v1")
-        .only(read_by_github),
-);
+.reading(Reads::tree("workflows-v1").only(read_by_github));
 
 fn check(ctx: &Ctx) -> Result<Outcome, String> {
     let mut found = Vec::new();

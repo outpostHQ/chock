@@ -3,18 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::str::FromStr;
 
-use crate::project::workspace::{Metadata, Package};
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use syn::visit::Visit;
+use proc_macro2::{Literal, TokenStream, TokenTree};
 
-use crate::gates::source::targets::{TARGET_DIRS, join};
 use crate::project;
-use crate::project::{MANIFEST, crate_dir};
-use crate::run::report::Finding;
+use crate::project::workspace::{Dependency, Package};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Inspection, Kind};
+
+mod faults;
+use faults::faults;
 
 /// Fails a declared feature that nothing reaches, or a `cfg(feature)` the package never declares.
 pub const GATE: Gate = Gate::new(
@@ -40,7 +38,7 @@ impl Package {
         self.dependencies
             .iter()
             .filter(|dependency| dependency.optional)
-            .map(|dependency| dependency.rename.as_deref().unwrap_or(&dependency.name))
+            .map(Dependency::key)
             .collect()
     }
 
@@ -74,305 +72,33 @@ fn read(root: &Path) -> Result<Tree, String> {
     Ok(tree)
 }
 
-/// One site where a `cfg` names a feature.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Site {
-    feature: String,
-    line: u32,
-}
-
-/// What one package's own sources say about features.
-#[derive(Debug, Default)]
-struct Read<'t> {
-    /// Each feature a `cfg` names, to the first line naming it in each file.
-    cfgs: BTreeMap<String, BTreeMap<&'t str, u32>>,
-    /// The `CARGO_FEATURE_…` variables this package's build script writes as literals.
-    env: BTreeSet<String>,
-}
-
-/// Unreferenced and undeclared features of each workspace member. Read from `cargo metadata`, not
-/// the TOML, so `dep:` and the features cargo adds for optional dependencies arrive resolved.
-fn faults(root: &Path, metadata_json: &str, tree: &Tree) -> Result<Vec<Finding>, String> {
-    let metadata = Metadata::parse(metadata_json)?;
-    let members = metadata.owners(root);
-    let reads = sources(tree, &members)?;
-    let silent = Read::default();
-    let mut findings = Vec::new();
-    for (dir, package) in &members {
-        let read = reads.get(dir.as_str()).unwrap_or(&silent);
-        findings.extend(unreferenced(package, read, &join(dir, MANIFEST)));
-        findings.extend(undeclared(package, read));
-    }
-    Finding::sort_by_place(&mut findings);
-    Ok(findings)
-}
-
-/// Whether another file in the tree `include!`s this one, matched by file name.
-fn pulled_in(tree: &Tree, path: &str) -> bool {
-    project::included_elsewhere(
-        tree.iter().map(|(at, src)| (at.as_str(), src.as_str())),
-        path,
-    )
-}
-
-/// What each member's compiled sources say, in one pass over the tree. A crate file that does not
-/// parse stops the gate rather than leaving a feature looking unread.
-fn sources<'a, 't>(
-    tree: &'t Tree,
-    members: &'a [(String, &'a Package)],
-) -> Result<BTreeMap<&'a str, Read<'t>>, String> {
-    let dirs = homes(tree);
-    let mine: BTreeSet<&str> = members.iter().map(|(dir, _)| dir.as_str()).collect();
-    let mut reads: BTreeMap<&str, Read<'t>> = BTreeMap::new();
-    for (path, src) in tree
-        .iter()
-        .filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext == "rs"))
-    {
-        let Some((home, script)) = compiled_by(path, &dirs, &mine) else {
-            continue;
-        };
-        let read = reads.entry(home).or_default();
-        let parsed = super::parsed(cfg_sites(src), path, &dirs, || pulled_in(tree, path));
-        let Some(found) = parsed? else {
-            continue;
-        };
-        for site in found {
-            let seen = read.cfgs.entry(site.feature).or_default();
-            let first = seen.get(path.as_str()).copied().unwrap_or(u32::MAX);
-            seen.insert(path.as_str(), first.min(site.line));
-        }
-        if script {
-            read.env.extend(env_names(src));
-        }
-    }
-    Ok(reads)
-}
-
-/// Every directory holding a manifest, deepest first. One that is no workspace member still owns
-/// its files, which keeps a vendored or excluded crate out of the count.
-fn homes(tree: &Tree) -> Vec<String> {
-    let mut dirs: Vec<String> = tree.keys().filter_map(|path| crate_dir(path)).collect();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
-    dirs
-}
-
-/// The workspace member cargo compiles this file into, and whether it is that package's build
-/// script; `None` when another package owns the file or cargo compiles it nowhere.
-fn compiled_by<'a>(
-    path: &str,
-    dirs: &[String],
-    members: &BTreeSet<&'a str>,
-) -> Option<(&'a str, bool)> {
-    let (home, rest) = dirs
-        .iter()
-        .find_map(|home| Some((home, project::under(path, home)?)))?;
-    let owner = members.get(home.as_str()).copied()?;
-    if rest == BUILD_SCRIPT {
-        return Some((owner, true));
-    }
-    let compiled = TARGET_DIRS
-        .iter()
-        .any(|dir| project::under(rest, dir).is_some());
-    compiled.then_some((owner, false))
-}
-
-/// Declared features that activate nothing and that nothing reaches. `default` and an optional
-/// dependency's implicit feature are exempt.
-fn unreferenced(package: &Package, read: &Read<'_>, manifest: &str) -> Vec<Finding> {
-    let optional = package.optional();
-    let reached = reached(package, read);
-    package
-        .features
-        .iter()
-        .filter(|(feature, activates)| {
-            feature.as_str() != "default"
-                && activates.is_empty()
-                && !optional.contains(feature.as_str())
-                && !reached.contains(feature.as_str())
-        })
-        .map(|(feature, _)| {
-            let message = "declared but nothing reaches it — no cfg names it, \
-                           it activates nothing, and no target requires it";
-            Finding::at(manifest, message).item(&format!("{}: {feature}", package.name))
-        })
-        .collect()
-}
-
-/// The features something reaches: a `cfg`, another feature activating it, a target's
-/// `required-features`, or a build script reading its `CARGO_FEATURE_` variable.
-fn reached<'a>(package: &'a Package, read: &'a Read<'_>) -> BTreeSet<&'a str> {
-    let listed = package
-        .features
-        .values()
-        .flatten()
-        // `dep:serde` and `serde/derive` name a dependency, not a feature of this manifest.
-        .filter(|entry| !entry.contains('/') && !entry.starts_with("dep:"))
-        .map(String::as_str);
-    let required = package
-        .targets
-        .iter()
-        .flat_map(|target| target.required_features.iter().map(String::as_str));
-    let scripted = package
-        .features
-        .keys()
-        .filter(|feature| read.env.contains(&env_name(feature)))
-        .map(String::as_str);
-    read.cfgs
-        .keys()
-        .map(String::as_str)
-        .chain(listed)
-        .chain(required)
-        .chain(scripted)
-        .collect()
-}
-
-/// The build-script variable for a feature: `slow-tests` becomes `CARGO_FEATURE_SLOW_TESTS`.
-fn env_name(feature: &str) -> String {
-    format!(
-        "{ENV_PREFIX}{}",
-        feature.to_ascii_uppercase().replace('-', "_")
-    )
-}
-
-/// `cfg`s naming a feature their package does not declare, so the code behind them never compiles.
-/// Reported once per file, at the first site.
-fn undeclared(package: &Package, read: &Read<'_>) -> Vec<Finding> {
-    let declared = package.declares();
-    read.cfgs
-        .iter()
-        .filter(|(feature, _)| !declared.contains(feature.as_str()))
-        .flat_map(|(feature, sites)| {
-            sites.iter().map(move |(file, line)| {
-                let message = format!(
-                    "no [features] entry and no optional dependency of \"{}\" declares it, \
-                     so this cfg is never true",
-                    package.name
-                );
-                Finding::at(file, &message).line(*line).item(feature)
-            })
-        })
-        .collect()
-}
-
-/// Every feature a `cfg` in one file names. Parsed rather than matched, so a `cfg` in a string or
-/// comment names nothing.
-fn cfg_sites(src: &str) -> Result<Vec<Site>, String> {
-    let file = syn::parse_file(src).map_err(|e| format!("line {}: {e}", e.span().start().line))?;
-    let mut walk = Cfgs::default();
-    walk.visit_file(&file);
-    Ok(walk.sites)
-}
-
-#[derive(Debug, Default)]
-struct Cfgs {
-    sites: Vec<Site>,
-}
-
-impl<'ast> Visit<'ast> for Cfgs {
-    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-        if let syn::Meta::List(list) = &attr.meta
-            && (list.path.is_ident("cfg") || list.path.is_ident("cfg_attr"))
-        {
-            named(list.tokens.clone(), &mut self.sites);
-        }
-        syn::visit::visit_attribute(self, attr);
-    }
-
-    /// Reads `cfg!(…)` as a condition and scans any other macro body, which `syn` leaves as
-    /// tokens, for a `cfg` (`cfg_if!`, `macro_rules!`).
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if mac.path.is_ident("cfg") {
-            named(mac.tokens.clone(), &mut self.sites);
-        } else {
-            gated(mac.tokens.clone(), &mut self.sites);
-        }
-        syn::visit::visit_macro(self, mac);
-    }
-}
-
-/// Every `feature = "…"` in one condition at any depth; one under `not` still counts as named.
-fn named(tokens: TokenStream, out: &mut Vec<Site>) {
-    // Whether the tree before this one is `feature`, and whether the two before are `feature =`.
+/// Each literal in `tokens` and its groups, and whether `key =` stands right before it.
+pub(crate) fn each_literal(tokens: TokenStream, key: &str, each: &mut dyn FnMut(Literal, bool)) {
+    // Whether the tree before this one is `key`, and whether the two before are `key =`.
     let mut after = (false, false);
     for tree in tokens {
-        let follows = after.1;
+        let keyed = after.1;
         let equals = matches!(&tree, TokenTree::Punct(eq) if eq.as_char() == '=');
         after = (
-            matches!(&tree, TokenTree::Ident(key) if key == "feature"),
+            matches!(&tree, TokenTree::Ident(word) if word == key),
             after.0 && equals,
         );
         match tree {
-            TokenTree::Literal(value) if follows => out.extend(site_of(value)),
-            TokenTree::Group(group) => named(group.stream(), out),
-            TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
-        }
-    }
-}
-
-/// The feature a string literal names, at its line; `None` for a literal of another kind.
-fn site_of(value: proc_macro2::Literal) -> Option<Site> {
-    let line = u32::try_from(value.span().start().line).unwrap_or(u32::MAX);
-    let syn::Lit::Str(text) = syn::Lit::new(value) else {
-        return None;
-    };
-    let feature = text.value();
-    Some(Site { feature, line })
-}
-
-/// Finds each `cfg` or `cfg_attr` in loose macro tokens and reads its condition.
-fn gated(tokens: TokenStream, out: &mut Vec<Site>) {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
-    for (at, tree) in trees.iter().enumerate() {
-        let cfg = matches!(tree, TokenTree::Ident(name) if name == "cfg" || name == "cfg_attr");
-        if let TokenTree::Group(group) = tree {
-            gated(group.stream(), out);
-        } else if cfg && let Some(condition) = condition(&trees, at) {
-            named(condition, out);
-        }
-    }
-}
-
-/// The parenthesised condition after a `cfg` ident, stepping over the `!` of the macro form.
-fn condition(trees: &[TokenTree], at: usize) -> Option<TokenStream> {
-    let next = trees.get(at.wrapping_add(1))?;
-    let bang = matches!(next, TokenTree::Punct(bang) if bang.as_char() == '!');
-    let holder = if bang {
-        trees.get(at.wrapping_add(2))?
-    } else {
-        next
-    };
-    let TokenTree::Group(group) = holder else {
-        return None;
-    };
-    (group.delimiter() == Delimiter::Parenthesis).then(|| group.stream())
-}
-
-/// Every `CARGO_FEATURE_…` string literal in a build script. Tokens, not the syntax tree, because
-/// the name is often passed to a macro rather than `env::var`.
-fn env_names(src: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    // Only a source that parsed reaches here, so its tokens always lex.
-    literals(TokenStream::from_str(src).unwrap_or_default(), &mut names);
-    names
-}
-
-fn literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
-    for tree in tokens {
-        if let TokenTree::Group(group) = &tree {
-            literals(group.stream(), out);
-        } else if let TokenTree::Literal(value) = tree
-            && let syn::Lit::Str(text) = syn::Lit::new(value)
-            && text.value().starts_with(ENV_PREFIX)
-        {
-            out.insert(text.value());
+            TokenTree::Group(group) => each_literal(group.stream(), key, each),
+            TokenTree::Literal(value) => each(value, keyed),
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::faults::{Site, cfg_sites};
     use super::*;
+    use crate::gates::source::targets::TARGET_DIRS;
     use crate::gates::testing::{FIXTURE, Files};
+    use crate::project::MANIFEST;
+    use crate::run::report::Finding;
 
     const ROOT: &str = "/w";
 
@@ -394,25 +120,14 @@ mod tests {
         )
     }
 
-    fn tree(files: &[(&str, &str)]) -> Tree {
-        files
-            .iter()
-            .map(|(path, src)| ((*path).to_string(), (*src).to_string()))
-            .collect()
+    fn tree(files: Files<'_>) -> Tree {
+        crate::gates::testing::keyed_texts(files, str::to_string)
     }
 
     fn rendered(features: &str, extra: &str, files: &[(&str, &str)]) -> Vec<String> {
         let mut all = vec![(MANIFEST, "")];
         all.extend_from_slice(files);
         Finding::rendered(&faults(root(), &metadata(features, extra), &tree(&all)).unwrap())
-    }
-
-    fn features_of(src: &str) -> Vec<String> {
-        cfg_sites(src)
-            .unwrap()
-            .into_iter()
-            .map(|site| site.feature)
-            .collect()
     }
 
     /// Each case declares a feature that nothing reaches: a name in a string, in a plain source
@@ -592,7 +307,8 @@ mod tests {
                 none,
             ),
         ] {
-            assert_eq!(features_of(src), named, "{src}");
+            let found = cfg_sites(src).unwrap().into_iter().map(|site| site.feature);
+            assert_eq!(found.collect::<Vec<_>>(), named, "{src}");
         }
     }
 
@@ -719,35 +435,25 @@ mod tests {
         }
     }
 
+    /// cargo runs against a real tree and the stale feature is debt; a tree whose features are all
+    /// read passes, and the one cfg of a fixture directory is not the crate's own.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn the_gate_runs_cargo_against_a_real_tree_and_reports_what_it_finds() {
-        let manifest = format!("{FIXTURE}\n[features]\nstale = []\n");
-        let files = [
-            (MANIFEST, manifest.as_str()),
-            ("src/lib.rs", "pub fn f() {}\n"),
-        ];
-        let inspection = crate::gates::testing::inspected("gate-features", inspect, &files);
-        assert_eq!(inspection.blockers, Vec::new());
-        crate::gates::testing::first_at(&inspection.debt, MANIFEST, "fixture: stale");
-    }
-
-    /// Every feature is read, and the one cfg of a fixture directory is not the crate's own.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
-    fn a_real_tree_whose_features_are_all_read_passes() {
-        let live = format!("{FIXTURE}\n[features]\nlive = []\n");
-        let reads = "#[cfg(feature = \"live\")]\npub fn f() {}\n";
+        let [stale, live] =
+            ["stale", "live"].map(|name| format!("{FIXTURE}\n[features]\n{name} = []\n"));
+        let lib = ("src/lib.rs", "pub fn f() {}\n");
+        let reads = ("src/lib.rs", "#[cfg(feature = \"live\")]\npub fn f() {}\n");
         let fixture = "#[cfg(feature = \"tree-sitter-tags\")]\nfn g() {}\n";
-        let trees: [&[(&str, &str)]; 2] = [
-            &[(MANIFEST, live.as_str()), ("src/lib.rs", reads)],
-            &[
-                (MANIFEST, FIXTURE),
-                ("src/lib.rs", "pub fn f() {}\n"),
-                ("src/evals/fixtures/before.rs", fixture),
-            ],
+        let found = [(MANIFEST, stale.as_str()), lib];
+        let fixtures = [
+            (MANIFEST, FIXTURE),
+            lib,
+            ("src/evals/fixtures/before.rs", fixture),
         ];
-        crate::gates::testing::each_clean("gate-features", inspect, &trees);
+        let clean: [Files<'_>; 2] = [&[(MANIFEST, live.as_str()), reads], &fixtures];
+        let debt = (&found[..], false, MANIFEST, "fixture: stale");
+        crate::gates::testing::finds_then_clean("gate-features", inspect, debt, &clean);
     }
 
     /// chock declares no feature, so its own tree must come out clean.

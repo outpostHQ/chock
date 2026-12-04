@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use super::args::split_json;
-use super::{VERSION, cannot_run, emit, usage};
+use super::{VERSION, cannot_run, emit, sweep, usage};
 use crate::gates::metrics::lean::report;
 use crate::run::report::{Format, Verdict};
 use crate::run::{Ctx, baseline::Baseline};
-use crate::{copies, oracle, serve, slop, sweep};
+use crate::{copies, oracle, serve, slop};
 
 /// Why a command stopped with no exit code of its own: its words were wrong, or it could not read.
 enum Stop {

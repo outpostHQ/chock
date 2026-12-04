@@ -89,33 +89,33 @@ mod tests {
         modules(&arms(&rules.parse().unwrap()), &call.parse().unwrap())
     }
 
+    /// Each case is a macro's arm, a call, and the modules the call declares through that arm,
+    /// which it does only where it has the arm's shape.
     #[test]
-    fn each_fragment_kind_the_matcher_reads_takes_its_own_tokens() {
-        let rules = "($a:literal $b:literal $c:literal $l:lifetime $t:tt $m:ident) => { mod $m; };";
-        assert_eq!(names(rules, "-1 true \"s\" 'a { any } name"), ["name"]);
-    }
-
-    #[test]
-    fn a_separator_sits_between_repetitions_and_never_after_the_last() {
-        let rules = "($($m:ident),*) => { $(mod $m;)* };";
-        assert_eq!(names(rules, "a, b"), ["a", "b"]);
-        assert_eq!(names(rules, "a, b,"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_question_mark_repeats_at_most_once_and_a_plus_at_least_once() {
-        let once = "($($m:ident)?) => { $(mod $m;)? };";
-        assert_eq!(names(once, "a"), ["a"]);
-        assert_eq!(names(once, "a b"), Vec::<String>::new());
-        let some = "($($m:ident)+) => { $(mod $m;)+ };";
-        assert_eq!(names(some, ""), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_group_matches_only_a_group_with_the_same_delimiter() {
-        let rules = "([$m:ident]) => { mod $m; };";
-        assert_eq!(names(rules, "[a]"), ["a"]);
-        assert_eq!(names(rules, "(a)"), Vec::<String>::new());
+    fn a_call_declares_modules_only_where_it_has_the_arms_shape() {
+        let separated = "($($m:ident),*) => { $(mod $m;)* };";
+        let (once, group) = (
+            "($($m:ident)?) => { $(mod $m;)? };",
+            "([$m:ident]) => { mod $m; };",
+        );
+        let literal = "(\"kind\" $m:ident) => { mod $m; };";
+        let kinds = "($a:literal $b:literal $c:literal $l:lifetime $t:tt $m:ident) => { mod $m; };";
+        for (rules, call, declared) in [
+            (kinds, "-1 true \"s\" 'a { any } name", &["name"][..]),
+            (separated, "a, b", &["a", "b"]),
+            (separated, "a, b,", &[]),
+            (once, "a", &["a"]),
+            (once, "a b", &[]),
+            ("($($m:ident)+) => { $(mod $m;)+ };", "", &[]),
+            (group, "[a]", &["a"]),
+            (group, "(a)", &[]),
+            (literal, "\"kind\" a", &["a"]),
+            (literal, "\"other\" a", &[]),
+            (literal, "kind a", &[]),
+            ("($m:ident) => { mod $m; };", "r#async", &["async"]),
+        ] {
+            assert_eq!(names(rules, call), declared, "{rules} with {call}");
+        }
     }
 
     #[test]
@@ -125,18 +125,5 @@ mod tests {
         assert_eq!(stopped("($e:expr) => {};"), Vec::<String>::new());
         assert_eq!(stopped("($($e:expr),*) => {};"), Vec::<String>::new());
         assert_eq!(stopped("($($m:ident)) => {};"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_literal_in_a_matcher_matches_only_the_same_literal() {
-        let rules = "(\"kind\" $m:ident) => { mod $m; };";
-        assert_eq!(names(rules, "\"kind\" a"), ["a"]);
-        assert_eq!(names(rules, "\"other\" a"), Vec::<String>::new());
-        assert_eq!(names(rules, "kind a"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_raw_identifier_names_the_module_without_its_prefix() {
-        assert_eq!(names("($m:ident) => { mod $m; };", "r#async"), ["async"]);
     }
 }

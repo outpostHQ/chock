@@ -8,8 +8,8 @@ use std::rc::Rc;
 use serde::Deserialize;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Expr, Ident, ImplItemFn, ItemFn, ItemImpl, ItemMod, ItemTrait, Signature,
-    Stmt, UnOp, Visibility,
+    Attribute, Block, Expr, Ident, ImplItemFn, ItemFn, ItemImpl, ItemTrait, Signature, UnOp,
+    Visibility,
 };
 
 use crate::gates::metrics::{dead, lean, prodlines};
@@ -38,15 +38,9 @@ const FIX: &str = "make each wrapper's call in its one caller, then remove the w
 #[derive(Deserialize)]
 struct Graph {
     #[serde(default)]
-    header: Header,
+    header: super::Unanswered,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
-}
-
-#[derive(Default, Deserialize)]
-struct Header {
-    #[serde(default)]
-    unknown: Vec<super::Unread>,
 }
 
 #[derive(Deserialize)]
@@ -124,8 +118,13 @@ fn exported(
     run: fn(&Path, &[&str]) -> Result<crate::exec::Output, String>,
 ) -> Result<Graph, String> {
     let file = root.join(EXPORTED);
-    // A directory that cannot be made leaves no graph, which the read below reports.
-    drop(file.parent().map(std::fs::create_dir_all));
+    // A tree that does not exist stays so. A directory that cannot be made leaves no graph, which
+    // the read below reports.
+    drop(
+        file.parent()
+            .filter(|_| root.exists())
+            .map(std::fs::create_dir_all),
+    );
     let path = file.to_string_lossy();
     let argv = ["graph", "export", "--format", "json", "--output", &path];
     let read = run(root, &argv).and_then(|out| {
@@ -240,11 +239,12 @@ struct Parsed {
 
 impl Parsed {
     fn of(src: &str) -> Result<Self, String> {
-        let file = prodlines::parse_rust(src)?;
-        let mut shapes = Shapes::default();
-        shapes.visit_file(&file);
+        let mut file = prodlines::parse_rust(src)?;
         let mut sites = lean::Sites::default();
         sites.visit_file(&file);
+        prodlines::drop_gated(&mut file.items, &|it| prodlines::is_test_gated(&it.attrs));
+        let mut shapes = Shapes::default();
+        shapes.visit_file(&file);
         Ok(Parsed {
             shapes: shapes.0,
             calls: sites.0,
@@ -306,10 +306,6 @@ impl Shapes {
 }
 
 impl<'ast> Visit<'ast> for Shapes {
-    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        prodlines::visit_mod_unless(self, node, &prodlines::is_test_gated);
-    }
-
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
         if node.trait_.is_none() {
             visit::visit_item_impl(self, node);
@@ -330,19 +326,15 @@ impl<'ast> Visit<'ast> for Shapes {
 /// The callee when `block` is one expression that makes exactly one call, does no work of its
 /// own, and does not call or name `own`.
 fn one_call(block: &Block, own: &Ident) -> Option<String> {
-    let [Stmt::Expr(tail, _)] = block.stmts.as_slice() else {
-        return None;
-    };
+    let (tail, _) = lean::lone(block)?;
     let mut calls = Calls {
         own,
         callees: Vec::new(),
         other: false,
     };
     calls.visit_expr(tail);
-    match calls.callees.as_slice() {
-        [callee] if !calls.other => Some(callee.clone()),
-        _ => None,
-    }
+    let last = calls.callees.pop();
+    last.filter(|_| calls.callees.is_empty() && !calls.other)
 }
 
 /// The calls an expression makes, and whether it holds anything a wrapper does not.
@@ -477,14 +469,11 @@ mod tests {
                    fn d(x: u32) -> u32 { g(x) }\n\
                    #[cfg(test)] mod tests { fn e(x: u32) -> u32 { g(&x) } }\n\
                    trait U { fn f(&self) -> u32 { g(&self.n) } }\n";
-        let mut shapes = Shapes::default();
-        shapes.visit_file(&prodlines::parse_rust(src).unwrap());
-        let names: Vec<_> = shapes
-            .0
-            .iter()
-            .map(|shape| (shape.name.as_str(), shape.line))
+        let names: Vec<_> = (Parsed::of(src).unwrap().shapes)
+            .into_iter()
+            .map(|shape| (shape.name, shape.line))
             .collect();
-        assert_eq!(names, [("b", 2)]);
+        assert_eq!(names, [("b".to_string(), 2)]);
     }
 
     #[test]
@@ -635,28 +624,24 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn the_graph_is_read_from_the_file_outpost_writes_and_the_file_is_removed() {
         use crate::exec::Output;
+        /// Outpost that writes `text` where its `--output` names, and exits zero.
+        fn wrote(argv: &[&str], text: &str) -> Output {
+            std::fs::write(argv.get(5).unwrap(), text).unwrap();
+            Output::of(Some(0), "", "")
+        }
+        const UNREAD: &str = r#"{"header":{"unknown":[{"language":"rust","why":"cargo metadata failed","files":9}]},"nodes":[],"edges":[]}"#;
         let scratch = crate::testdir::make("wrappers-graph");
         let root: &Path = &scratch;
         let file = root.join(EXPORTED);
-        let graph = exported(root, |_, argv| {
-            std::fs::write(argv.get(5).unwrap(), GRAPH).unwrap();
-            Ok(Output::of(Some(0), "", ""))
-        });
+        let graph = exported(root, |_, argv| Ok(wrote(argv, GRAPH)));
         assert_eq!(graph.map(|graph| graph.nodes.len()), Ok(17));
         assert!(!file.exists());
         let errors = [
             exported(root, |_, _| Err("outpost is gone".to_string())),
             exported(root, |_, _| Ok(Output::of(Some(1), "", "no index"))),
             exported(root, |_, _| Ok(Output::of(Some(0), "", ""))),
-            exported(root, |_, argv| {
-                std::fs::write(argv.get(5).unwrap(), "{").unwrap();
-                Ok(Output::of(Some(0), "", ""))
-            }),
-            exported(root, |_, argv| {
-                let unread = r#"{"header":{"unknown":[{"language":"rust","why":"cargo metadata failed","files":9}]},"nodes":[],"edges":[]}"#;
-                std::fs::write(argv.get(5).unwrap(), unread).unwrap();
-                Ok(Output::of(Some(0), "", ""))
-            }),
+            exported(root, |_, argv| Ok(wrote(argv, "{"))),
+            exported(root, |_, argv| Ok(wrote(argv, UNREAD))),
         ]
         .map(|read| read.err().unwrap_or_default());
         let said = [

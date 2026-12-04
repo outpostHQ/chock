@@ -316,13 +316,13 @@ pub fn run_kept(program: &str, args: &[&str], cwd: &Path, keep: Keep) -> Result<
 /// How much of a process's output a run holds: `cap` bytes of each pipe, of stdout only what
 /// `keep` makes of its lines.
 #[derive(Clone, Copy)]
-struct Held {
+pub(crate) struct Held {
     cap: usize,
     keep: Option<Keep>,
 }
 
 /// Every byte up to the cap, unfiltered.
-const ALL: Held = Held {
+pub(crate) const ALL: Held = Held {
     cap: MAX_CAPTURE,
     keep: None,
 };
@@ -343,8 +343,10 @@ pub fn run_env(
 pub type Start<'a> = &'a Starter<'a>;
 
 /// What a `Start` points to, for a caller that builds one and holds it.
-pub type Starter<'a> =
-    dyn Fn(&str, &[&str], &Path, &[(&str, &str)]) -> Result<Output, ExecError> + 'a;
+pub type Starter<'a> = dyn Fn(&str, &[&str], &Path, &[(&str, &str)]) -> Ran + 'a;
+
+/// What a program printed, or the command with why it failed to run.
+pub type Ran = Result<Output, ExecError>;
 
 /// What a program printed, or the command with why it failed.
 /// # Errors
@@ -421,39 +423,11 @@ impl Watchdog for Answering {
     }
 }
 
-/// `run_paced` with the caller's watchdog polled as well.
-#[cfg(target_os = "linux")]
-pub(crate) fn run_watched(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    watchdog: &mut dyn Watchdog,
-    moving: Moving,
-) -> Result<Output, ExecError> {
-    let pace = (moving, deadline());
-    run_full(program, args, cwd, ALL, env, watchdog, Some(pace))
-}
-
 /// Whether an output line shows a tool still moving; each such line restarts a paced deadline.
 pub type Moving = fn(&str) -> bool;
 
 /// A paced run: what shows progress, and the longest wait for it, most often `deadline()`.
 pub type Pace = (Moving, std::time::Duration);
-
-/// `run_env` for a tool that may run as long as it shows progress: it is stopped only when no
-/// line the pace's `Moving` accepts arrives within its wait.
-/// # Errors
-/// When the program cannot start or be read, or is stopped before its end.
-pub fn run_paced(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    pace: Pace,
-) -> Result<Output, ExecError> {
-    run_full(program, args, cwd, ALL, env, &mut (), Some(pace))
-}
 
 /// The first bytes of a line that `Moving` reads: room for colour codes, indent and a status word.
 const LINE_START: usize = 64;
@@ -739,7 +713,11 @@ fn crash_report(chosen: Option<&std::ffi::OsStr>) -> Option<(&'static str, &'sta
     chosen.is_none().then_some(("RUSTC_ICE", "0"))
 }
 
-fn run_full(
+/// `run_env` holding `held` of what the program prints. With a pace, it stops a tool only when no
+/// line the pace's `Moving` accepts arrives within its wait, or when `watchdog` refuses.
+/// # Errors
+/// When the program cannot start or be read, or is stopped before its end.
+pub(crate) fn run_full(
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1409,8 +1387,16 @@ mod tests {
         let mut no_records = Answering::new(None, Some("no progress records"));
         let script = "printf 'error: internal compiler error: boom\\n' >&2; \
                       head -c 6000 /dev/zero | tr '\\0' x >&2";
-        let failed =
-            run_watched("sh", &["-c", script], &here(), &[], &mut no_records, never).unwrap_err();
+        let failed = run_full(
+            "sh",
+            &["-c", script],
+            &here(),
+            ALL,
+            &[],
+            &mut no_records,
+            Some((never, deadline())),
+        )
+        .unwrap_err();
         assert!(
             failed
                 .reason
@@ -1522,12 +1508,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_paced_run_returns_what_its_tool_printed() {
-        let out = run_paced(
+        let out = run_full(
             "sh",
             &["-c", "echo PASS; echo SLOW >&2"],
             &here(),
+            ALL,
             &[],
-            (stopping, deadline()),
+            &mut (),
+            Some((stopping, deadline())),
         )
         .unwrap();
         assert_eq!(out.stdout, "PASS\n");

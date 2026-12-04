@@ -598,8 +598,13 @@ mod tests {
         }
     }
 
-    /// The stale anchors of one document in a tree whose every readable file has 120 lines.
-    fn stale_among(anchors: &[Anchor]) -> Vec<String> {
+    /// The stale anchors of one document, each cited on its line, in a tree whose every readable
+    /// file has 120 lines.
+    fn stale_among(cites: &[(usize, &str, Option<usize>, Side)]) -> Vec<String> {
+        let anchors: Vec<Anchor> = cites
+            .iter()
+            .map(|&(at, path, last, side)| cited(at, path, last, side))
+            .collect();
         let tree = Tree::of([
             "crates/core/src/push.rs",
             "a/gates/run.rs",
@@ -607,38 +612,30 @@ mod tests {
             "data/blob.json",
         ]);
         let mut lines = |file: &str| (file != "data/blob.json").then_some(120);
-        Finding::rendered(&stale("docs/plan.md", anchors, &tree, &mut lines))
+        Finding::rendered(&stale("docs/plan.md", &anchors, &tree, &mut lines))
     }
 
+    /// An anchor past the end of its one file is stale; on a line about another tree, only an
+    /// anchor that cites a path from the root is checked.
     #[test]
-    fn an_anchor_past_the_end_of_its_one_file_is_stale() {
-        let stale = |cited: usize| {
-            let what = "crates/core/src/push.rs has 120 lines; the code it named moved";
-            format!("docs/plan.md:7: stale-doc-anchor: `core/src/push.rs:{cited}` — {what}")
-        };
+    fn an_anchor_past_the_end_of_its_one_file_is_stale_unless_its_line_is_about_another_tree() {
+        use Side::{Foreign, Own};
         let found = stale_among(&[
-            cited(7, "core/src/push.rs", Some(121), Side::Own),
-            cited(7, "core/src/push.rs", Some(120), Side::Own),
-            cited(7, "core/src/push.rs", None, Side::Own),
-            cited(7, "push.rs", Some(500), Side::Own),
-            cited(7, "gates/run.rs", Some(500), Side::Own),
-            cited(7, "data/blob.json", Some(500), Side::Own),
-            cited(7, "core/src/push.rs", Some(500), Side::Own),
-        ]);
-        assert_eq!(found, [stale(121), stale(500)]);
-    }
-
-    #[test]
-    fn a_line_about_another_tree_is_checked_only_where_it_cites_a_path_from_the_root() {
-        let found = stale_among(&[
-            cited(3, "engine/merge.rs", Some(9), Side::Own),
-            cited(3, "core/src/push.rs", Some(500), Side::Own),
-            cited(3, "crates/core/src/push.rs", Some(501), Side::Own),
-            cited(4, "core/src/push.rs", Some(502), Side::Foreign),
-            cited(4, "crates/core/src/push.rs", Some(503), Side::Foreign),
-            cited(5, "core/src/push.rs", Some(504), Side::Own),
-            cited(6, "src/push.rs", Some(505), Side::Own),
-            cited(6, "crates/core/src/push.rs", Some(120), Side::Own),
+            (3, "engine/merge.rs", Some(9), Own),
+            (3, "core/src/push.rs", Some(500), Own),
+            (3, "crates/core/src/push.rs", Some(501), Own),
+            (4, "core/src/push.rs", Some(502), Foreign),
+            (4, "crates/core/src/push.rs", Some(503), Foreign),
+            (5, "core/src/push.rs", Some(504), Own),
+            (6, "src/push.rs", Some(505), Own),
+            (6, "crates/core/src/push.rs", Some(120), Own),
+            (7, "core/src/push.rs", Some(121), Own),
+            (7, "core/src/push.rs", Some(120), Own),
+            (7, "core/src/push.rs", None, Own),
+            (7, "push.rs", Some(500), Own),
+            (7, "gates/run.rs", Some(500), Own),
+            (7, "data/blob.json", Some(500), Own),
+            (7, "core/src/push.rs", Some(500), Own),
         ]);
         let stale = |line: u8, cited: &str| {
             let what = "crates/core/src/push.rs has 120 lines; the code it named moved";
@@ -648,6 +645,8 @@ mod tests {
             stale(3, "crates/core/src/push.rs:501"),
             stale(4, "crates/core/src/push.rs:503"),
             stale(5, "core/src/push.rs:504"),
+            stale(7, "core/src/push.rs:121"),
+            stale(7, "core/src/push.rs:500"),
         ];
         assert_eq!(found, expected);
     }

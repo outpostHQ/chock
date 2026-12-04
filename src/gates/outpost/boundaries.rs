@@ -25,9 +25,7 @@ pub const GATE: Gate = Gate::new(
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     let check = super::once(ctx)?;
     let series = super::judged(ctx, graded)?;
-    let mut findings = caveat(check);
-    findings.extend(check.sites_over(&series, &ctx.record(GATE.name)));
-    Ok(Measurement::of(series, findings))
+    Ok(check.with_sites(series, &ctx.record(GATE.name), caveat(check)))
 }
 
 /// A note when modularity is under Outpost's floor, where the totals move as files are added.

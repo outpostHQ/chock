@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Arm, Attribute, Block, Expr, ExprMatch, FnArg, Ident, ImplItem, ImplItemFn, ItemFn, ItemImpl,
-    ItemMod, ItemTrait, Pat, Signature, Stmt, Visibility,
+    Arm, Attribute, Block, Expr, ExprMatch, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl,
+    ItemTrait, Pat, Signature, Stmt, Visibility,
 };
 
 use super::repeats::Facts;
 use super::{Forwarder, Read, Uses};
 use crate::gates::metrics::prodlines;
-use crate::gates::rules::line_number;
+use crate::gates::rules::{line_number, line_of};
 use crate::run::report::{Finding, Place};
 
 /// The most lines past its first that a one-caller function may span and still read as well
@@ -85,16 +85,18 @@ pub(super) struct Lean<'a> {
 }
 
 impl<'ast> Visit<'ast> for Lean<'_> {
-    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        prodlines::visit_mod_unless(self, node, &prodlines::is_test_gated);
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
-        if !prodlines::is_test_gated(&node.attrs) {
-            self.function(&Fun(&node.attrs, &node.vis, &node.sig, &node.block));
-            visit::visit_item_fn(self, node);
+    crate::gates::rules::visit_each!(
+        [
+            visit_item_fn(ItemFn) as read = |me: &mut Self| {
+                me.function(&Fun(&node.attrs, &node.vis, &node.sig, &node.block));
+            },
+            visit_item_trait(ItemTrait) as read = |me: &mut Self| me.one_impl(node),
+        ],
+        |me, node, walk| if !prodlines::is_test_gated(&node.attrs) {
+            read(me);
+            walk(me, node);
         }
-    }
+    );
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
         if prodlines::is_test_gated(&node.attrs) {
@@ -111,13 +113,6 @@ impl<'ast> Visit<'ast> for Lean<'_> {
             } else {
                 visit::visit_impl_item(self, item);
             }
-        }
-    }
-
-    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
-        if !prodlines::is_test_gated(&node.attrs) {
-            self.one_impl(node);
-            visit::visit_item_trait(self, node);
         }
     }
 
@@ -150,7 +145,7 @@ impl Lean<'_> {
 
     fn function(&mut self, fun @ &Fun(_, vis, sig, block): &Fun<'_>) {
         let name = sig.ident.to_string();
-        let line = line_number(sig.ident.span().start().line);
+        let line = line_of(sig.ident.span());
         let last = line_number(block.brace_token.span.close().end().line);
         let Some(callee) = forwarded(sig, block) else {
             if self.one_caller(fun, last.saturating_sub(line)) {
@@ -263,7 +258,7 @@ impl Lean<'_> {
             && self.uses.types.contains(only)
         {
             let message = format!("only `{only}` implements `{name}`");
-            let line = line_number(node.ident.span().start().line);
+            let line = line_of(node.ident.span());
             let fix = format!("move the methods of `{name}` into an inherent `impl {only}`");
             self.candidate(Finding::at(self.shown, &message).line(line), fix);
         }
@@ -276,10 +271,18 @@ impl Lean<'_> {
     }
 }
 
+/// The one expression a block holds, and whether a `;` ends it.
+pub(crate) fn lone(block: &Block) -> Option<(&Expr, bool)> {
+    let [Stmt::Expr(tail, semi)] = block.stmts.as_slice() else {
+        return None;
+    };
+    Some((tail, semi.is_some()))
+}
+
 /// The call a body makes when all it does is pass the parameters on, in order and unchanged; a
 /// parameter that is a pattern rather than a name is never passed on as it came.
 pub(crate) fn forwarded(sig: &Signature, block: &Block) -> Option<String> {
-    let [Stmt::Expr(tail, None)] = block.stmts.as_slice() else {
+    let Some((tail, false)) = lone(block) else {
         return None;
     };
     let (callee, args) = called(tail, &sig.ident)?;

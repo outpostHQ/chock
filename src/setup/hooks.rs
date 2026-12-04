@@ -950,6 +950,7 @@ mod tests {
         }
     }
 
+    /// A file nobody can execute or inspect cannot answer for a hook command either.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn executable_lookup_resolves_relative_paths_without_running_them() {
@@ -968,28 +969,25 @@ mod tests {
         ] {
             assert_eq!(executable(&dir, command, search), Ok(want), "{command}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_file_nobody_can_execute_or_inspect_cannot_answer_for_a_hook_command() {
-        let dir = crate::testdir::tree("hook-not-executable", &[("chock", "unused")]);
-        crate::setup::testing::set_mode(&dir.join("chock"), 0o644);
-        let here = std::ffi::OsStr::new("");
-        assert_eq!(executable(&dir, "./chock", here), Ok(false));
-        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
-        let unread = executable(&dir, "./loop", here).unwrap_err();
-        assert!(unread.contains("cannot inspect"), "{unread}");
-        let unset = startable(&dir, "chock", None);
-        assert_eq!(unset, Err("PATH is not available".to_string()));
-        assert!(make_executable(&dir.join("missing")).is_err());
-        assert!(write_declared(&dir, &declaring(None, None)).is_err());
-        let hooks = dir.join(DIR);
-        fs::create_dir_all(&hooks).unwrap();
-        crate::setup::testing::set_mode(&hooks, 0o555);
-        let stubbed = install_git_hooks(&dir, GitRuns::Files);
-        crate::setup::testing::set_mode(&hooks, 0o755);
-        assert!(stubbed.is_err(), "a hook directory nobody may write");
+        #[cfg(unix)]
+        {
+            let dir = crate::testdir::tree("hook-not-executable", &[("chock", "unused")]);
+            crate::setup::testing::set_mode(&dir.join("chock"), 0o644);
+            assert_eq!(executable(&dir, "./chock", here), Ok(false));
+            std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+            let unread = executable(&dir, "./loop", here).unwrap_err();
+            assert!(unread.contains("cannot inspect"), "{unread}");
+            let unset = startable(&dir, "chock", None);
+            assert_eq!(unset, Err("PATH is not available".to_string()));
+            assert!(make_executable(&dir.join("missing")).is_err());
+            assert!(write_declared(&dir, &declaring(None, None)).is_err());
+            let hooks = dir.join(DIR);
+            fs::create_dir_all(&hooks).unwrap();
+            crate::setup::testing::set_mode(&hooks, 0o555);
+            let stubbed = install_git_hooks(&dir, GitRuns::Files);
+            crate::setup::testing::set_mode(&hooks, 0o755);
+            assert!(stubbed.is_err(), "a hook directory nobody may write");
+        }
     }
 
     #[test]

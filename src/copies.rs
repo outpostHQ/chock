@@ -8,6 +8,7 @@ mod group;
 mod imports;
 mod lex;
 mod like;
+mod lines;
 mod page;
 mod plan;
 mod report;
@@ -22,6 +23,7 @@ pub(crate) use asked::Asked;
 pub(crate) use find::{LIMITS, Likeness, Limits, Pair};
 pub(crate) use group::{copied, groups};
 pub(crate) use lex::{Lang, Token, lang};
+pub(crate) use lines::Lines;
 pub(crate) use report::At;
 
 use crate::project;

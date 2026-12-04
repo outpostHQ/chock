@@ -1,7 +1,7 @@
 //! String literals too long for one line: code or data, such as minified JS or CSS, kept in a Rust
 //! string. The fix is a file in its own language, read in with `include_str!`.
 
-use proc_macro2::{Literal, TokenStream, TokenTree};
+use proc_macro2::{Literal, TokenStream};
 use syn::visit::Visit;
 
 /// The most characters a string literal may hold on one source line.
@@ -49,23 +49,12 @@ impl Literals {
     /// Each literal in a token stream and its groups. The text of a `doc = "..."` pair is a doc
     /// comment, which a macro's tokens carry that way.
     fn tokens(&mut self, stream: &TokenStream) {
-        let mut doc = 0_u8;
-        for tree in stream.clone() {
-            let documents = doc == 2;
-            doc = match &tree {
-                TokenTree::Ident(ident) if ident == "doc" => 1,
-                TokenTree::Punct(punct) if punct.as_char() == '=' && doc == 1 => 2,
-                TokenTree::Group(_)
-                | TokenTree::Ident(_)
-                | TokenTree::Punct(_)
-                | TokenTree::Literal(_) => 0,
-            };
-            match tree {
-                TokenTree::Group(group) => self.tokens(&group.stream()),
-                TokenTree::Literal(literal) if !documents => self.literal(&literal),
-                TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        let each = &mut |literal: Literal, documents: bool| {
+            if !documents {
+                self.literal(&literal);
             }
-        }
+        };
+        crate::gates::cargo::features::each_literal(stream.clone(), "doc", each);
     }
 }
 

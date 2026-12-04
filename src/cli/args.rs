@@ -1,11 +1,11 @@
 //! The command line as a value: each word and flag parsed, and nothing run.
 
 use super::Change;
+use super::usage::{USAGE, VERSION_LINE};
 use crate::gates::tools::miri::Part;
 use crate::project::places::Placed;
 use crate::run::report::{Format, Rows};
 use crate::run::{Host, Pace, Scope};
-use crate::usage::{USAGE, VERSION_LINE};
 
 /// What a `run` command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +94,7 @@ fn named<'a>(cmd: &'a str, rest: &'a [&'a str]) -> Command<'a> {
         }
         _ => Command::Usage(format!(
             "unknown command `{cmd}`{}",
-            crate::usage::guess(cmd, &crate::usage::commands(), "chock ")
+            super::usage::guess(cmd, &super::usage::commands(), "chock ")
         )),
     }
 }
@@ -353,7 +353,7 @@ fn helped(cmd: &str) -> Command<'_> {
 
 /// The lines of `cmd`, or all of the usage for a word that is no command.
 fn help(cmd: &str) -> String {
-    crate::usage::about(cmd).unwrap_or_else(|| USAGE.to_string())
+    super::usage::about(cmd).unwrap_or_else(|| USAGE.to_string())
 }
 
 /// A flag `run` does not know, or one that takes a value and came with none.
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(parse(&["-h"]), usage);
         assert_eq!(parse(&["help"]), usage);
         assert_eq!(parse(&["help", "nope"]), usage);
-        let run = crate::usage::about("run").map(Command::Print);
+        let run = crate::cli::usage::about("run").map(Command::Print);
         assert_eq!(Some(parse(&["help", "run"])), run);
         assert_eq!(parse(&["help", "init"]), Command::Init(&["--help"]));
     }
@@ -898,7 +898,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("  chock ")?.split_whitespace().next())
             .filter(|command| *command != "init");
         for command in commands {
-            let usage = crate::usage::about(command).map(Command::Print);
+            let usage = crate::cli::usage::about(command).map(Command::Print);
             for help in ["--help", "-h"] {
                 let (alone, after) = ([command, help], [command, "x", help]);
                 assert_eq!(Some(parse(&alone)), usage, "{command} {help}");

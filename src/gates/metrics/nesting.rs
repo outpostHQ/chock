@@ -1,6 +1,6 @@
 //! How deep blocks nest inside each function, ratcheted apart from the complexity score.
 
-use super::prodlines::for_each_source;
+use super::prodlines::{for_each_source, keyed};
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
@@ -22,15 +22,16 @@ pub const GATE: Gate = Gate::new(
 .reading(Reads::tree("nesting-v1"));
 
 fn measure(ctx: &Ctx) -> Result<Series, String> {
-    let mut series = Series::new();
-    for (shown, found) in for_each_source(ctx, &depths)? {
-        for (name, depth) in found {
-            if let Some(over) = depth.checked_sub(SHALLOW).filter(|over| *over > 0) {
-                series.set(&format!("{shown}#{name}"), u64::from(over));
-            }
-        }
-    }
-    Ok(series)
+    for_each_source(ctx, &past_shallow).map(keyed)
+}
+
+/// Each function of `src` that nests past [`SHALLOW`], with the levels it goes past it.
+fn past_shallow(src: &str) -> Result<Vec<(String, u64)>, String> {
+    let past = |(name, depth): (String, u32)| {
+        let over = depth.checked_sub(SHALLOW).filter(|over| *over > 0)?;
+        Some((name, u64::from(over)))
+    };
+    Ok(depths(src)?.into_iter().filter_map(past).collect())
 }
 
 /// Each named function and the depth of its deepest block; the body itself is depth one.
@@ -38,7 +39,7 @@ fn measure(ctx: &Ctx) -> Result<Series, String> {
 /// When `src` does not parse as Rust.
 pub fn depths(src: &str) -> Result<Vec<(String, u32)>, String> {
     let file = crate::gates::metrics::prodlines::parse_rust(src)?;
-    Ok(crate::gates::metrics::complexity::bodies(&file, &|_| false)
+    Ok(crate::gates::metrics::complexity::bodies(&file)
         .into_iter()
         .map(|found| (found.name, deepest(found.block, 1)))
         .collect())

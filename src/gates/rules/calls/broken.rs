@@ -3,19 +3,12 @@
 use syn::visit::Visit;
 
 use super::Rule;
-use crate::gates::rules::{Aliases, Callee, Pattern, is_test, line_of, walk_production};
-
-/// One call in a function: what it calls, the line it is made on, and where it ends.
-struct Made {
-    callee: Callee,
-    line: u32,
-    end: (usize, usize),
-}
+use crate::gates::rules::{Aliases, Call, Pattern, each_call, is_test, walk_production};
 
 /// A function's name and the calls in its body, closures included.
 struct Function {
     name: String,
-    made: Vec<Made>,
+    made: Vec<Call>,
 }
 
 /// Each rule a function breaks (nothing it needs ends before its first listed call or comes with
@@ -40,7 +33,7 @@ pub(super) fn broken(src: &str, rules: &[Rule]) -> Result<Vec<Broken>, String> {
 
 /// Each rule that the calls a function `made` break, by its place in `rules`, with the line of
 /// the rule's first call.
-fn broken_by(made: &[Made], rules: &[Rule]) -> Vec<(usize, u32)> {
+fn broken_by(made: &[Call], rules: &[Rule]) -> Vec<(usize, u32)> {
     let mut rules_broken = Vec::new();
     for (index, rule) in rules.iter().enumerate() {
         let Some(first) = made
@@ -86,14 +79,9 @@ impl Functions {
         self.done.extend(self.open.pop());
     }
 
-    fn made(&mut self, callee: Callee, line: u32, end: proc_macro2::Span) {
-        let end = end.end();
+    fn made(&mut self, call: Call, _: Option<&syn::Expr>) {
         if let Some(function) = self.open.last_mut() {
-            function.made.push(Made {
-                callee,
-                line,
-                end: (end.line, end.column),
-            });
+            function.made.push(call);
         }
     }
 }
@@ -114,6 +102,10 @@ impl<'ast> Visit<'ast> for Functions {
         self.within(node.sig.ident.to_string(), |me| {
             syn::visit::visit_item_fn(me, node);
         });
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        each_call(self, node, |me| &me.aliases, Self::made);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
@@ -138,20 +130,5 @@ impl<'ast> Visit<'ast> for Functions {
                 self.within(name, |me| me.visit_block(body));
             }
         }
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let Some(callee) = Callee::of(node, &self.aliases) {
-            let line = line_of(node.paren_token.span.open());
-            self.made(callee, line, node.paren_token.span.close());
-        }
-        syn::visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let callee = Callee::Method(node.method.to_string());
-        let line = line_of(node.method.span());
-        self.made(callee, line, node.paren_token.span.close());
-        syn::visit::visit_expr_method_call(self, node);
     }
 }

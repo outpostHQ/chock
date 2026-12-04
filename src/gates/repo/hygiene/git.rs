@@ -53,17 +53,16 @@ mod tests {
             .collect()
     }
 
+    /// A carriage return inside a value or a value that begins with a dash is named; Windows line
+    /// ends, tabs and inner dashes pass.
     #[test]
     fn a_carriage_return_inside_a_value_or_a_value_that_begins_with_a_dash_is_named() {
-        let text = "[submodule \"a\"]\r\n\tpath = \"a\r\"\r\n\turl = -upload-pack=touch\n\
-                    [submodule \"b\"]\n\tpath = b\n\turl = https://example.com/b-c.git\n";
-        assert_eq!(lines_of(text), [2, 3]);
-    }
-
-    #[test]
-    fn windows_line_ends_tabs_and_inner_dashes_pass() {
-        let text = "[submodule \"x-y\"]\r\n\tpath = libs/x-y\r\n\turl = ../x-y.git\r\n";
-        assert_eq!(lines_of(text), Vec::<u32>::new());
+        let named = "[submodule \"a\"]\r\n\tpath = \"a\r\"\r\n\turl = -upload-pack=touch\n\
+                     [submodule \"b\"]\n\tpath = b\n\turl = https://example.com/b-c.git\n";
+        let clean = "[submodule \"x-y\"]\r\n\tpath = libs/x-y\r\n\turl = ../x-y.git\r\n";
+        for (text, lines) in [(named, &[2, 3][..]), (clean, &[])] {
+            assert_eq!(lines_of(text), lines, "{text}");
+        }
     }
 
     #[test]

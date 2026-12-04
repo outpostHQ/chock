@@ -13,6 +13,7 @@ use syn::{
     TraitItemFn,
 };
 
+use crate::copies::Lines;
 use crate::gates::metrics::prodlines::{self, Code};
 use crate::run::report::Place;
 use shape::{Inside, shape};
@@ -66,19 +67,11 @@ pub(crate) enum Merge {
     Cases,
 }
 
-/// The lines one copy spans.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Site {
-    pub file: String,
-    pub line: u32,
-    pub last: u32,
-}
-
 /// A group of copies in path and line order, how they merge, the lines the merge removes, and
 /// each tuple of names or values that differs between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Repeat {
-    pub sites: Vec<Site>,
+    pub sites: Vec<Lines>,
     pub merge: Merge,
     pub saves: u32,
     pub differs: Vec<String>,
@@ -116,7 +109,7 @@ impl Repeat {
         ((1..).zip(&self.sites))
             .map(|(number, site)| {
                 let named = format!("{role} {number} of {copies}");
-                Place::at(&named, &site.file, site.line).through(site.last)
+                Place::at(&named, &site.file, site.first).through(site.last)
             })
             .collect()
     }
@@ -381,15 +374,15 @@ impl Corpus {
         if saves < SAVES || differs.len() > width {
             return None;
         }
-        let mut sites: Vec<Site> = runs
+        let mut sites: Vec<Lines> = runs
             .iter()
-            .map(|run| Site {
+            .map(|run| Lines {
                 file: (run.first())
                     .and_then(|unit| self.holders.get(unit.holder))
                     .and_then(|holder| self.files.get(holder.file))
                     .cloned()
                     .unwrap_or_default(),
-                line: run.first().map_or(0, |unit| unit.line),
+                first: run.first().map_or(0, |unit| unit.line),
                 last: run.last().map_or(0, |unit| unit.last),
             })
             .collect();
@@ -484,12 +477,13 @@ impl Corpus {
     /// that macro formats it, and then only where each copy has the same placeholders.
     fn passed(&self, tuple: &[u32]) -> bool {
         let texts: Vec<&str> = (tuple.iter()).map(|&id| self.text(id)).collect();
+        let placed = |text| placeholders(text, Resume::Past);
         let first = texts
             .first()
             .and_then(|it| it.strip_prefix(TEXT))
-            .map(placeholders);
+            .map(placed);
         (texts.iter())
-            .all(|it| !it.starts_with(FORMAT) && it.strip_prefix(TEXT).map(placeholders) == first)
+            .all(|it| !it.starts_with(FORMAT) && it.strip_prefix(TEXT).map(placed) == first)
     }
 
     /// How wide each value that differs is in the copy at `at`, as its source spells it.
@@ -632,12 +626,12 @@ fn height(run: &[Unit]) -> u32 {
 /// Keeps the group that removes most lines first, then each that shares no line with one kept.
 fn settle(mut found: Vec<Repeat>) -> Vec<Repeat> {
     found.sort_by(|a, b| b.saves.cmp(&a.saves).then_with(|| a.sites.cmp(&b.sites)));
-    let mut taken: Vec<Site> = Vec::new();
+    let mut taken: Vec<Lines> = Vec::new();
     found.retain(|repeat| {
         let free = !repeat.sites.iter().any(|site| {
             taken
                 .iter()
-                .any(|it| it.file == site.file && it.line <= site.last && site.line <= it.last)
+                .any(|it| it.file == site.file && it.first <= site.last && site.first <= it.last)
         });
         if free {
             taken.extend(repeat.sites.iter().cloned());
@@ -658,7 +652,8 @@ fn renamed(tuple: &[u32], pairs: &mut [HashMap<(bool, u32), u32>]) -> bool {
 }
 
 /// The placeholders of a format string whose names are out, in order; `{{` is text, not one.
-fn placeholders(text: &str) -> Vec<&str> {
+/// `resume` says where the scan goes on after each placeholder.
+pub(crate) fn placeholders(text: &str, resume: Resume) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('{') {
@@ -669,10 +664,20 @@ fn placeholders(text: &str) -> Vec<&str> {
             let close = rest.find('}').map_or(rest.len(), |it| it.saturating_add(1));
             let (placeholder, after) = rest.split_at_checked(close).unwrap_or((rest, ""));
             found.push(placeholder);
-            rest = after;
+            rest = rest
+                .get(1..)
+                .filter(|_| resume == Resume::Inside)
+                .unwrap_or(after);
         }
     }
     found
+}
+
+/// Where a scan for placeholders goes on: past each one, or just after its `{`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resume {
+    Past,
+    Inside,
 }
 
 /// Whether a macro's tokens name `return`, `break` or `continue`.
@@ -782,6 +787,23 @@ impl Walk<'_> {
         self.test = test;
     }
 
+    /// Hands the corpus one holder of `parts`, each with the facts `read` gathers and the names it
+    /// says the part binds.
+    fn hold<T: Spanned>(
+        &mut self,
+        body: Option<(String, bool)>,
+        parts: &[T],
+        read: impl Fn(&T, &mut Facts) -> Vec<String>,
+    ) {
+        let part = |it: &T| {
+            let mut facts = Facts::default();
+            let bound = read(it, &mut facts);
+            (it.span(), facts, bound)
+        };
+        let parts = parts.iter().map(part).collect();
+        self.corpus.hold(body, self.code(), parts);
+    }
+
     /// Reads a function's body as a holder of its own, named for the function: a test case where
     /// an attribute such as `#[test]` or `#[tokio::test]` marks it.
     fn function(&mut self, attrs: &[Attribute], name: &Ident, block: &Block) {
@@ -813,34 +835,22 @@ impl<'ast> Visit<'ast> for Walk<'_> {
 
     fn visit_block(&mut self, node: &'ast Block) {
         let body = self.body.take();
-        let parts = node
-            .stmts
-            .iter()
-            .map(|stmt| {
-                let mut lets = Facts::default();
-                if let Stmt::Local(local) = stmt {
-                    lets.visit_pat(&local.pat);
-                }
-                let mut facts = Facts::default();
-                facts.visit_stmt(stmt);
-                (stmt.span(), facts, lets.bound)
-            })
-            .collect();
-        self.corpus.hold(body, self.code(), parts);
+        self.hold(body, &node.stmts, |stmt, facts| {
+            facts.visit_stmt(stmt);
+            let mut lets = Facts::default();
+            if let Stmt::Local(local) = stmt {
+                lets.visit_pat(&local.pat);
+            }
+            lets.bound
+        });
         visit::visit_block(self, node);
     }
 
     fn visit_expr_match(&mut self, node: &'ast ExprMatch) {
-        let parts = node
-            .arms
-            .iter()
-            .map(|arm| {
-                let mut facts = Facts::default();
-                facts.visit_arm(arm);
-                (arm.span(), facts, Vec::new())
-            })
-            .collect();
-        self.corpus.hold(None, self.code(), parts);
+        self.hold(None, &node.arms, |arm, facts| {
+            facts.visit_arm(arm);
+            Vec::new()
+        });
         visit::visit_expr_match(self, node);
     }
 }
@@ -938,10 +948,10 @@ mod tests {
         assert_eq!(lib(&spread(bodies, "")).repeats(), [one]);
     }
 
-    fn site(file: &str, line: u32, last: u32) -> Site {
-        Site {
+    fn site(file: &str, first: u32, last: u32) -> Lines {
+        Lines {
             file: file.to_string(),
-            line,
+            first,
             last,
         }
     }
@@ -1051,8 +1061,11 @@ mod tests {
     fn a_format_string_reads_without_the_names_it_formats() {
         assert_eq!(unnamed(r#""{told}: {next}""#), r#""{}: {}""#);
         assert_eq!(unnamed(r#""{{kept}} {0:>5}""#), r#""{{kept}} {:>5}""#);
-        assert_eq!(placeholders(r#""{{kept}} {:>5} {}""#), ["{:>5}", "{}"]);
-        assert_eq!(placeholders(r#""{{}} {""#), [r#"{""#]);
+        assert_eq!(
+            placeholders(r#""{{kept}} {:>5} {}""#, Resume::Past),
+            ["{:>5}", "{}"]
+        );
+        assert_eq!(placeholders(r#""{{}} {""#, Resume::Past), [r#"{""#]);
     }
 
     #[test]
@@ -1489,7 +1502,7 @@ mod tests {
 
     #[test]
     fn the_group_removing_most_lines_wins_a_line_two_groups_share() {
-        let group = |saves, sites: Vec<Site>| Repeat {
+        let group = |saves, sites: Vec<Lines>| Repeat {
             sites,
             merge: Merge::Function,
             saves,

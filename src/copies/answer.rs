@@ -172,7 +172,7 @@ mod tests {
             "copies-answer-since",
             &[("a.rs", COPY), ("b.rs", "one();\n")],
         );
-        std::fs::write(root.join("b.rs"), format!("one();\n{COPY}")).unwrap();
+        std::fs::write(root.join("b.rs"), super::super::samples::shifted(&[])).unwrap();
         let found = asked(&root, "--since HEAD").unwrap();
         let text = "chock copies: 5 of 5 code line(s) changed since HEAD (100.0%)";
         assert!(found.text().starts_with(text), "{}", found.text());

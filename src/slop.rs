@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::run::report::{Finding, GateReport, Run, Verdict, plural};
+use crate::run::report::{Finding, GateReport, Verdict, plural};
 
 /// The longest run of same-marker comment lines allowed. Longer reasoning belongs in a document.
 pub const MAX_BLOCK: usize = 2;
@@ -214,15 +214,14 @@ pub fn render_json(hits: &[Block], root: &Path, chock_version: &str) -> String {
     let mut report = GateReport::new("slop", verdict, "chock slop");
     report.measured = Some(u64::try_from(hits.len()).unwrap_or(u64::MAX));
     report.unit = Some("over-long comment block(s)".to_string());
-    report.findings = hits
-        .iter()
-        .map(|hit| {
+    report.run_json(
+        hits.iter().map(|hit| {
             let message = format!("comment block of {} lines, over {MAX_BLOCK}", hit.length);
             let at = Finding::at(&crate::project::relative(root, &hit.file), &message);
             at.line(u32::try_from(hit.line).unwrap_or(u32::MAX))
-        })
-        .collect();
-    Run::new(chock_version, vec![report]).render_json()
+        }),
+        chock_version,
+    )
 }
 
 #[cfg(test)]
@@ -264,10 +263,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_under_a_directory_link_is_reported_once_rather_than_once_per_pass() {
-        let dir = crate::testdir::make("slop-symlink-loop");
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/one.rs"), "/// a\n/// b\n/// c\nfn f() {}\n").unwrap();
-        std::os::unix::fs::symlink(&dir, dir.join("src/back")).unwrap();
+        let one = [("src/one.rs", "/// a\n/// b\n/// c\nfn f() {}\n")];
+        let dir = crate::testdir::linked("slop-symlink-loop", &one, &[("..", "src/back")]);
         let found: Vec<(PathBuf, usize)> = scan(&dir)
             .unwrap()
             .into_iter()

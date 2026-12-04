@@ -14,11 +14,17 @@ use crate::project::document::Refused;
 use crate::run::baseline::{Baseline, Keep};
 use crate::run::report::plural;
 use crate::run::{self, Ctx, Group, Kind, Pace};
-pub use crate::setup::adoption::{Decision, render_decisions};
-use crate::setup::adoption::{Tracked, adoption, decided};
 use crate::setup::pins;
+pub use adoption::{Decision, render_decisions};
+use adoption::{Tracked, adoption, decided};
 
+mod adoption;
+mod fetching;
 mod install;
+pub mod msrv;
+pub mod network;
+mod repin;
+pub mod wiring;
 #[cfg(test)]
 use install::{SETUP_PAUSE, reported, run_setup, set_up, setup_command};
 use install::{fetch_downloads, install_global, joined};
@@ -164,7 +170,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_default();
     let install = |pins: &[pins::Pin], root: Option<&Path>| {
         // A dropped link is common on a laptop, and the next try often gets through.
-        let patient = super::network::patiently(&crate::exec::run_env, &std::thread::sleep);
+        let patient = network::patiently(&crate::exec::run_env, &std::thread::sleep);
         install_global(pins, &*patient, root)
     };
     match init(args, &cwd, &|text| print!("{text}"), &install) {
@@ -279,11 +285,8 @@ pub(crate) fn held_or_empty(path: &Path) -> Result<String, Error> {
 
 /// The text of the file at `path`, or `None` where there is no file.
 fn read_if_there(path: &Path) -> Result<Option<String>, Error> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Unreadable(Refused::of(path, &e))),
-    }
+    let held = project::text_or(path, std::io::ErrorKind::NotFound);
+    held.map_err(|e| Error::Unreadable(Refused::of(path, &e)))
 }
 
 fn free_name(base: &Path) -> PathBuf {
@@ -495,7 +498,7 @@ fn is_program(path: &Path) -> bool {
     reason = "the cost line must reach the user before the measuring starts"
 )]
 fn write_local(root: &Path, pace: Pace) -> Result<String, Error> {
-    write_local_with(root, &gates::wiring::passing_and_off, &|at| {
+    write_local_with(root, &wiring::passing_and_off, &|at| {
         // Printed first: on a large workspace the measuring is the longest thing chock does.
         eprintln!("{}", about_to_measure(pace, at));
         choose_gates(at, pace)
@@ -636,7 +639,7 @@ answers on every edit, and `chock run` in CI is the backstop.\n";
 /// The pin file, then the other files `init --local` writes, a line for each. No project pins chock:
 /// CI installs the newest.
 fn install_files(root: &Path) -> Result<String, Error> {
-    let pins = super::repin::install_pins(root, PIN_FILE)?;
+    let pins = repin::install_pins(root, PIN_FILE)?;
     let deny = super::merge::install(root, "deny.toml", DENY)?;
     Ok(format!("{pins}\n{deny}\n"))
 }
@@ -1072,16 +1075,6 @@ mod tests {
         }
     }
 
-    /// A suite reaching its own server over HTTP, or driving its own binary, has to instrument each
-    /// of those processes; `cargo llvm-cov nextest` sees none of them and reports the code untested.
-    #[cfg(unix)]
-    #[test]
-    fn a_project_keeping_its_own_coverage_script_is_found_without_being_asked() {
-        let dir = crate::testdir::make("init-coverage-found");
-        write_program(&dir.join("bin/coverage"));
-        assert_eq!(coverage_command(&dir), Some(script()));
-    }
-
     /// The command of the coverage script a project keeps at `bin/coverage`.
     #[cfg(unix)]
     fn script() -> Vec<String> {
@@ -1097,11 +1090,11 @@ mod tests {
         crate::setup::testing::set_mode(path, 0o755);
     }
 
-    /// Only a program is the script. A directory carries the execute bit too, and a file nobody
-    /// can execute would fail in a way that reads as the project having no coverage command.
+    /// Only a program is the script, found unasked: a suite that drives its own binary needs it. A
+    /// directory, or a file nobody can execute, at that path leaves the cargo command.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_with_no_program_at_the_script_path_stays_on_the_cargo_command() {
+    fn a_program_at_the_script_path_is_found_and_anything_else_stays_on_the_cargo_command() {
         let unix = (
             &[("bin/coverage", "notes about coverage")][..],
             "a file nobody can execute",
@@ -1116,6 +1109,12 @@ mod tests {
         for (files, why) in cases.into_iter().chain(cfg!(unix).then_some(unix)) {
             let dir = crate::testdir::tree("init-coverage-none", files);
             assert_eq!(coverage_command(&dir), None, "{why}");
+        }
+        #[cfg(unix)]
+        {
+            let dir = crate::testdir::make("init-coverage-found");
+            write_program(&dir.join("bin/coverage"));
+            assert_eq!(coverage_command(&dir), Some(script()), "a program");
         }
     }
 
@@ -1169,8 +1168,8 @@ mod tests {
         fs::read_to_string(dir.join(crate::gates::coverage::crap::baseline())).unwrap()
     }
 
-    /// `.chock` occupied by a file, or a directory where the record goes, leaves no record, and
-    /// saying it recorded one would leave the gate comparing against a file never written.
+    /// `.chock` occupied by a file or closed to writes, or a directory where the record goes, leaves
+    /// no record; saying it recorded one would leave the gate comparing against a missing file.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_with_no_room_for_the_baseline_records_nothing() {
@@ -1183,16 +1182,14 @@ mod tests {
             let dir = crate::testdir::tree("init-crap-no-room", &[(taken, "")]);
             assert!(!write_crap(&dir, "{}", "recorded"), "{why}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_baseline_that_cannot_be_written_records_nothing() {
-        let dir = crate::testdir::tree("init-crap-unwritable", &[(".chock/README", "")]);
-        crate::setup::testing::set_mode(&dir.join(".chock"), 0o555);
-        let wrote = write_crap(&dir, "{}", "recorded");
-        crate::setup::testing::set_mode(&dir.join(".chock"), 0o755);
-        assert!(!wrote);
+        #[cfg(unix)]
+        {
+            let dir = crate::testdir::tree("init-crap-unwritable", &[(".chock/README", "")]);
+            crate::setup::testing::set_mode(&dir.join(".chock"), 0o555);
+            let wrote = write_crap(&dir, "{}", "recorded");
+            crate::setup::testing::set_mode(&dir.join(".chock"), 0o755);
+            assert!(!wrote, "a directory nobody may write");
+        }
     }
 
     #[test]
@@ -1308,8 +1305,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn an_install_says_how_its_fetch_ended_and_replaces_an_older_version() {
+        use super::fetching::Fetch;
         use super::install::{ended, install_one};
-        use crate::setup::fetching::Fetch;
         use std::os::unix::process::ExitStatusExt as _;
         let older = |_: &Pin| Some("0.9.0".to_string());
         let fetched = |raw: i32, said: &str, want: bool| {
@@ -1644,7 +1641,7 @@ mod tests {
     fn a_gate_about_chocks_own_wiring_is_switched_on_without_being_measured() {
         let setup = crate::setup::gate_names(|gate| gate.group == crate::run::Group::Setup);
         assert_eq!(setup, vec!["wiring"]);
-        switched_on_unrun("init-setup-group", &crate::gates::wiring::GATE, WRITTEN_NOW);
+        switched_on_unrun("init-setup-group", &wiring::GATE, WRITTEN_NOW);
     }
 
     /// Every gate that reads the repository has to be measurable while init is choosing, or init
@@ -1728,7 +1725,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_held_config_gains_a_passing_gate_only_where_it_turns_wiring_on() {
         let lean: &dyn Fn(&Path, &Config) -> Vec<String> = &|_, _| vec!["lean".to_string()];
-        let real: &dyn Fn(&Path, &Config) -> Vec<String> = &gates::wiring::passing_and_off;
+        let real: &dyn Fn(&Path, &Config) -> Vec<String> = &wiring::passing_and_off;
         for (held, passing, gains) in [
             (Config::of(["slop", "wiring"]), lean, true),
             // With `wiring` off, the real check returns before it runs a gate.
