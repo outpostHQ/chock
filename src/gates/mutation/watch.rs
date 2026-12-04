@@ -225,7 +225,7 @@ fn correlate(pid: u32, ticks: u64, exe: &str) -> Result<(), String> {
 fn checked_executable(actual: std::io::Result<PathBuf>, expected: &Path) -> Result<(), String> {
     match actual {
         Ok(actual) if actual == expected => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if gone(&error) => Ok(()),
         _ => Err("mutation progress executable identity changed".to_string()),
     }
 }
@@ -238,10 +238,19 @@ fn process_ticks(stat: std::io::Result<String>) -> Result<Option<u64>, String> {
             .and_then(|ticks| ticks.parse().ok())
             .map(Some)
             .ok_or_else(|| "malformed process status".to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if gone(&error) => Ok(None),
         Err(error) => Err(format!("cannot read mutation process status: {error}")),
     }
 }
+
+/// The process ended: its directory is gone, or Linux says "no such process" (`ESRCH`) while the
+/// process exits between the open and the read.
+fn gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+}
+
+/// The Linux error number for a process that does not exist.
+const ESRCH: i32 = 3;
 
 #[cfg(test)]
 mod tests {
@@ -466,10 +475,12 @@ mod tests {
             checked_executable(Ok(PathBuf::from("/other")), expected),
             Err("mutation progress executable identity changed".into())
         );
-        assert_eq!(
-            checked_executable(Err(std::io::ErrorKind::NotFound.into()), expected),
-            Ok(())
-        );
+        for ended in [
+            std::io::ErrorKind::NotFound.into(),
+            std::io::Error::from_raw_os_error(3),
+        ] {
+            assert_eq!(checked_executable(Err(ended), expected), Ok(()));
+        }
         assert_eq!(
             checked_executable(Err(std::io::ErrorKind::PermissionDenied.into()), expected),
             Err("mutation progress executable identity changed".into())
@@ -526,6 +537,12 @@ mod tests {
         assert_eq!(
             process_ticks(Err(error)),
             Err("cannot read mutation process status: fixture refusal".into())
+        );
+        let exiting = std::io::Error::from_raw_os_error(3);
+        assert_eq!(
+            process_ticks(Err(exiting)),
+            Ok(None),
+            "a process that exits as it is read"
         );
     }
 
