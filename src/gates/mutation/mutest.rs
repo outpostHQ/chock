@@ -545,6 +545,12 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let said = "mutest reported no mutation totals";
         assert!(refused.starts_with(said), "{refused}");
+        let gone = super::ran(&held, ("chock-no-such-program", Vec::new()), &|_| Ok(()));
+        let gone = gone.unwrap_err();
+        assert!(
+            gone.starts_with("could not start chock-no-such-program"),
+            "{gone}"
+        );
     }
 
     /// A file as the root, so asking cargo which tool it has fails before a run starts.

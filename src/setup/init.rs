@@ -1301,15 +1301,20 @@ mod tests {
     }
 
     /// Each way a fetch ends is said, and only a crate that crates.io lacks is no failure.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn an_install_says_how_its_fetch_ended_and_replaces_an_older_version() {
         use super::fetching::Fetch;
         use super::install::{ended, install_one};
+        #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+        // An exit of 1: a wait status on Unix, the exit code on Windows.
+        let failed = if cfg!(unix) { 256 } else { 1 };
         let older = |_: &Pin| Some("0.9.0".to_string());
-        let fetched = |raw: i32, said: &str, want: bool| {
+        let fetched = |raw, said: &str, want: bool| {
             let status = std::process::ExitStatus::from_raw(raw);
             let (stdout, stderr) = (Vec::new(), said.as_bytes().to_vec());
             let out = std::process::Output {
@@ -1322,8 +1327,8 @@ mod tests {
             assert_eq!(done, want, "{raw}: {said}");
         };
         fetched(0, "", true);
-        fetched(256, "could not find `x` in registry", true);
-        fetched(256, "error: failed to compile", false);
+        fetched(failed, "could not find `x` in registry", true);
+        fetched(failed, "error: failed to compile", false);
         let unstarted = |_: &Pin, _: Fetch| Err(std::io::Error::other("no cargo"));
         let started = install_one(&pinned(None), &older, Fetch::Compile, &unstarted);
         assert!(!started);

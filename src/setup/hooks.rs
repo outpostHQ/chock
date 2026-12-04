@@ -969,6 +969,8 @@ mod tests {
         ] {
             assert_eq!(executable(&dir, command, search), Ok(want), "{command}");
         }
+        let unset = startable(&dir, "chock", None);
+        assert_eq!(unset, Err("PATH is not available".to_string()));
         #[cfg(unix)]
         {
             let dir = crate::testdir::tree("hook-not-executable", &[("chock", "unused")]);
@@ -977,8 +979,6 @@ mod tests {
             std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
             let unread = executable(&dir, "./loop", here).unwrap_err();
             assert!(unread.contains("cannot inspect"), "{unread}");
-            let unset = startable(&dir, "chock", None);
-            assert_eq!(unset, Err("PATH is not available".to_string()));
             assert!(make_executable(&dir.join("missing")).is_err());
             assert!(write_declared(&dir, &declaring(None, None)).is_err());
             let hooks = dir.join(DIR);

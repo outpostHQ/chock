@@ -134,6 +134,18 @@ mod tests {
         assert!(scopes("not json").is_err());
     }
 
+    /// A real crate that rustdoc has no warning for passes.
+    #[test]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn a_real_crate_rustdoc_does_not_warn_of_passes() {
+        let files = [
+            ("Cargo.toml", crate::gates::testing::FIXTURE),
+            ("src/lib.rs", "//! Docs.\n"),
+        ];
+        let checked = check(&Ctx::at(&crate::testdir::tree("doc-real", &files)));
+        assert_eq!(checked, Ok(Outcome::passed()));
+    }
+
     #[test]
     fn documentation_scopes_keep_all_feature_arguments() {
         let flags = ["--features".to_string(), "testkit".to_string()];
