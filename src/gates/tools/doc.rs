@@ -138,11 +138,8 @@ mod tests {
     #[test]
     #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
     fn a_real_crate_rustdoc_does_not_warn_of_passes() {
-        let files = [
-            ("Cargo.toml", crate::gates::testing::FIXTURE),
-            ("src/lib.rs", "//! Docs.\n"),
-        ];
-        let checked = check(&Ctx::at(&crate::testdir::tree("doc-real", &files)));
+        let tree = crate::gates::testing::one_crate("doc-real", "//! Docs.\n");
+        let checked = check(&Ctx::at(&tree));
         assert_eq!(checked, Ok(Outcome::passed()));
     }
 

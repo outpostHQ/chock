@@ -1007,8 +1007,7 @@ mod tests {
     #[test]
     #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
     fn a_clean_crate_passes_formatting_and_clippy() {
-        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "pub fn f() {}\n")];
-        let dir = crate::testdir::tree("lint-clean", &files);
+        let dir = crate::gates::testing::one_crate("lint-clean", "pub fn f() {}\n");
         let outcome = lint(&Ctx::at(&dir));
         assert!(outcome.as_ref().is_ok_and(|it| it.passed), "{outcome:?}");
     }
@@ -1649,8 +1648,7 @@ mod tests {
     #[test]
     #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
     fn the_deep_check_of_a_real_tree_keeps_what_cargo_does_not_unify() {
-        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "")];
-        let tree = crate::testdir::tree("tools-deep", &files);
+        let tree = crate::gates::testing::one_crate("tools-deep", "");
         let found = unused_deep(&Ctx::at(&tree)).map(|outcome| outcome.findings);
         assert_eq!(found, Ok(Vec::new()));
         let json = r#"{"success":false,"unused_deps":{"fixture 0.0.0":{"manifest_path":"Cargo.toml",

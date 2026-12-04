@@ -16,8 +16,9 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **corbin's run, fixed:** a build of one package takes only its own features (`doc`, `binsize`,
   `miri`); `miri` and `unused-deep` start the nightly that the project pins; `msrv` drops the
   flags only a nightly takes; `test` runs the suite itself when the coverage build ran no test;
-  debt that moves to another file trips a gate and is no re-key. `unreferenced` runs where a
-  nested workspace's own index answers for a member that the outer one names.
+  debt that moves to another file or package trips a gate and is no re-key (`sort` keys by
+  package). `unreferenced` runs where a nested workspace's own index answers for a member that
+  the outer one names.
 - **miri names the test it stopped in** from its backtrace, where libtest's own line for the test
   was still in a buffer.
 - **CI runs a job again once** when GitHub could not give it a runner, and only then.

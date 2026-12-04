@@ -453,11 +453,7 @@ mod tests {
             without_unified(ghost.clone(), root()).is_err(),
             "/w/proj holds no project"
         );
-        let files = [
-            ("Cargo.toml", crate::gates::testing::FIXTURE),
-            ("src/lib.rs", ""),
-        ];
-        let tree = crate::testdir::tree("machete-without-unified", &files);
+        let tree = crate::gates::testing::one_crate("machete-without-unified", "");
         assert_eq!(without_unified(ghost.clone(), &tree), Ok(ghost));
     }
 

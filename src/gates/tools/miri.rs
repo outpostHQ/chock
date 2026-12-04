@@ -431,7 +431,7 @@ fn miriflags(scope: &crate::project::config::Scope) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::testing::{FIXTURE, said};
+    use crate::gates::testing::said;
 
     /// The suite's runner starts cargo with the words it is given, beside miri's flags.
     #[test]
@@ -467,8 +467,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn only_named_packages_have_the_workspace_read() {
-        let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", "")];
-        let dir = crate::testdir::tree("miri-members", &files);
+        let dir = crate::gates::testing::one_crate("miri-members", "");
         let mut ctx = Ctx::at(&dir);
         let fixture = Some(vec!["fixture".to_string()]);
         for (packages, read) in [(None, false), (Some(Vec::new()), false), (fixture, true)] {

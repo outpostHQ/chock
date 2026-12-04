@@ -7,6 +7,8 @@ use super::{
 };
 use crate::run::baseline::{Keys, Series};
 use crate::run::report::{Finding, GateReport, Verdict};
+use std::cell::OnceCell;
+use std::path::Path;
 
 /// What a first record says beside its number. An annotated ratchet names each site past its
 /// record, and with none every site is past it, so only its notes, which name no file, stay.
@@ -46,7 +48,8 @@ impl Ruling<'_> {
         let added = newly_measured(gate, ctx, &now, &was);
         let mut against = was.clone();
         against.0.extend(added.0.clone());
-        let holds = |file: &str| ctx.root.join(file).is_file();
+        let packages = OnceCell::new();
+        let holds = |key: &str| held(&ctx.root, key, &packages);
         let regroup = regrouped(gate, &now, &against, keys, &holds);
         let recount = recounted(ctx.baseline.unit(gate.name), unit);
         if let Some(reason) = regroup.or(recount) {
@@ -74,6 +77,22 @@ impl Ruling<'_> {
         report.tightened = Some(now);
         Ok(report)
     }
+}
+
+/// Whether the tree holds `key` as a file or names a package of its workspace, as `sort` keys do.
+pub(super) fn held(root: &Path, key: &str, packages: &OnceCell<Vec<String>>) -> bool {
+    let names = || packages.get_or_init(|| package_names(root));
+    root.join(key).is_file() || names().iter().any(|name| name == key)
+}
+
+/// The names of the workspace's own packages and of their directories, which `cargo sort` names
+/// them by; none where cargo cannot say.
+fn package_names(root: &Path) -> Vec<String> {
+    let read = crate::project::workspace::Metadata::of(root).unwrap_or_default();
+    let dir = |path: &str| Some(Path::new(path).parent()?.file_name()?.to_str()?.into());
+    let named =
+        crate::gates::cargo::members(&read).map(|p| [Some(p.name.clone()), dir(&p.manifest_path)]);
+    named.flatten().flatten().collect()
 }
 
 /// A reader that re-keys makes every old key absent and every new one look like new debt.

@@ -11,6 +11,12 @@ use crate::run::{Ctx, Inspection, Measurement};
 pub(crate) const FIXTURE: &str =
     "[workspace]\n[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
 
+/// A tree of one crate that cargo reads: [`FIXTURE`], and `lib` as its `src/lib.rs`.
+pub(crate) fn one_crate(name: &str, lib: &str) -> crate::testdir::Scratch {
+    let files = [("Cargo.toml", FIXTURE), ("src/lib.rs", lib)];
+    crate::testdir::tree(name, &files)
+}
+
 /// The `(path, text)` pairs a test's tree is made from.
 pub(crate) type Files<'a> = &'a [(&'a str, &'a str)];
 

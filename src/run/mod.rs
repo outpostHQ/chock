@@ -716,8 +716,8 @@ fn tail_of(said: &str) -> String {
     wrote.iter().map(end).collect::<Vec<String>>().join("\n")
 }
 
-/// Whether the run shares a key with the record, or the debt moved: each key names a file the tree
-/// holds and no file is on both sides, which a reader that changed its keys cannot give.
+/// Whether the run shares a key with the record, or the debt moved: each key names a file or package
+/// the tree holds and none is on both sides, which a reader that changed its keys cannot give.
 fn comparable(now: &Series, was: &Series, holds: &dyn Fn(&str) -> bool) -> bool {
     let file = |key: &String| key.split('#').next().unwrap_or_default().to_string();
     let files = |of: &Series| {
@@ -1443,6 +1443,28 @@ mod tests {
         assert_eq!(rekeyed(&overlapping, &was, Keys::Items, &|_| false), None);
         // Nothing on record yet is the first recording, not a re-key.
         assert_eq!(rekeyed(&now, &Series::new(), Keys::Items, &|_| false), None);
+    }
+
+    /// corbin's `sort` debt left two packages for a third and read as a re-key: a package is held.
+    #[test]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn the_tree_holds_its_files_and_the_packages_of_its_workspace() {
+        let root = crate::gates::testing::one_crate("held-packages", "");
+        let packages = std::cell::OnceCell::new();
+        let held = |key| super::measured_ratchet::held(&root, key, &packages);
+        let dir = root
+            .file_name()
+            .and_then(|dir| dir.to_str())
+            .unwrap_or_default();
+        let keys = [
+            ("src/lib.rs", true),
+            ("fixture", true),
+            (dir, true),
+            ("bench", false),
+        ];
+        for (key, want) in keys {
+            assert_eq!(held(key), want, "{key}");
+        }
     }
 
     /// scm's `duplicates` record held one item at zero, and its first new duplicate read as a
