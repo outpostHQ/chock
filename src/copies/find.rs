@@ -429,15 +429,10 @@ mod tests {
     #[test]
     fn names_that_change_the_same_way_each_time_are_a_renamed_copy() {
         let renamed = with("total", "sum").replace("row", "line");
-        assert_eq!(
-            found(&[("a.rs", COPY), ("b.rs", &renamed)]),
-            ["renamed a.rs:1-5 b.rs:1-5"]
-        );
-        let one = with("limit", "most");
-        assert_eq!(
-            found(&[("a.rs", COPY), ("b.rs", &one)]),
-            ["renamed a.rs:1-5 b.rs:1-5"]
-        );
+        for other in [renamed, with("limit", "most")] {
+            let pairs = found(&[("a.rs", COPY), ("b.rs", &other)]);
+            assert_eq!(pairs, ["renamed a.rs:1-5 b.rs:1-5"], "{other}");
+        }
     }
 
     #[test]

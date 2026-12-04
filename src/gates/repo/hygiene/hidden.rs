@@ -46,8 +46,7 @@ fn first(line: &str) -> Option<(usize, &'static str)> {
             } else {
                 // The embeddings, overrides and isolates of Trojan Source (CVE-2021-42574). The
                 // marks U+200E and U+200F, which right-to-left text needs, are not among them.
-                let bidi = ('\u{202A}'..='\u{202E}').contains(&character)
-                    || ('\u{2066}'..='\u{2069}').contains(&character);
+                let bidi = matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
                 bidi.then_some("a bidirectional control")
             }
         };

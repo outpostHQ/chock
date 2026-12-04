@@ -130,14 +130,16 @@ fn declared_beyond(
         .iter()
         .flat_map(|(shown, src)| declared(src, shown, crates))
         .collect();
-    let mut found = Vec::new();
+    let mut found: Vec<(String, String)> = Vec::new();
+    // Whether the `known` texts or the `found` ones hold a file already.
+    let held = |module: &str, found: &[(String, String)]| {
+        known.contains(module) || found.iter().any(|(it, _)| it == module)
+    };
     while let Some(module) = pending.pop() {
         let Some(path) = project::in_tree(root, &module) else {
             continue;
         };
-        // A file that neither the `known` texts nor the `found` ones hold.
-        let held = known.contains(module.as_str()) || found.iter().any(|(it, _)| *it == module);
-        if held || !path.is_file() {
+        if !path.is_file() || held(&module, &found) {
             continue;
         }
         if let Some(src) = readable(&path, &module)? {

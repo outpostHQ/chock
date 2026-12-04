@@ -62,9 +62,9 @@ pub struct Rules {
 impl Rules {
     /// Whether `gate` is on and walks into this file; `skips` is the gate's own directory filter.
     fn speaks(&self, gate: &str, skips: &dyn Fn(&str) -> bool) -> bool {
-        self.config.as_ref().is_none_or(|config| config.is_on(gate))
-            && !self.shown.split('/').any(skips)
-            && !crate::project::in_build_dir(&self.shown)
+        let walked_into =
+            || !self.shown.split('/').any(skips) && !crate::project::in_build_dir(&self.shown);
+        self.config.as_ref().is_none_or(|config| config.is_on(gate)) && walked_into()
     }
 
     /// An edited file is always one the change touches, so `clean_when_touched` holds it to zero.
@@ -509,10 +509,7 @@ mod tests {
     fn a_count_held_for_a_whole_file_is_traced_to_each_of_its_lines() {
         let exists = |cited: &str| cited == "src/here.rs";
         let traced = |gate: &str| -> Vec<String> {
-            occurrences(gate, "src/a.rs", HELD, &exists)
-                .iter()
-                .map(Finding::render)
-                .collect()
+            Finding::rendered(&occurrences(gate, "src/a.rs", HELD, &exists))
         };
         assert_eq!(
             traced("citations"),
@@ -567,10 +564,7 @@ mod tests {
             crate::run::report::Verdict::Pass,
             "chock run slop",
         );
-        let traced: Vec<String> = behind_held(&dir, &passed)
-            .iter()
-            .map(Finding::render)
-            .collect();
+        let traced = Finding::rendered(&behind_held(&dir, &passed));
         assert_eq!(traced, ["src/a.rs:3: comment block of 3 lines, over 2"]);
         assert_eq!(behind_held(&dir.join("nowhere"), &passed), Vec::new());
         passed.findings = vec![Finding::at("src/a.rs", "tripped")];
@@ -675,23 +669,21 @@ mod tests {
         let rules = held_lib();
         let block = |line: u32| Finding::at("src/lib.rs", "comment block").line(line);
         let phrase = |text: &str| Finding::at("src/lib.rs", "no").item(text);
-        assert_eq!(rules.past("slop", &NOWHERE, vec![block(1)]), Vec::new());
-        assert_eq!(
-            rules.past("slop", &NOWHERE, vec![block(1), block(9)]),
-            [block(1), block(9)]
-        );
-        assert_eq!(
-            rules.past("phrases", &NOWHERE, vec![phrase("a"), phrase("b")]),
-            [phrase("b")]
-        );
-        assert_eq!(
-            rules.past("phrases", &NOWHERE, vec![phrase("a"), phrase("a")]),
-            [phrase("a"), phrase("a")]
-        );
-        assert_eq!(
-            rules.past("source", &NOWHERE, vec![phrase("a")]),
-            Vec::new()
-        );
+        let cases = [
+            ("slop", vec![block(1)], Vec::new()),
+            ("slop", vec![block(1), block(9)], vec![block(1), block(9)]),
+            ("phrases", vec![phrase("a"), phrase("b")], vec![phrase("b")]),
+            (
+                "phrases",
+                vec![phrase("a"), phrase("a")],
+                vec![phrase("a"), phrase("a")],
+            ),
+            ("source", vec![phrase("a")], Vec::new()),
+        ];
+        for (gate, found, past) in cases {
+            let told = format!("{gate}: {found:?}");
+            assert_eq!(rules.past(gate, &NOWHERE, found), past, "{told}");
+        }
         assert_eq!(
             rules.past("slop", &|part| part == "src", vec![block(1), block(9)]),
             Vec::new()
@@ -717,10 +709,7 @@ mod tests {
         configured(&dir, &["nesting"], |_| ());
         let told = || -> Vec<String> {
             let rules = rules_for(Some(&dir), &file);
-            faults(&file, src, &rules)
-                .iter()
-                .map(Finding::render)
-                .collect()
+            Finding::rendered(&faults(&file, src, &rules))
         };
         assert_eq!(
             told(),
@@ -798,10 +787,7 @@ mod tests {
                 ..Rules::default()
             };
             assert_eq!(
-                faults(path, src, &rules)
-                    .iter()
-                    .map(Finding::render)
-                    .collect::<Vec<_>>(),
+                Finding::rendered(&faults(path, src, &rules)),
                 [format!(
                     "{path}:1: legacy shim: delete it or name what it does"
                 )],

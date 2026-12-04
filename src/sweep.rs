@@ -174,6 +174,16 @@ mod tests {
     use super::*;
     use crate::testdir::repo;
 
+    /// What git says of a revision that does not exist: in a comparison, and in a read of a file.
+    const UNCOMPARED: &str = "git could not compare with `no-such-rev`";
+    const UNREAD: &str = "git could not read `src/a.rs` at `no-such-rev`";
+
+    /// Asserts that `asked` failed for a reason that starts with `start`.
+    fn refused(asked: Result<(String, bool), String>, start: &str) {
+        let err = asked.unwrap_err();
+        assert!(err.starts_with(start), "{err}");
+    }
+
     #[test]
     fn a_command_line_is_the_revision_then_the_paths() {
         assert_eq!(asked("sweep", &["HEAD~1"]), Ok(("HEAD~1", &[][..])));
@@ -344,16 +354,8 @@ Code changed in 1 file(s) — a comment sweep must not.
 No code moved. A comment sweep over these files is proven, not asserted.
 ";
         assert_eq!(named, (expected.to_string(), false));
-        let err = sweep(&root, "no-such-rev", &[]).unwrap_err();
-        assert!(
-            err.starts_with("git could not compare with `no-such-rev`"),
-            "{err}"
-        );
-        let err = sweep(&root, "no-such-rev", &["src/a.rs"]).unwrap_err();
-        assert!(
-            err.starts_with("git could not read `src/a.rs` at `no-such-rev`"),
-            "{err}"
-        );
+        refused(sweep(&root, "no-such-rev", &[]), UNCOMPARED);
+        refused(sweep(&root, "no-such-rev", &["src/a.rs"]), UNREAD);
     }
 
     #[test]
@@ -377,13 +379,8 @@ Identical token multiset. The move is pure — not one token was lost or gained.
         assert!(lost, "{report}");
         assert!(report.contains("\n  -1    ident `b`\n"), "{report}");
         std::fs::write(root.join("src/b.rs"), "fn c( {").unwrap();
-        let err = moved(&root, "HEAD", &paths).unwrap_err();
-        assert!(err.starts_with("src/b.rs does not lex: "), "{err}");
-        let err = moved(&root, "no-such-rev", &paths).unwrap_err();
-        assert!(
-            err.starts_with("git could not read `src/a.rs` at `no-such-rev`"),
-            "{err}"
-        );
+        refused(moved(&root, "HEAD", &paths), "src/b.rs does not lex: ");
+        refused(moved(&root, "no-such-rev", &paths), UNREAD);
     }
 
     #[test]

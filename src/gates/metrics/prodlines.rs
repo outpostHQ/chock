@@ -58,9 +58,9 @@ pub fn is_test_file(name: &str) -> bool {
 pub fn is_test_path(path: &str) -> bool {
     let mut parts: Vec<&str> = path.split('/').collect();
     let name = parts.pop().unwrap_or_default();
-    parts.iter().copied().any(skip_dir)
-        || project::through_build_dir(parts.iter().copied())
-        || is_test_file(name)
+    let in_skipped_dir =
+        || parts.iter().copied().any(skip_dir) || project::through_build_dir(parts.iter().copied());
+    in_skipped_dir() || is_test_file(name)
 }
 
 /// The parsed file, or `line N: reason` for the caller to prefix with the path.

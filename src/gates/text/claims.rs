@@ -233,8 +233,10 @@ fn read(text: &str) -> Claims {
 /// code span is a document showing the syntax.
 pub(super) fn directive(line: &str) -> Option<(&str, &str)> {
     let masked = masked(line);
-    let at = masked.find("<!--")?.checked_add(4)?;
-    let end = at.checked_add(masked.get(at..)?.find("-->")?)?;
+    let at = masked.find("<!--").and_then(|at| at.checked_add(4))?;
+    let end = (masked.get(at..))
+        .and_then(|rest| rest.find("-->"))
+        .and_then(|length| at.checked_add(length))?;
     let (word, rest) = line.get(at..end)?.split_once(':')?;
     let (word, rest) = (word.trim(), rest.trim());
     let sides = word == "doc-check" && matches!(rest, "foreign" | "ours");

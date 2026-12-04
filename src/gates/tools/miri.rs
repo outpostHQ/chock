@@ -407,7 +407,7 @@ fn instead(what: &str) -> String {
 
 /// The `-Zmiri-` flag a refusal quotes, in backticks or bare; any other switch is ignored.
 fn flag_named(what: &str) -> Option<&str> {
-    let rest = what.get(what.find("-Zmiri-")?..)?;
+    let rest = what.find("-Zmiri-").and_then(|at| what.get(at..))?;
     rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .next()
 }

@@ -111,8 +111,7 @@ impl Reader<'_> {
     /// The word or the name at this place, and where it ends.
     fn name(&self) -> (Kind, usize) {
         let next = self.at.saturating_add(1);
-        let more = self.bytes.get(next..).unwrap_or_default().iter();
-        let end = next.saturating_add(more.take_while(|byte| named(**byte)).count());
+        let end = next.saturating_add(run(self.bytes, next, named));
         let said = self
             .bytes
             .get(self.at..end)
@@ -396,6 +395,12 @@ fn named(byte: u8) -> bool {
     names(byte) || byte.is_ascii_digit()
 }
 
+/// How many bytes from `at` on `keep` takes, one after another.
+fn run(bytes: &[u8], at: usize, keep: impl Fn(u8) -> bool) -> usize {
+    let rest = bytes.get(at..).unwrap_or_default();
+    rest.iter().take_while(|byte| keep(**byte)).count()
+}
+
 fn find(bytes: &[u8], from: usize, what: &[u8]) -> Option<usize> {
     let at = bytes
         .get(from..)?
@@ -406,11 +411,7 @@ fn find(bytes: &[u8], from: usize, what: &[u8]) -> Option<usize> {
 
 /// Where a raw Rust string ends whose hashes start at `at`; none where no string starts.
 fn raw_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let hashes = bytes
-        .get(at..)?
-        .iter()
-        .take_while(|byte| **byte == b'#')
-        .count();
+    let hashes = run(bytes, at, |byte| byte == b'#');
     let quote = at.saturating_add(hashes);
     (bytes.get(quote) == Some(&b'"')).then_some(())?;
     let mut close = vec![b'"'];
@@ -425,11 +426,7 @@ fn char_end(bytes: &[u8], at: usize) -> Option<usize> {
     if inside.first() == Some(&b'\\') {
         return Some(LINE_SINGLE.end(bytes, at.saturating_add(1)));
     }
-    let more = inside
-        .iter()
-        .skip(1)
-        .take_while(|byte| **byte & 0xc0 == 0x80);
-    let width = more.count().saturating_add(1);
+    let width = run(inside, 1, |byte| byte & 0xc0 == 0x80).saturating_add(1);
     (inside.get(width) == Some(&b'\'')).then_some(at.saturating_add(2).saturating_add(width))
 }
 
@@ -452,11 +449,7 @@ fn here_end(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// Where the line that starts at `line` closes the heredoc `name`, if it does.
 fn closes(bytes: &[u8], line: usize, name: &[u8]) -> Option<usize> {
-    let indent = bytes
-        .get(line..)?
-        .iter()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'));
-    let start = line.saturating_add(indent.count());
+    let start = line.saturating_add(run(bytes, line, |byte| matches!(byte, b' ' | b'\t')));
     let end = start.saturating_add(name.len());
     let goes_on = bytes.get(end).is_some_and(|byte| named(*byte));
     (bytes.get(start..)?.starts_with(name) && !goes_on).then_some(end)

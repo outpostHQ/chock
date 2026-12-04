@@ -1132,18 +1132,23 @@ mod tests {
         );
     }
 
+    /// A configured project runs exactly what it switched on, a named gate runs even when the
+    /// config leaves it off, and an empty config runs nothing rather than quietly everything.
     #[test]
-    fn a_configured_project_runs_exactly_what_it_switched_on() {
-        let config = Config::of(["slop", "lint"]);
-        let chosen = select(&[], Some(&config)).unwrap();
-        assert_eq!(names(&chosen), ["lint", "slop"]);
-    }
-
-    #[test]
-    fn a_named_gate_runs_even_when_the_config_leaves_it_off() {
-        let config = Config::of(["lint"]);
-        let chosen = select(&["mutest"], Some(&config)).unwrap();
-        assert_eq!(names(&chosen), ["mutest"]);
+    fn a_configured_project_runs_exactly_what_it_switched_on_and_what_it_named() {
+        let cases: [(&[&str], &[&str], &[&str]); 3] = [
+            (&[], &["slop", "lint"], &["lint", "slop"]),
+            (&["mutest"], &["lint"], &["mutest"]),
+            (&[], &[], &[]),
+        ];
+        for (named, on, runs) in cases {
+            let config = Config::of(on.iter().copied());
+            assert_eq!(
+                names(&select(named, Some(&config)).unwrap()),
+                runs,
+                "{on:?}"
+            );
+        }
     }
 
     #[test]
@@ -1161,7 +1166,7 @@ mod tests {
     fn skip_leaves_out_the_gates_it_names_and_refuses_a_name_that_is_no_gate() {
         let kept = || select(&["test", "miri", "mutest"], None);
         let left = skipping(kept(), &["miri", "mutest"]).unwrap();
-        assert_eq!(names_of(&left), ["test"]);
+        assert_eq!(names(&left), ["test"]);
         let err = skipping(kept(), &["mirri"]).unwrap_err();
         assert!(err.starts_with("no gate named `mirri`"), "{err}");
         let refused = skipping(Err("no gate named `x`".to_string()), &[]).unwrap_err();
@@ -1173,7 +1178,7 @@ mod tests {
     fn a_config_holding_where_touched_a_gate_with_no_number_for_each_file_is_refused() {
         let mut config = Config::of(["nesting", "binsize", "sort"]);
         config.clean_when_touched = Some(vec!["nesting".to_string()]);
-        let mut chosen = names_of(&select(&[], Some(&config)).unwrap());
+        let mut chosen = names(&select(&[], Some(&config)).unwrap());
         chosen.sort_unstable();
         assert_eq!(chosen, ["binsize", "nesting", "sort"]);
         config.clean_when_touched =
@@ -1187,17 +1192,11 @@ mod tests {
         assert_eq!(select(&["nesting"], Some(&config)).unwrap_err(), refusal);
     }
 
-    #[test]
-    fn an_empty_config_runs_nothing_rather_than_quietly_running_everything() {
-        let config = Config::of(Vec::<String>::new());
-        assert!(select(&[], Some(&config)).unwrap().is_empty());
-    }
-
     /// `links` is one letter from `lines`, but chock removed it, so it is no typo.
     #[test]
     fn a_gate_chock_removed_is_skipped_with_a_note_not_refused_as_a_typo() {
         let config = Config::of(["lines", "links", "laws"]);
-        assert_eq!(names_of(&select(&[], Some(&config)).unwrap()), ["lines"]);
+        assert_eq!(names(&select(&[], Some(&config)).unwrap()), ["lines"]);
         let (removed, stale) = by_age(config.unknown(&["lines"]));
         assert_eq!(removed, ["laws", "links"]);
         assert!(stale.is_empty(), "{stale:?}");
@@ -1323,10 +1322,6 @@ mod tests {
         assert_eq!(Change::Off(None).advice(&[]), "");
     }
 
-    fn names_of(gates: &[&'static run::Gate]) -> Vec<&'static str> {
-        gates.iter().map(|gate| gate.name).collect()
-    }
-
     fn staged(names: &[&str], stage: Stage) -> Config {
         placed(names, &Placed::From(stage))
     }
@@ -1347,11 +1342,11 @@ mod tests {
         let every = gates::enforced();
         let cheap = for_tier(every.clone(), Tier::Committing, None);
         assert!(cheap.iter().all(|gate| !gate.builds), "a compile snuck in");
-        let named = names_of(&cheap);
+        let named = names(&cheap);
         assert!(named.contains(&"slop"), "{named:?}");
 
         let config = staged(&["slop"], Stage::Push);
-        let left = names_of(&for_tier(every, Tier::Committing, Some(&config)));
+        let left = names(&for_tier(every, Tier::Committing, Some(&config)));
         assert!(!left.contains(&"slop"), "{left:?}");
         // The rest of the commit set stays the same.
         let expected: Vec<&str> = named
@@ -1398,7 +1393,7 @@ mod tests {
     /// Asserts, for each of `tiers`, whether `slop` runs under `config` at that tier.
     fn slop_runs<const N: usize>(config: &Config, tiers: [(Tier, bool); N]) {
         for (tier, runs) in tiers {
-            let named = names_of(&for_tier(gates::enforced(), tier, Some(config)));
+            let named = names(&for_tier(gates::enforced(), tier, Some(config)));
             assert_eq!(named.contains(&"slop"), runs, "{tier:?}: {named:?}");
         }
     }
@@ -1424,7 +1419,7 @@ mod tests {
         let config = Config::of(["slop", "coverage"]);
         let all = select(&[], Some(&config)).unwrap();
         let committing = for_tier(all.clone(), Tier::Committing, Some(&config));
-        assert_eq!(names_of(&committing), ["slop"]);
+        assert_eq!(names(&committing), ["slop"]);
         let said = reach_line(Tier::Committing, &committing, Some(&config)).unwrap();
         assert!(said.starts_with(&format!("chock {VERSION} at ")), "{said}");
         assert!(
@@ -1445,18 +1440,18 @@ mod tests {
     fn a_check_moved_to_ci_is_out_of_both_hooks_and_still_in_what_chock_run_runs() {
         let every = gates::enforced();
         let config = staged(&["binsize", "duplication"], Stage::Ci);
-        let pushing = names_of(&for_tier(every.clone(), Tier::Pushing, Some(&config)));
+        let pushing = names(&for_tier(every.clone(), Tier::Pushing, Some(&config)));
         assert!(!pushing.contains(&"binsize"), "{pushing:?}");
         // A stage moves only the gates it names.
         assert!(pushing.contains(&"coverage"), "{pushing:?}");
 
         // A gate named for CI is out of the commit as well, compiler or not.
-        let committing = names_of(&for_tier(every.clone(), Tier::Committing, Some(&config)));
+        let committing = names(&for_tier(every.clone(), Tier::Committing, Some(&config)));
         assert!(!committing.contains(&"duplication"), "{committing:?}");
         assert!(committing.contains(&"slop"), "{committing:?}");
 
         // `chock run` runs every gate, whatever its stage.
-        let all = names_of(&for_tier(every, Tier::Everything, Some(&config)));
+        let all = names(&for_tier(every, Tier::Everything, Some(&config)));
         assert!(
             all.contains(&"binsize") && all.contains(&"duplication"),
             "{all:?}"
@@ -1468,10 +1463,10 @@ mod tests {
         let every = gates::enforced();
         let config = staged(&["binsize"], Stage::Manual);
         for tier in [Tier::Committing, Tier::Pushing, Tier::Ci { fast: false }] {
-            let named = names_of(&for_tier(every.clone(), tier, Some(&config)));
+            let named = names(&for_tier(every.clone(), tier, Some(&config)));
             assert!(!named.contains(&"binsize"), "{tier:?}: {named:?}");
         }
-        let all = names_of(&for_tier(every, Tier::Everything, Some(&config)));
+        let all = names(&for_tier(every, Tier::Everything, Some(&config)));
         assert!(all.contains(&"binsize"), "{all:?}");
     }
 
@@ -1480,7 +1475,7 @@ mod tests {
     #[test]
     fn a_list_runs_a_gate_at_its_steps_and_at_no_other() {
         let every = gates::enforced();
-        let run = |config: &Config, tier| names_of(&for_tier(every.clone(), tier, Some(config)));
+        let run = |config: &Config, tier| names(&for_tier(every.clone(), tier, Some(config)));
         let commit = placed(&["slop"], &Placed::At(vec![Stage::Commit]));
         let tiers = [
             Tier::Committing,
@@ -1511,8 +1506,8 @@ mod tests {
             "test",
             "lint",
         ]);
-        let pushing = names_of(&for_tier(every.clone(), Tier::Pushing, Some(&config)));
-        let ci = names_of(&for_tier(every, Tier::Ci { fast: false }, Some(&config)));
+        let pushing = names(&for_tier(every.clone(), Tier::Pushing, Some(&config)));
+        let ci = names(&for_tier(every, Tier::Ci { fast: false }, Some(&config)));
         for gate in ["idempotent", "msrv", "unused-deep", "commands-build"] {
             assert!(
                 !pushing.contains(&gate) && ci.contains(&gate),
@@ -1525,7 +1520,7 @@ mod tests {
         );
         let back = placed(&["idempotent"], &Placed::From(Stage::Push));
         let every = gates::registry().iter().collect::<Vec<_>>();
-        assert!(names_of(&for_tier(every, Tier::Pushing, Some(&back))).contains(&"idempotent"));
+        assert!(names(&for_tier(every, Tier::Pushing, Some(&back))).contains(&"idempotent"));
     }
 
     /// The default puts a compile at the push; a project may still want one before each commit.
@@ -1534,7 +1529,7 @@ mod tests {
         let every = gates::enforced();
         assert!(gates::find("lint").is_some_and(|gate| gate.builds));
         let config = staged(&["lint"], Stage::Commit);
-        let named = names_of(&for_tier(every, Tier::Committing, Some(&config)));
+        let named = names(&for_tier(every, Tier::Committing, Some(&config)));
         assert!(named.contains(&"lint"), "{named:?}");
     }
 

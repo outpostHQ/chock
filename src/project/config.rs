@@ -13,8 +13,28 @@ pub const SCHEMA: u32 = 1;
 /// Where the config lives, from the project root.
 pub const FILE: &str = ".chock/config.json";
 
+/// Writes the structs of the config, each with the same traits. An `Option` field stays out of the
+/// file while it is `None`, and a missing one reads as `None`.
+macro_rules! settings {
+    ($($(#[$outer:meta])* pub struct $name:ident { $($body:tt)* })*) => {
+        $(settings!(@ [$(#[$outer])* pub struct $name] [] $($body)*);)*
+    };
+    (@ [$($head:tt)*] [$($out:tt)*]) => {
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        $($head)* { $($out)* }
+    };
+    (@ $head:tt [$($out:tt)*] $(#[$meta:meta])* pub $field:ident: Option<$ty:ty>, $($rest:tt)*) => {
+        settings!(@ $head [$($out)* $(#[$meta])*
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub $field: Option<$ty>,] $($rest)*);
+    };
+    (@ $head:tt [$($out:tt)*] $(#[$meta:meta])* pub $field:ident: $ty:ty, $($rest:tt)*) => {
+        settings!(@ $head [$($out)* $(#[$meta])* pub $field: $ty,] $($rest)*);
+    };
+}
+
+settings! {
 /// An unknown key is refused, as the schema says, so a typo or a retired key is named.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The schema URL for this chock's version, recomputed on read rather than round-tripped.
@@ -33,100 +53,71 @@ pub struct Config {
     pub left_off: BTreeMap<String, String>,
     /// The full command that runs the project's tests, where `cargo nextest run` cannot. It must
     /// run every test after a failure, as `--no-fail-fast` does, or a run lists only the first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<Vec<String>>,
     /// The full command that writes the project's coverage report, where one cargo command cannot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Vec<String>>,
     /// Limits on commit subject width and body length.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
     /// Workspace members that never ship, such as a fuzz harness, a benchmark or an xtask.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_shipped: Option<Vec<String>>,
     /// The packages `miri` runs over, since Miri cannot emulate a `-sys` dependency's calls into C.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub miri: Option<Scope>,
     /// The features chock's own commands build with. A tool that cannot take them refuses rather
     /// than build another configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
     /// Build with no default features; combines with `features`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_default_features: Option<bool>,
     /// Build with every feature. Wins over `features`, as `--all-features` does in cargo.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_features: Option<bool>,
     /// The target triple to build for, where not the host. A tool that cannot take it refuses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// The profile the project ships, where not `release`. A tool that cannot take it refuses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// Which system holds the tree's history, where both do: `git` or `outpost`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcs: Option<crate::project::vcs::Kind>,
     /// Gates the project runs at other steps than their default; `chock stage` writes it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage: BTreeMap<String, Placed>,
     /// The tools `runner` calls, which chock cannot see; naming them lets `test` recall a verdict.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_tools: Option<Vec<String>>,
     /// The tools `coverage` calls, which chock cannot see; naming them lets `coverage` and `crap`
     /// recall a verdict.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_tools: Option<Vec<String>>,
     /// A command the suite runs under, such as a script that starts a service the tests need. The
     /// suite, coverage and mutest commands follow it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_wrapper: Option<Vec<String>>,
     /// Whether mutest runs every test on each mutation, so a test that detects none is named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutest_exhaustive: Option<bool>,
     /// Flags mutest takes after chock's own, such as `--timings`; the results directory then stays.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutest_args: Option<Vec<String>>,
     /// Checks whose tool CI cannot install: the hooks still run them, `chock run --ci` does not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_only: Option<Vec<String>>,
     /// Ratchets held to zero rather than to the baseline, so any finding fails.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<Vec<String>>,
     /// Ratchets held to zero in each file the change touched, so debt goes when its file is edited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_when_touched: Option<Vec<String>>,
     /// Whether `profile` fails a lint table below the lint floor: absent advises, `false` skips it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lint_floor: Option<bool>,
     /// The project's own checks, run as gates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<Command>>,
     /// Phrases this project refuses anywhere in its source, each with what a writer is told instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forbidden: Option<Vec<Forbidden>>,
     /// Rust files `mutest` leaves alone, each with the reason no test need judge its mutations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_mutated: Option<Vec<Unmutated>>,
     /// Settings of the `history` gate: the leaks it no longer reports.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<History>,
     /// Paths and crates only some files or packages may use, which the `seams` gate holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seams: Option<Vec<Seam>>,
     /// Calls whose first argument one file reads, which the `owners` gate holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owners: Option<Vec<Owner>>,
     /// Calls that need another call in the same function, which the `calls` gate holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<Vec<Paired>>,
     /// The project's own credential shapes, which `hygiene` and `history` find with their own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Vec<Secret>>,
 }
 
 /// One declared check. A pass/fail command fails its gate by exiting non-zero; a counting one
 /// prints `{"key": n}` and each key is ratcheted. `builds` moves it from the commit to the push.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
     /// The name chock reports the check by.
@@ -150,7 +141,6 @@ pub struct Command {
 }
 
 /// A phrase refused in source, matched without regard to case, and the reason given with it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forbidden {
     /// The phrase to refuse.
@@ -169,14 +159,12 @@ pub struct Forbidden {
 }
 
 /// A Rust path, or a crate, that only the files or packages under `only` may use.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Seam {
     /// A path such as `iroh` or `std::process::Command`; a use of it or of a path under it counts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// A crate no package outside `only` may hold in its normal dependency tree.
-    #[serde(default, rename = "crate", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "crate")]
     pub krate: Option<String>,
     /// Files from the root for a path, with `*` and `**`; package names for a crate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -186,7 +174,6 @@ pub struct Seam {
 }
 
 /// A call whose first argument names a value, such as an environment variable, that one file reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Owner {
     /// The full path of the function, such as `std::env::var`.
@@ -196,16 +183,13 @@ pub struct Owner {
 }
 
 /// A call that needs another in the same function: earlier there with `after`, anywhere with `with`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Paired {
     /// The full path of the call that needs the other.
     pub call: String,
     /// The call that must come earlier in the same function.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     /// The call that must stand anywhere in the same function.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<String>,
     /// Why the calls go together, which each finding gives.
     pub why: String,
@@ -213,7 +197,6 @@ pub struct Paired {
 
 /// A credential shape of the project's own: a fixed prefix, then at least `tail` letters, digits,
 /// `_` or `-`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Secret {
     /// The name a finding gives the credential.
@@ -225,7 +208,6 @@ pub struct Secret {
 }
 
 /// A file `mutest` does not mutate, such as generated code, and why.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unmutated {
     /// The Rust file, from the root.
@@ -235,7 +217,6 @@ pub struct Unmutated {
 }
 
 /// What the `history` gate accepts as it reads every commit.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
     /// Credentials published on purpose, which the gate no longer reports.
@@ -245,7 +226,6 @@ pub struct History {
 
 /// A credential published on purpose, such as a test key: what `rule` found in `path`, at the
 /// commit `chock run history` names, or a start of that commit's id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Accepted {
     /// The commit that published it, or a start of that commit's id.
@@ -259,31 +239,25 @@ pub struct Accepted {
 }
 
 /// The packages a gate runs over; neither `packages` nor `exclude` means the whole workspace.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     /// Only these packages, where given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
     /// Every package but these, where given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude: Option<Vec<String>>,
     /// The interpreter's flags, replacing chock's rather than adding, so one can be dropped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags: Option<Vec<String>>,
 }
 
 /// Commit message limits; an absent field keeps chock's default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy)]
 pub struct Message {
     /// The widest subject allowed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<usize>,
     /// The most non-blank body lines allowed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<usize>,
     /// The widest body line allowed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<usize>,
+}
 }
 
 fn schema_url() -> String {
@@ -372,36 +346,7 @@ impl Config {
             schema_url: schema_url(),
             version: SCHEMA,
             enabled: names.into_iter().map(Into::into).collect(),
-            left_off: BTreeMap::new(),
-            runner: None,
-            coverage: None,
-            message: None,
-            not_shipped: None,
-            miri: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-            target: None,
-            profile: None,
-            vcs: None,
-            stage: BTreeMap::new(),
-            runner_tools: None,
-            coverage_tools: None,
-            test_wrapper: None,
-            mutest_exhaustive: None,
-            mutest_args: None,
-            local_only: None,
-            strict: None,
-            clean_when_touched: None,
-            lint_floor: None,
-            commands: None,
-            forbidden: None,
-            not_mutated: None,
-            history: None,
-            seams: None,
-            owners: None,
-            calls: None,
-            secrets: None,
+            ..Self::default()
         }
     }
 

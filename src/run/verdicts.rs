@@ -721,10 +721,13 @@ mod tests {
     }
 
     /// A verdict that measured nothing, or that leaves a record to write, is no answer to keep.
+    /// A record that cannot be read recalls nothing and does not stop the run.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn only_a_measured_verdict_with_nothing_left_to_write_is_kept() {
-        let dir = crate::testdir::tree("verdicts", &[]);
+    fn only_a_measured_verdict_with_nothing_left_to_write_is_kept_and_only_under_its_key() {
+        let unread = format!("{FILE}/probe.json");
+        let dir = crate::testdir::tree("verdicts", &[(&unread, "{ not json")]);
+        assert_eq!(recall(&dir, "probe", "k"), None);
         let stopped = GateReport::new("probe", Verdict::CannotRun, "chock run probe");
         let writes = GateReport {
             tightened: Some(crate::run::baseline::Series::new()),
@@ -736,6 +739,8 @@ mod tests {
         }
         keep(&dir, "probe", "k", &passed());
         assert_eq!(recall(&dir, "probe", "k"), Some(passed()));
+        assert_eq!(recall(&dir, "probe", "other-key"), None);
+        assert_eq!(recall(&dir, "other", "k"), None);
     }
 
     #[test]
@@ -900,33 +905,29 @@ mod tests {
         assert_eq!(binary_of(&listed, "nothing-installs-this"), None);
     }
 
+    /// The digest is over the walk, not the index, so an untracked file counts, and so does a move.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_that_has_not_moved_keys_the_same_and_one_that_has_does_not() {
-        let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
-        let first = keyed(&dir, &[]).unwrap();
-        assert_eq!(keyed(&dir, &[]).unwrap(), first);
-        std::fs::write(dir.join("src/a.rs"), "fn a() { }\n").unwrap();
-        assert_ne!(keyed(&dir, &[]).unwrap(), first);
-    }
-
-    /// The digest is over the walk, not the index, so an untracked file counts.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_file_nothing_tracks_still_changes_the_key() {
-        let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
-        let first = keyed(&dir, &[]).unwrap();
-        std::fs::write(dir.join("src/b.rs"), "fn b() {}\n").unwrap();
-        assert_ne!(keyed(&dir, &[]).unwrap(), first);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn moving_a_file_without_changing_a_byte_changes_the_key() {
-        let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
-        let first = keyed(&dir, &[]).unwrap();
-        std::fs::rename(dir.join("src/a.rs"), dir.join("src/b.rs")).unwrap();
-        assert_ne!(keyed(&dir, &[]).unwrap(), first);
+        type Change = fn(&Path) -> std::io::Result<()>;
+        let changes: [(&str, Change); 3] = [
+            ("an edit", |dir| {
+                std::fs::write(dir.join("src/a.rs"), "fn a() { }\n")
+            }),
+            ("a new file", |dir| {
+                std::fs::write(dir.join("src/b.rs"), "fn b() {}\n")
+            }),
+            ("a move", |dir| {
+                std::fs::rename(dir.join("src/a.rs"), dir.join("src/b.rs"))
+            }),
+        ];
+        for (change, make) in changes {
+            let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
+            let first = keyed(&dir, &[]).unwrap();
+            assert_eq!(keyed(&dir, &[]).unwrap(), first, "{change}");
+            make(&dir).unwrap();
+            assert_ne!(keyed(&dir, &[]).unwrap(), first, "{change}");
+        }
     }
 
     /// A gate that reads the commits keys on HEAD and the upstream, so a reworded commit with the
@@ -1064,9 +1065,14 @@ mod tests {
 
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_named_tool_that_says_nothing_leaves_no_key() {
+    fn a_tool_that_says_nothing_leaves_no_key() {
         let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
         let listed = Listed::new();
+        let silent = Held {
+            version_of: &|_| None,
+            ..held(&dir, &listed)
+        };
+        assert_eq!(key(Reads::tree_and(&["cargo"]), "probe", &silent), None);
         let only_cargo = |tool: &str| (tool == "cargo").then(|| "cargo 1.90.0".to_string());
         let tools = ["kani".to_string()];
         let run = Held {
@@ -1092,18 +1098,6 @@ mod tests {
             Some("kani 0.68.0".to_string())
         );
         assert_eq!(version_in(&said(1, "kani 0.68.0")), None);
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tool_that_says_nothing_leaves_no_key_at_all() {
-        let dir = crate::testdir::tree("verdicts", &[("src/a.rs", "fn a() {}\n")]);
-        let listed = Listed::new();
-        let silent = Held {
-            version_of: &|_| None,
-            ..held(&dir, &listed)
-        };
-        assert_eq!(key(Reads::tree_and(&["cargo"]), "probe", &silent), None);
     }
 
     /// A ratchet's verdict is a comparison against its record.
@@ -1148,22 +1142,6 @@ mod tests {
         let config = r#"{"$schema":"s","enabled":["a"],"left_off":{},"strict":["b"]}"#;
         assert_eq!(judged_by(config).as_deref(), Some(r#"{"strict":["b"]}"#));
         assert_eq!(judged_by("not json"), None);
-    }
-
-    /// A record that cannot be read recalls nothing and does not stop the run.
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_verdict_is_recalled_only_under_the_key_it_was_kept_with() {
-        let unread = format!("{FILE}/probe.json");
-        let dir = crate::testdir::tree("verdicts", &[(&unread, "{ not json")]);
-        assert_eq!(recall(&dir, "probe", "abc"), None);
-        keep(&dir, "probe", "abc", &passed());
-        assert_eq!(
-            recall(&dir, "probe", "abc").map(|r| r.verdict),
-            Some(Verdict::Pass)
-        );
-        assert_eq!(recall(&dir, "probe", "def"), None);
-        assert_eq!(recall(&dir, "other", "abc"), None);
     }
 
     /// A failure of the project's tests may come from an environment variable that no key names.
@@ -1240,12 +1218,7 @@ mod tests {
         keep(&dir, "probe", "abc", &tripped);
         let back = recall(&dir, "probe", "abc").unwrap();
         assert_eq!(back.verdict, Verdict::Tripped);
-        assert_eq!(
-            back.findings
-                .iter()
-                .map(crate::run::report::Finding::render)
-                .collect::<Vec<_>>(),
-            vec!["src/a.rs: too long"]
-        );
+        let said = crate::run::report::Finding::rendered(&back.findings);
+        assert_eq!(said, ["src/a.rs: too long"]);
     }
 }

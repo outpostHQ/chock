@@ -285,12 +285,10 @@ fn read_if_there(path: &Path) -> Result<Option<String>, Error> {
 }
 
 fn free_name(base: &Path) -> PathBuf {
+    let mut names = (1_u32..).map(|n| PathBuf::from(format!("{}.{n}", base.display())));
     let mut candidate = base.to_path_buf();
-    for n in 1_u32.. {
-        if !candidate.exists() && !candidate.is_symlink() {
-            break;
-        }
-        candidate = PathBuf::from(format!("{}.{n}", base.display()));
+    while candidate.exists() || candidate.is_symlink() {
+        candidate = names.next().unwrap_or_default();
     }
     candidate
 }
@@ -794,9 +792,8 @@ fn crap_kept_higher(held: &str, measured: &str, root: &Path) -> Result<String, S
 fn raise_each(report: &mut serde_json::Value, floors: &std::collections::BTreeMap<usize, f64>) {
     let entries = report["entries"].as_array_mut().into_iter().flatten();
     for (at, entry) in entries.enumerate() {
-        if let Some(was) = floors.get(&at)
-            && entry["crap"].as_f64().is_some_and(|now| now < *was)
-        {
+        let lower = |was: &&f64| entry["crap"].as_f64().is_some_and(|now| now < **was);
+        if let Some(was) = floors.get(&at).filter(lower) {
             entry["crap"] = serde_json::json!(was);
         }
     }

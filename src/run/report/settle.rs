@@ -120,7 +120,10 @@ impl Settled {
         measured: &[String],
         index: Option<&std::path::Path>,
     ) -> String {
-        if self.first.is_empty() && self.lowered.is_empty() && self.measures.is_empty() {
+        if [&self.first, &self.lowered, &self.measures]
+            .iter()
+            .all(|list| list.is_empty())
+        {
             return self.said();
         }
         // The file names the chock that wrote it, as `chock baseline` leaves it.

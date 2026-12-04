@@ -128,14 +128,12 @@ impl Bridge {
 /// The answer to `initialize` from behind, with chock's capabilities joined: the whole text at
 /// each change, which chock reads and the other takes too, actions, lenses and chock's command.
 fn started(mut answer: Value) -> Value {
-    let Some(Value::Object(ours)) = able().get_mut("capabilities").map(Value::take) else {
-        return answer;
-    };
     let caps = answer
         .pointer_mut("/result/capabilities")
         .and_then(Value::as_object_mut);
     let Some(theirs) = caps else { return answer };
-    for (name, value) in ours {
+    let ours = able()["capabilities"].as_object().cloned();
+    for (name, value) in ours.unwrap_or_default() {
         let held = theirs.get(&name).is_some_and(|held| held != &json!(false));
         if name == "textDocumentSync" || !held {
             theirs.insert(name, value);
@@ -160,9 +158,8 @@ pub(crate) fn bridged(root: PathBuf, with: &[&str], output: &mut impl Write) -> 
     let (program, args) = with.split_first().ok_or("`--with` names no program")?;
     let started = crate::exec::served(program, args, &root);
     let mut child = started.map_err(|why| format!("cannot start {program}: {why}"))?;
-    let (Some(mut behind), Some(said)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err(format!("{program} gave no pipe to speak through"));
-    };
+    let pipes = child.stdin.take().zip(child.stdout.take());
+    let (mut behind, said) = pipes.ok_or_else(|| format!("{program} gave no pipes"))?;
     let mut bridge = Bridge::default();
     bridge.server.root = root;
     let (send, heard) = mpsc::channel();
@@ -248,6 +245,13 @@ mod tests {
             caps.pointer("/executeCommandProvider/commands"),
             Some(&json!(["other.run", OPEN]))
         );
+        let bare = started(json!({"id": 3, "result": {"capabilities": {}}}));
+        let listed = bare.pointer("/result/capabilities/executeCommandProvider/commands");
+        assert_eq!(
+            listed,
+            Some(&json!([OPEN])),
+            "chock's command is listed once"
+        );
         let refused = json!({"id": 2, "error": {"code": -32603}});
         assert_eq!(
             started(refused.clone()),
@@ -281,6 +285,8 @@ mod tests {
             listed(&bridge.behind_said(theirs(json!([])))),
             json!(["copy"])
         );
+        let unlisted = json!({"params": {"uri": uri, "diagnostics": null}});
+        assert_eq!(bridge.joined(&unlisted, Side::Behind), None);
     }
 
     /// An action or a lens list from behind gets chock's after it, an error from behind too.
@@ -326,6 +332,9 @@ mod tests {
         let ours =
             json!({"id": 9, "method": "workspace/executeCommand", "params": {"command": OPEN}});
         assert_eq!(sides(&mut bridge, ours), [Side::Editor]);
+        let closed = json!({"method": "textDocument/didClose",
+                            "params": {"textDocument": {"uri": "file:///w/a.rs"}}});
+        assert_eq!(sides(&mut bridge, closed), [Side::Behind, Side::Editor]);
     }
 
     /// Each message reaches its side, an unreadable one is dropped, and `exit` ends the relay.
@@ -333,6 +342,9 @@ mod tests {
     fn the_relay_passes_each_side_on_until_the_editor_says_exit() {
         let (send, heard) = mpsc::channel();
         let said = |side, text: &str| send.send((side, Some(text.to_string()))).unwrap();
+        let ours =
+            json!({"id": 9, "method": "workspace/executeCommand", "params": {"command": OPEN}});
+        said(Side::Editor, &ours.to_string());
         said(Side::Editor, r#"{"method": "initialized", "params": {}}"#);
         said(Side::Behind, "not json");
         said(
@@ -346,7 +358,8 @@ mod tests {
         let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
         let (output, behind) = (text(output), text(behind));
         assert!(
-            output.ends_with(r#"{"method":"window/logMessage","params":{}}"#),
+            output.contains(r#""id":9"#)
+                && output.ends_with(r#"{"method":"window/logMessage","params":{}}"#),
             "{output}"
         );
         assert!(
@@ -362,6 +375,18 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(ended, Ok(()), "a side that ends ends the relay");
+    }
+
+    /// A side's messages reach the relay one by one, then its end.
+    #[test]
+    fn a_pump_sends_each_message_then_the_end() {
+        let (send, heard) = mpsc::channel();
+        pump(&b"Content-Length: 2\r\n\r\n{}"[..], Side::Behind, &send);
+        let got: Vec<Heard> = heard.try_iter().collect();
+        assert_eq!(
+            got,
+            [(Side::Behind, Some("{}".into())), (Side::Behind, None)]
+        );
     }
 
     /// A program that cannot start, or none, is said; one that speaks no protocol ends the bridge.

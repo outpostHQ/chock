@@ -142,6 +142,22 @@ impl Hasher {
     reason = "the names are those of FIPS 180-4, so the code reads line for line against it"
 )]
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut work = *state;
+    for (&k, &w) in K.iter().zip(&schedule(block)) {
+        let [a, b, c, d, e, f, g, h] = work;
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let t1 = sum(&[h, s1, (e & f) ^ (!e & g), k, w]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t2 = sum(&[s0, (a & b) ^ (a & c) ^ (b & c)]);
+        work = [sum(&[t1, t2]), a, b, c, sum(&[d, t1]), e, f, g];
+    }
+    for (word, add) in state.iter_mut().zip(work) {
+        *word = word.wrapping_add(add);
+    }
+}
+
+/// The 64 words one block is read as: its own 16, then each made from four words before it.
+fn schedule(block: &[u8; 64]) -> [u32; 64] {
     let mut schedule = [0u32; 64];
     for (slot, word) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
         *slot = u32::from_be_bytes(*word);
@@ -155,18 +171,7 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
             *next = sum(&[w16, s0, w7, s1]);
         }
     }
-    let mut work = *state;
-    for (&k, &w) in K.iter().zip(&schedule) {
-        let [a, b, c, d, e, f, g, h] = work;
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let t1 = sum(&[h, s1, (e & f) ^ (!e & g), k, w]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let t2 = sum(&[s0, (a & b) ^ (a & c) ^ (b & c)]);
-        work = [sum(&[t1, t2]), a, b, c, sum(&[d, t1]), e, f, g];
-    }
-    for (word, add) in state.iter_mut().zip(work) {
-        *word = word.wrapping_add(add);
-    }
+    schedule
 }
 
 /// The sum of `words` modulo 2^32, the addition of FIPS 180-4.

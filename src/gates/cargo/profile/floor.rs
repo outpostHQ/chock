@@ -131,11 +131,11 @@ pub(super) fn hold(table: &Table<'_>, floor: Floor, promise: Option<Release>, re
     for (tool, named, pedantic) in tools {
         let set = set_levels(table.doc, table.key, tool.name);
         let line = header(table.doc, table.key, tool.name);
-        for (name, level) in gaps(&set, named, pedantic) {
-            // `permissive` already fails an `allow` on a lint it catalogues: one fault, named once.
-            if level == Some("allow") && tool.cost(name).is_some() {
-                continue;
-            }
+        // `permissive` already fails an `allow` on a lint it catalogues: one fault, named once.
+        let fresh = |&(name, level): &(&str, Option<&str>)| {
+            level != Some("allow") || tool.cost(name).is_none()
+        };
+        for (name, level) in gaps(&set, named, pedantic).into_iter().filter(fresh) {
             let advice = advice(&format!("{}.{}", table.key, tool.name), name, level);
             let message = format!("{advice}{}", note(name, promise));
             let item = format!("{}::{name}", tool.name);

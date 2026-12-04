@@ -395,10 +395,8 @@ pub fn gathered(
 /// `disable` records the decision.
 #[must_use]
 pub fn undecided_in(config: &Held) -> Vec<Row> {
-    let undecided = match config {
-        Ok(Some(config)) => config.undecided(&default_gates()),
-        _ => Vec::new(),
-    };
+    let config = config.as_ref().ok().and_then(Option::as_ref);
+    let undecided = config.map_or_default(|config| config.undecided(&default_gates()));
     undecided
         .into_iter()
         .map(|gate| Row {
@@ -802,19 +800,17 @@ fn read_installation(
     version: &dyn Fn() -> Option<crate::exec::Output>,
 ) -> Option<String> {
     let listing = listing.filter(|out| out.success() && !out.truncated);
-    if let Some(git) = &pin.git {
-        return from_commit(&listing?.stdout, &pin.crate_name, git);
-    }
+    let from_git = |git| from_commit(&listing?.stdout, &pin.crate_name, git);
     // A released crate: from cargo's listing, else from the tool's own `--version`.
-    listing
-        .and_then(|out| version::from_cargo_listing(&out.stdout, &pin.crate_name))
-        .or_else(|| {
-            let out = version()?;
-            if !out.success() || out.truncated {
-                return None;
-            }
+    let released = || {
+        let listed =
+            listing.and_then(|out| version::from_cargo_listing(&out.stdout, &pin.crate_name));
+        listed.or_else(|| {
+            let out = version().filter(|out| out.success() && !out.truncated)?;
             version::from_version_output(&out.stdout)
         })
+    };
+    pin.git.as_ref().map_or_else(released, from_git)
 }
 
 /// A row in one clause, for a machine reader with no columns.
@@ -1845,10 +1841,14 @@ mod tests {
         );
     }
 
+    /// A missing tool trips the gate just as a drifted one does, even one that is on crates.io.
     #[test]
     fn a_missing_tool_trips_the_gate_just_as_a_drifted_one_does() {
-        let missing = check(&[pin("a", "1.0.0")], &|_| None);
-        assert_eq!(verdict(&missing), Verdict::Tripped);
+        for (tool, version) in [("a", "1.0.0"), ("typos", "1.50.2")] {
+            let rows = check(&[pin(tool, version)], &|_| None);
+            assert!(rows.first().unwrap().is_failure(), "{tool}");
+            assert_eq!(verdict(&rows), Verdict::Tripped, "{tool}");
+        }
     }
 
     #[test]
@@ -1874,13 +1874,6 @@ mod tests {
             describe(&Status::Unpinned("0.1.0".to_string())),
             "0.1.0, built from a checkout rather than pinned to a version"
         );
-    }
-
-    #[test]
-    fn a_tool_that_is_on_crates_io_is_still_a_failure_when_it_is_missing() {
-        let rows = check(&[pin("typos", "1.50.2")], &|_| None);
-        assert!(rows.first().unwrap().is_failure());
-        assert_eq!(verdict(&rows), Verdict::Tripped);
     }
 
     #[test]

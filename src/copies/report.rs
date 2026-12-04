@@ -10,7 +10,7 @@ use super::asked::Asked;
 use super::find::Pair;
 use super::find::of;
 use super::group::{Group, Place, copied, groups};
-use super::plan::{Block, Match, Plan, Range, Side, said};
+use super::plan::{Block, Match, Plan, Range, Side, Value, said};
 use super::since::Changed;
 
 /// Lines of a file.
@@ -286,16 +286,6 @@ impl Likes {
     }
 }
 
-/// A value that two places do not have in common.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Other {
-    pub(crate) left: String,
-    pub(crate) right: String,
-    pub(crate) lines: (u32, u32),
-    /// Whether each place declares the name for itself, so it needs no parameter.
-    pub(crate) own: bool,
-}
-
 /// What two places have in common.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Two {
@@ -307,19 +297,13 @@ pub(crate) struct Two {
     /// Tokens that agree, in percent of both places.
     pub(crate) percent: usize,
     pub(crate) plan: String,
-    pub(crate) values: Vec<Other>,
+    pub(crate) values: Vec<Value>,
     /// Lines that only one place has, or that the two have in its place.
     pub(crate) blocks: Vec<(Range, Range)>,
 }
 
 impl Two {
     pub(crate) fn of(places: (At, At), found: &Match) -> Self {
-        let other = |value: &super::plan::Value| Other {
-            left: value.left.clone(),
-            right: value.right.clone(),
-            lines: value.lines,
-            own: value.own,
-        };
         let alike = found.likeness.map(|_| found).into_iter();
         Self {
             chock: env!("CARGO_PKG_VERSION").to_string(),
@@ -331,7 +315,7 @@ impl Two {
             values: alike
                 .clone()
                 .flat_map(|found| &found.values)
-                .map(other)
+                .cloned()
                 .collect(),
             blocks: alike
                 .flat_map(|found| &found.blocks)

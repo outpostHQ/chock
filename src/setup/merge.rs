@@ -261,13 +261,19 @@ mod tests {
         );
     }
 
+    /// A key the project writes as its own table is not added again, and a table it writes inline
+    /// at the root is left alone.
     #[test]
-    fn a_key_the_project_writes_as_its_own_table_is_not_added_again() {
-        let held = "[advisories]\nyanked = \"deny\"\n[licenses]\nallow = []\n\
-                    [licenses.private]\nignore = false\n[sources]\nunknown-git = \"deny\"\n";
-        let (text, added) = merged(held, SHIPPED);
-        assert!(added.is_empty(), "{added:?}");
-        assert_eq!(text, held);
+    fn a_key_the_project_writes_as_its_own_table_or_inline_is_not_added_again() {
+        let own = "[advisories]\nyanked = \"deny\"\n[licenses]\nallow = []\n\
+                   [licenses.private]\nignore = false\n[sources]\nunknown-git = \"deny\"\n";
+        let inline = "advisories = { yanked = \"warn\" }\nlicenses.allow = [\"MIT\"]\n\
+                      [sources]\nunknown-git = \"deny\"\n";
+        for held in [own, inline] {
+            let (text, added) = merged(held, SHIPPED);
+            assert!(added.is_empty(), "{added:?}");
+            assert_eq!(text, held);
+        }
     }
 
     #[test]
@@ -276,15 +282,6 @@ mod tests {
         assert!(below.sets("licenses", "private"));
         let longer = layout("[licenses.privateer]\nx = 1\n");
         assert!(!longer.sets("licenses", "private"));
-    }
-
-    #[test]
-    fn a_table_the_project_writes_inline_at_the_root_is_left_alone() {
-        let held = "advisories = { yanked = \"warn\" }\nlicenses.allow = [\"MIT\"]\n\
-                    [sources]\nunknown-git = \"deny\"\n";
-        let (text, added) = merged(held, SHIPPED);
-        assert!(added.is_empty(), "{added:?}");
-        assert_eq!(text, held);
     }
 
     #[test]
@@ -345,33 +342,25 @@ mod tests {
         assert_eq!(text, "\n# About t.\n[t]\na = 1\n");
     }
 
+    /// A missing file is written, a held file gains the keys and the line names them, and a second
+    /// run changes nothing.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_missing_file_is_written_and_a_second_run_changes_nothing() {
-        let dir = crate::testdir::make("merge-new");
-        let first = install(&dir, "deny.toml", SHIPPED).unwrap();
-        assert_eq!(first, "  created   deny.toml");
-        let second = install(&dir, "deny.toml", SHIPPED).unwrap();
-        assert_eq!(second, "  unchanged deny.toml");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_held_file_gains_the_keys_and_the_line_names_them() {
-        let dir = crate::testdir::make("merge-held");
-        let path = dir.join("deny.toml");
-        fs::write(&path, "[licenses]\nallow = []\n").unwrap();
-        let line = install(&dir, "deny.toml", SHIPPED).unwrap();
-        assert_eq!(
-            line,
-            "  merged    deny.toml — added advisories.yanked, licenses.private, \
-             sources.unknown-git; every line of yours stays"
-        );
-        let grown = fs::read_to_string(&path).unwrap();
-        assert!(grown.starts_with("[licenses]\nallow = []\n# Why private.\nprivate"));
-        assert!(!dir.join("deny.toml.chock").exists());
-        let again = install(&dir, "deny.toml", SHIPPED).unwrap();
-        assert_eq!(again, "  unchanged deny.toml");
+    fn a_missing_file_is_written_a_held_one_gains_the_keys_and_a_second_run_changes_nothing() {
+        let held = [("deny.toml", "[licenses]\nallow = []\n")];
+        let merged = "  merged    deny.toml — added advisories.yanked, licenses.private, \
+                      sources.unknown-git; every line of yours stays";
+        let grown = "[licenses]\nallow = []\n# Why private.\nprivate";
+        let created = "  created   deny.toml";
+        for (files, said, starts) in [(&[][..], created, SHIPPED), (&held[..], merged, grown)] {
+            let dir = crate::testdir::tree("merge-install", files);
+            assert_eq!(install(&dir, "deny.toml", SHIPPED).unwrap(), said);
+            let text = fs::read_to_string(dir.join("deny.toml")).unwrap();
+            assert!(text.starts_with(starts), "{said}");
+            assert!(!dir.join("deny.toml.chock").exists(), "{said}");
+            let again = install(&dir, "deny.toml", SHIPPED).unwrap();
+            assert_eq!(again, "  unchanged deny.toml", "{said}");
+        }
     }
 
     #[cfg(unix)]

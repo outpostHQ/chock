@@ -185,7 +185,7 @@ fn named(lock: &str, name: &str, version: &str) -> Option<u32> {
     );
     let pair = |(first, next): (&str, &str)| first == name && next == version;
     let at = lock.lines().zip(lock.lines().skip(1)).position(pair)?;
-    u32::try_from(at).ok()?.checked_add(1)
+    u32::try_from(at).ok().and_then(|at| at.checked_add(1))
 }
 
 /// The policy file a project writes for cargo-deny.

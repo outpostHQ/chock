@@ -380,8 +380,8 @@ fn find(dir: &Path, wanted: &str, depth: u32) -> Option<PathBuf> {
     let mut deeper = entries
         .iter()
         .filter(|path| crate::project::descends_into(path));
-    let less = depth.checked_sub(1)?;
-    deeper.find_map(|path| find(path, wanted, less))
+    let less = depth.checked_sub(1);
+    less.and_then(|less| deeper.find_map(|path| find(path, wanted, less)))
 }
 
 /// Fetches one pin's file for this machine with curl, checks its hash, and unpacks it. The line it
@@ -489,6 +489,12 @@ mod tests {
         parse(text).unwrap().into_iter().next().unwrap()
     }
 
+    /// The crates `text` pins, by name.
+    fn crates(text: &str) -> Vec<String> {
+        let pinned = pins::parse(text).unwrap();
+        pinned.into_iter().map(|pin| pin.crate_name).collect()
+    }
+
     #[test]
     fn a_missing_url_names_the_line_chock_ships_when_chock_pins_that_key_itself() {
         assert_eq!(
@@ -512,9 +518,7 @@ mod tests {
         assert_eq!(names, ["example-tool"]);
         let chosen = first(&text).chosen("linux", "x86_64").unwrap().unwrap();
         assert_eq!(chosen.url, "https://x/example-tool-0.62.4.tgz");
-        let crates = pins::parse(&text).unwrap();
-        let crates: Vec<String> = crates.into_iter().map(|pin| pin.crate_name).collect();
-        assert_eq!(crates, ["cargo-deny"]);
+        assert_eq!(crates(&text), ["cargo-deny"]);
         assert_eq!(
             pins::additional(&text).unwrap().unchecked,
             Vec::<String>::new()
@@ -586,12 +590,7 @@ mod tests {
             "FIXPOINT_SHA256_x86_64_linux_gnu={SHA}\nESBMC_VERSION=8.5\nESBMC_SHA256_linux={SHA}\nCARGO_DENY_VERSION=0.20.2\n"
         );
         assert_eq!(parse(&text).unwrap(), Vec::new());
-        let crates: Vec<String> = pins::parse(&text)
-            .unwrap()
-            .into_iter()
-            .map(|pin| pin.crate_name)
-            .collect();
-        assert_eq!(crates, ["cargo-deny"]);
+        assert_eq!(crates(&text), ["cargo-deny"]);
     }
 
     #[test]

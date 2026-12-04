@@ -1350,13 +1350,8 @@ mod tests {
 
     #[test]
     fn an_io_error_cannot_be_read_as_a_complete_output_prefix() {
-        struct Broken;
-        impl Read for Broken {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("fixture read failure"))
-            }
-        }
-        let capture = captured(Some(Broken), 10);
+        let broken = FailsOnce(Some(std::io::Error::other("fixture read failure")));
+        let capture = captured(Some(broken), 10);
         assert_eq!(
             drained(
                 &capture.reading,
@@ -1397,21 +1392,21 @@ mod tests {
         assert_eq!(text_tail("hello", 0), "");
     }
 
+    /// A reader whose first read fails with the error it holds, and that ends after it.
+    struct FailsOnce(Option<std::io::Error>);
+
+    impl Read for FailsOnce {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.take().map_or(Ok(0), Err)
+        }
+    }
+
     #[test]
     fn interrupted_reads_retry_and_long_failure_details_remain_bounded() {
-        struct Interrupted(bool);
-        impl Read for Interrupted {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                if std::mem::take(&mut self.0) {
-                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-                } else {
-                    Ok(0)
-                }
-            }
-        }
+        let interrupted = FailsOnce(Some(std::io::ErrorKind::Interrupted.into()));
         let held = std::sync::Mutex::new(Vec::new());
         assert_eq!(
-            read_capped(Some(Interrupted(true)), 10, None, &held),
+            read_capped(Some(interrupted), 10, None, &held),
             Ok((String::new(), false))
         );
         let large = format!("{}last diagnostic", "x".repeat(DIAGNOSTIC_BYTES));
@@ -1465,21 +1460,9 @@ mod tests {
 
     #[test]
     fn noninterrupted_read_errors_are_not_retried() {
-        struct FailsOnce(bool);
-        impl Read for FailsOnce {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                if std::mem::take(&mut self.0) {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "denied",
-                    ))
-                } else {
-                    Ok(0)
-                }
-            }
-        }
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
         assert_eq!(
-            read_chunk(&mut FailsOnce(true), &mut [0; 1]),
+            read_chunk(&mut FailsOnce(Some(denied)), &mut [0; 1]),
             Err("denied".into())
         );
     }

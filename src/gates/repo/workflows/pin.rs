@@ -42,7 +42,7 @@ pub(super) fn image(reference: &[u8]) -> bool {
 /// What follows the last `@`, when a name stands before it.
 fn after_last_at(value: &[u8]) -> Option<&[u8]> {
     match value.iter().rposition(|&byte| byte == b'@') {
-        Some(at) if at > 0 => value.get(at.checked_add(1)?..),
+        Some(at) if at > 0 => at.checked_add(1).and_then(|next| value.get(next..)),
         _ => None,
     }
 }

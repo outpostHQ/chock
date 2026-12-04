@@ -316,11 +316,11 @@ fn past_block(mut rest: &str) -> Option<&str> {
         match rest.find("/*") {
             Some(open) if open < close => {
                 depth = depth.saturating_add(1);
-                rest = rest.get(open..)?.strip_prefix("/*")?;
+                rest = rest.get(open..).and_then(|it| it.strip_prefix("/*"))?;
             }
             _ => {
                 depth = depth.saturating_sub(1);
-                rest = rest.get(close..)?.strip_prefix("*/")?;
+                rest = rest.get(close..).and_then(|it| it.strip_prefix("*/"))?;
             }
         }
     }

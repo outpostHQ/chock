@@ -108,11 +108,11 @@ pub(crate) fn gated_for_tests(lexed: &Lexed, attrs: Range<usize>) -> bool {
 /// The functions of the test code: each one of a test file or of a file built only for tests,
 /// and in any other file each one under a `#[cfg(test)]`.
 fn helpers_in(file: &str, lexed: &Lexed, items: &[Item], built: Built) -> Vec<Helper> {
-    let whole = built == Built::OnlyForTests || is_test_code(file);
+    let whole = || built == Built::OnlyForTests || is_test_code(file);
     let gated = |item: &&Item| gated_for_tests(lexed, item.first..item.head);
     let span = |item: &Item| item.first..=item.end;
     let spans: Vec<_> = items.iter().filter(gated).map(span).collect();
-    let in_tests = |f: &(usize, Range<usize>)| whole || spans.iter().any(|s| s.contains(&f.0));
+    let in_tests = |f: &(usize, Range<usize>)| whole() || spans.iter().any(|s| s.contains(&f.0));
     let functions = lexed.functions().into_iter().filter(in_tests);
     let named = functions.map(|(name, body)| (lexed.ident(name).to_string(), body));
     named.map(|(name, body)| Helper { name, body }).collect()

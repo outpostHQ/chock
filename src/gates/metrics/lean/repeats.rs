@@ -410,8 +410,8 @@ impl Corpus {
 
     /// The holder whose whole body is the run of `length` units from `first`, where one is.
     fn holding(&self, first: usize, length: usize) -> Option<&Holder> {
-        let holder = self.holder_of(first)?;
-        (holder.first == first && holder.len == length).then_some(holder)
+        self.holder_of(first)
+            .filter(|holder| holder.first == first && holder.len == length)
     }
 
     /// How many names the `let`s of a run bind that the rest of its block still reads. The first

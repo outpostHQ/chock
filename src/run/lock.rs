@@ -245,27 +245,23 @@ mod tests {
     }
 
     /// Only `WouldBlock` means another run holds the lock. A directory at the lock's path cannot
-    /// be opened for writing on any system, by any user.
+    /// be opened for writing by any user; a file where `.chock` goes is named as in the way.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_refusal_that_is_not_contention_is_reported_as_itself() {
-        let dir = crate::testdir::make("lock-unwritable");
-        std::fs::create_dir_all(dir.join(FILE)).unwrap();
-        let refused = take(&dir).unwrap_err(); // broken, so it returns without waiting
-        assert!(
-            refused.starts_with(&format!("cannot take {FILE}")),
-            "{refused}"
-        );
-        assert!(!refused.contains("another chock run"), "{refused}");
-    }
-
-    #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_tree_with_no_room_for_the_lock_says_which_path_is_in_the_way() {
-        let dir = crate::testdir::make("lock-no-room");
-        std::fs::write(dir.join(".chock"), "not a directory").unwrap();
-        let refused = take(&dir).unwrap_err(); // broken, so it returns without waiting
-        assert!(refused.starts_with("cannot make "), "{refused}");
-        assert!(refused.contains(".chock"), "{refused}");
+        let unwritable = crate::testdir::make("lock-unwritable");
+        std::fs::create_dir_all(unwritable.join(FILE)).unwrap();
+        let no_room = crate::testdir::make("lock-no-room");
+        std::fs::write(no_room.join(".chock"), "not a directory").unwrap();
+        let taken = format!("cannot take {FILE}");
+        for (dir, said, named) in [
+            (&unwritable, taken.as_str(), FILE),
+            (&no_room, "cannot make ", ".chock"),
+        ] {
+            let refused = take(dir).unwrap_err(); // broken, so it returns without waiting
+            assert!(refused.starts_with(said), "{refused}");
+            assert!(refused.contains(named), "{refused}");
+            assert!(!refused.contains("another chock run"), "{refused}");
+        }
     }
 }

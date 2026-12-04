@@ -561,6 +561,11 @@ pub fn includes_by_name(src: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// What `of` says of a listing of `dir` made now.
+    fn digest(dir: &Path, of: impl Fn(&Listing) -> Option<u64>) -> Option<u64> {
+        listed_once(&std::sync::OnceLock::new(), dir).and_then(of)
+    }
+
     /// The same bytes hash the same, and a change, an addition or a removal under a path shows.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
@@ -617,11 +622,7 @@ mod tests {
     fn a_digest_of_some_files_moves_with_those_files_alone() {
         let dir = crate::testdir::tree("project-digest-of", &[("a.rs", "1"), ("notes.md", "1")]);
         let rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
-        let digest = || {
-            listed_once(&std::sync::OnceLock::new(), &dir)
-                .unwrap()
-                .digest_of(&rust)
-        };
+        let digest = || digest(&dir, |listing| listing.digest_of(&rust));
         let first = digest();
         std::fs::write(dir.join("notes.md"), "2").unwrap();
         std::fs::write(dir.join("more.md"), "1").unwrap();
@@ -638,24 +639,17 @@ mod tests {
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_a_gate_produced_leaves_the_digest_where_it_was() {
         let dir = crate::testdir::make("project-digest");
+        let digest = || digest(&dir, Listing::digest).unwrap();
         std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
-        let first = listed_once(&std::sync::OnceLock::new(), &dir)
-            .and_then(Listing::digest)
-            .unwrap();
+        let first = digest();
         for produced in PRODUCED {
             std::fs::write(dir.join(produced), "whatever a gate wrote").unwrap();
         }
-        let after = listed_once(&std::sync::OnceLock::new(), &dir)
-            .and_then(Listing::digest)
-            .unwrap();
-        assert_eq!(after, first, "a gate's own output moved the digest");
+        assert_eq!(digest(), first, "a gate's own output moved the digest");
 
         // A source file still moves it.
         std::fs::write(dir.join("a.rs"), "fn a() { }\n").unwrap();
-        let moved = listed_once(&std::sync::OnceLock::new(), &dir)
-            .and_then(Listing::digest)
-            .unwrap();
-        assert_ne!(moved, first);
+        assert_ne!(digest(), first);
     }
 
     #[test]

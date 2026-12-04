@@ -200,9 +200,19 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
     let read: serde_json::Value = serde_json::from_str(metadata)
         .map_err(|e| format!("cargo metadata printed a graph chock cannot read: {e}"))?;
     let unread = || "cargo metadata printed no resolved dependency graph".to_string();
-    let field = |pointer: &str| read.pointer(pointer).ok_or_else(unread);
-    let root = field("/workspace_root")?.as_str().ok_or_else(unread)?;
-    let nodes = field("/resolve/nodes")?.as_array().ok_or_else(unread)?;
+    let pointed = |pointer: &str| read.pointer(pointer);
+    let text = |pointer: &str| {
+        pointed(pointer)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(unread)
+    };
+    let array = |pointer: &str| {
+        pointed(pointer)
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(unread)
+    };
+    let root = text("/workspace_root")?;
+    let nodes = array("/resolve/nodes")?;
     // A dependency is normal when one of its kinds is neither `dev` nor `build`.
     let normal_deps = |node: &serde_json::Value| -> Vec<String> {
         let deps = node["deps"].as_array().into_iter().flatten();
@@ -218,7 +228,7 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
         .filter_map(|node| Some((node["id"].as_str()?, normal_deps(node))))
         .collect();
     let mut graph = BTreeMap::new();
-    for package in field("/packages")?.as_array().ok_or_else(unread)? {
+    for package in array("/packages")? {
         let (Some(id), Some(name)) = (package["id"].as_str(), package["name"].as_str()) else {
             return Err(unread());
         };
@@ -233,9 +243,7 @@ fn graph(metadata: &str) -> Result<(Vec<String>, BTreeMap<String, Package>), Str
             },
         );
     }
-    let members: Vec<String> = field("/workspace_members")?
-        .as_array()
-        .ok_or_else(unread)?
+    let members: Vec<String> = array("/workspace_members")?
         .iter()
         .filter_map(|id| id.as_str().map(str::to_string))
         .filter(|id| graph.contains_key(id))

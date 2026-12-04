@@ -564,8 +564,7 @@ fn dominators(edges: &[Vec<usize>], root: usize) -> Vec<usize> {
                 .reduce(|left, right| meet(&idom, &rank, left?, right?))
                 .flatten();
             if let Some(found) = found
-                && let Some(slot) = idom.get_mut(node)
-                && *slot != found
+                && let Some(slot) = idom.get_mut(node).filter(|slot| **slot != found)
             {
                 *slot = found;
                 changed = true;
@@ -579,23 +578,24 @@ fn predecessors(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut preds = vec![Vec::new(); edges.len()];
     for (from, to) in edges.iter().enumerate() {
         for &node in to {
-            if let Some(list) = preds.get_mut(node) {
-                list.push(from);
-            }
+            preds
+                .get_mut(node)
+                .into_iter()
+                .for_each(|list| list.push(from));
         }
     }
     preds
 }
 
 /// The nearest node that dominates both, found by walking up from the one ranked lower.
-fn meet(idom: &[usize], rank: &[usize], mut left: usize, mut right: usize) -> Option<usize> {
-    loop {
-        match rank.get(left)?.cmp(rank.get(right)?) {
-            Ordering::Less => left = *idom.get(left)?,
-            Ordering::Greater => right = *idom.get(right)?,
-            Ordering::Equal => return Some(left),
-        }
-    }
+fn meet(idom: &[usize], rank: &[usize], left: usize, right: usize) -> Option<usize> {
+    let up = |&(left, right): &(usize, usize)| match rank.get(left)?.cmp(rank.get(right)?) {
+        Ordering::Less => Some((*idom.get(left)?, right)),
+        Ordering::Greater => Some((left, *idom.get(right)?)),
+        Ordering::Equal => None,
+    };
+    let (left, right) = std::iter::successors(Some((left, right)), up).last()?;
+    (rank.get(left)? == rank.get(right)?).then_some(left)
 }
 
 /// `node` and each node above it in the dominator tree, short of the outside.
@@ -611,18 +611,18 @@ fn owned(nodes: &[Node], idom: &[usize]) -> Vec<Part> {
     let mut held = vec![(0_usize, 0_usize); nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         for owner in chain(idom, index) {
-            if let Some((items, lines)) = held.get_mut(owner) {
+            held.get_mut(owner).into_iter().for_each(|(items, lines)| {
                 *items = items.saturating_add(node.spans.len());
                 *lines = lines.saturating_add(node.lines());
-            }
+            });
         }
     }
     let lines: usize = nodes.iter().map(Node::lines).sum();
     let movable = |index: usize| {
-        let (Some(node), Some(&(items, size))) = (nodes.get(index), held.get(index)) else {
-            return false;
-        };
-        !node.pinned && items >= 2 && size >= PART && lines.saturating_sub(size) >= PART
+        let pair = nodes.get(index).zip(held.get(index));
+        pair.is_some_and(|(node, &(items, size))| {
+            !node.pinned && items >= 2 && size >= PART && lines.saturating_sub(size) >= PART
+        })
     };
     (nodes.iter().zip(&held).enumerate())
         .filter(|&(index, _)| movable(index) && !chain(idom, index).skip(1).any(movable))

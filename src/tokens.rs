@@ -121,7 +121,7 @@ impl Lexed {
     #[must_use]
     pub fn attr(&self, i: usize) -> Option<(usize, bool)> {
         let inner = self.is_punct(i.saturating_add(1), '!');
-        let open = i.saturating_add(if inner { 2 } else { 1 });
+        let open = i.saturating_add(1).saturating_add(usize::from(inner));
         (self.is_punct(i, '#') && self.opens(open, '[')).then_some((open, inner))
     }
 
@@ -223,7 +223,7 @@ pub(crate) fn without_docs(toks: &[Tok]) -> (Vec<&Tok>, usize) {
     let (mut out, mut runs, mut cursor) = (Vec::with_capacity(toks.len()), 0_usize, 0_usize);
     while let Some(tok) = toks.get(cursor) {
         let bang = matches!(toks.get(cursor.saturating_add(1)), Some(Tok::Punct('!', _)));
-        let open = cursor.saturating_add(if bang { 2 } else { 1 });
+        let open = cursor.saturating_add(1).saturating_add(usize::from(bang));
         let after = |by: usize| toks.get(open.saturating_add(by));
         let is_doc = matches!(tok, Tok::Punct('#', _))
             && after(0) == Some(&Tok::Open('['))

@@ -181,8 +181,8 @@ impl Finding {
         self
     }
 
-    /// Each finding rendered, in order: what a test compares.
-    #[cfg(test)]
+    /// Each finding rendered, in order.
+    #[must_use]
     pub(crate) fn rendered(findings: &[Self]) -> Vec<String> {
         findings.iter().map(Self::render).collect()
     }
@@ -1389,43 +1389,31 @@ mod tests {
         assert_eq!(run.verdict(), Verdict::CannotRun);
     }
 
+    /// Nothing was measured is claimed only when no check ran, a run with nothing wrong counts what
+    /// it checked, and a run that only tripped does not mention running.
     #[test]
-    fn nothing_was_measured_is_claimed_only_when_no_check_ran() {
-        let all_refused = run_of(vec![
-            GateReport::ruled("a", Verdict::CannotRun),
-            GateReport::ruled("b", Verdict::CannotRun),
-        ]);
-        assert_eq!(
-            all_refused.tally(),
-            "no gate could run, so nothing was measured."
-        );
-        let some_refused = run_of(vec![
-            GateReport::ruled("a", Verdict::Pass),
-            GateReport::ruled("b", Verdict::CannotRun),
-        ]);
-        assert_eq!(some_refused.tally(), "1 of 2 gates could not run (b).");
-        assert!(!some_refused.tally().contains("nothing was measured"));
-    }
-
-    #[test]
-    fn a_run_with_nothing_wrong_counts_what_it_checked() {
-        let run = run_of(
-            ["a", "b", "c"]
-                .map(|name| GateReport::ruled(name, Verdict::Pass))
-                .to_vec(),
-        );
-        assert_eq!(run.tally(), "3 gates ok.");
-        let text = run.render(Rows::Every, Leaves::default());
-        assert!(text.ends_with("3 gates ok.\n"), "{text}");
-    }
-
-    #[test]
-    fn a_run_that_only_tripped_does_not_mention_running() {
-        let run = run_of(vec![
-            GateReport::ruled("a", Verdict::Pass),
-            GateReport::ruled("b", Verdict::Tripped),
-        ]);
-        assert_eq!(run.tally(), "1 of 2 gates tripped (b).");
+    fn the_tally_counts_the_gates_and_names_each_one_that_did_not_pass() {
+        use Verdict::{CannotRun, Pass, Tripped};
+        let cases: [(&[Verdict], &str); 4] = [
+            (
+                &[CannotRun, CannotRun],
+                "no gate could run, so nothing was measured.",
+            ),
+            (&[Pass, CannotRun], "1 of 2 gates could not run (b)."),
+            (&[Pass, Pass, Pass], "3 gates ok."),
+            (&[Pass, Tripped], "1 of 2 gates tripped (b)."),
+        ];
+        for (verdicts, tally) in cases {
+            let named = ["a", "b", "c"].into_iter().zip(verdicts);
+            let run = run_of(
+                named
+                    .map(|(gate, verdict)| GateReport::ruled(gate, *verdict))
+                    .collect(),
+            );
+            assert_eq!(run.tally(), tally);
+            let text = run.render(Rows::Every, Leaves::default());
+            assert!(text.ends_with(&format!("{tally}\n")), "{text}");
+        }
     }
 
     #[test]
@@ -1579,17 +1567,25 @@ mod tests {
         );
     }
 
+    /// A record with nowhere to go, or with a directory in its place, is an error and not a
+    /// silence, and what was in the way is left alone.
     #[test]
-    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
-    fn a_record_with_nowhere_to_go_writes_nothing_and_touches_nothing() {
-        let dir = crate::testdir::make("report-remember-no-room");
-        std::fs::write(dir.join(".chock"), "not a directory").unwrap();
-        let report = GateReport::passing("slop");
-        assert!(remember(&dir, std::slice::from_ref(&report), "0.1.0").is_err());
-        remember_or_say(&dir, std::slice::from_ref(&report), "0.1.0");
-        assert_eq!(
-            std::fs::read_to_string(dir.join(".chock")).unwrap(),
-            "not a directory"
+    #[cfg_attr(miri, ignore = "Miri cannot open a directory")]
+    fn a_record_that_cannot_be_written_is_an_error_and_touches_nothing() {
+        let report = [GateReport::passing("slop")];
+        let blocked = crate::testdir::make("report-remember-no-room");
+        std::fs::write(blocked.join(".chock"), "not a directory").unwrap();
+        let occupied = crate::testdir::make("report-remember-occupied");
+        std::fs::create_dir_all(occupied.join(LAST_RUN)).unwrap();
+        for dir in [&blocked, &occupied] {
+            assert!(remember(dir, &report, "0.1.0").is_err());
+            remember_or_say(dir, &report, "0.1.0");
+        }
+        let left = std::fs::read_to_string(blocked.join(".chock")).unwrap();
+        assert_eq!(left, "not a directory");
+        assert!(
+            occupied.join(LAST_RUN).is_dir(),
+            "what was in the way is left alone"
         );
     }
 
@@ -1941,19 +1937,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join(name)).unwrap(),
             "{\n  \"version\": 1,\n  \"entries\": [\n    {\"crap\":2.0}\n  ]\n}\n"
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot open a directory")]
-    fn a_record_that_cannot_be_written_in_place_is_an_error_not_a_silence() {
-        let dir = crate::testdir::make("report-remember-occupied");
-        std::fs::create_dir_all(dir.join(LAST_RUN)).unwrap();
-        let report = GateReport::passing("slop");
-        assert!(remember(&dir, std::slice::from_ref(&report), "0.1.0").is_err());
-        assert!(
-            dir.join(LAST_RUN).is_dir(),
-            "what was in the way is left alone"
         );
     }
 }

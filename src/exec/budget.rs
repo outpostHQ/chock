@@ -54,8 +54,8 @@ pub fn total_from_meminfo(meminfo: &str) -> Option<u64> {
 
 /// The kB on the `meminfo` line that starts with `key`, in MB.
 fn meminfo_mb(meminfo: &str, key: &str) -> Option<u64> {
-    let kb = after(meminfo, key)?.split_whitespace().next()?;
-    kb.parse::<u64>().ok().map(|kb| kb / 1024)
+    let kb = after(meminfo, key).and_then(|rest| rest.split_whitespace().next());
+    kb.and_then(|kb| kb.parse::<u64>().ok()).map(|kb| kb / 1024)
 }
 
 /// The rest of the first line of `text` that starts with `prefix`.

@@ -2138,30 +2138,23 @@ mod tests {
     }
 
     #[test]
-    fn the_commits_since_the_remote_tip_stop_at_the_tip_itself() {
-        let all = log(&[
-            ("ccc", &["bbb"], "third"),
-            ("bbb", &["aaa"], "second"),
-            ("aaa", &[], "first"),
-        ]);
-        assert_eq!(
-            since(&all, "[]", "aaa").unwrap(),
-            named_commits(&[("ccc", "third"), ("bbb", "second")])
-        );
-    }
-
-    #[test]
-    fn a_commit_an_agent_wrote_is_left_out_of_what_the_commits_gate_reads() {
-        let all = log(&[
-            ("ccc", &["bbb"], "a person wrote this"),
-            ("bbb", &["aaa"], "[claude-code] turn 136"),
-            ("aaa", &[], "first"),
-        ]);
-        let agent = log(&[("bbb", &["aaa"], "[claude-code] turn 136")]);
-        assert_eq!(
-            since(&all, &agent, "aaa").unwrap(),
-            named_commits(&[("ccc", "a person wrote this")])
-        );
+    fn the_commits_since_the_remote_tip_stop_at_it_and_leave_out_what_an_agent_wrote() {
+        let (person, turn) = ("a person wrote this", "[claude-code] turn 136");
+        let by_agent = log(&[("bbb", &["aaa"], turn)]);
+        let both = [("ccc", "third"), ("bbb", "second")];
+        let cases = [
+            ("third", "second", "[]", &both[..]),
+            (person, turn, by_agent.as_str(), &[("ccc", person)]),
+        ];
+        for (third, second, agent, kept) in cases {
+            let all = log(&[
+                ("ccc", &["bbb"], third),
+                ("bbb", &["aaa"], second),
+                ("aaa", &[], "first"),
+            ]);
+            let found = since(&all, agent, "aaa").unwrap();
+            assert_eq!(found, named_commits(kept), "agent log {agent}");
+        }
     }
 
     #[test]

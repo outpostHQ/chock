@@ -62,7 +62,7 @@ impl<'a> Side<'a> {
 }
 
 /// A value that the two places do not have in common.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Value {
     pub(crate) left: String,
     pub(crate) right: String,

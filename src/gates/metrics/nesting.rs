@@ -24,11 +24,8 @@ fn measure(ctx: &Ctx) -> Result<Series, String> {
     let mut series = Series::new();
     for (shown, found) in crate::gates::metrics::prodlines::for_each_source(ctx, &depths)? {
         for (name, depth) in found {
-            if depth > SHALLOW {
-                series.set(
-                    &format!("{shown}#{name}"),
-                    u64::from(depth.saturating_sub(SHALLOW)),
-                );
+            if let Some(over) = depth.checked_sub(SHALLOW).filter(|over| *over > 0) {
+                series.set(&format!("{shown}#{name}"), u64::from(over));
             }
         }
     }

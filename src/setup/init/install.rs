@@ -211,10 +211,9 @@ fn install_one(pin: &Pin, installed: &dyn Fn(&Pin) -> Option<String>, how: Fetch
         return true;
     }
     let have = installed(pin);
-    let pause = |again| std::thread::sleep(SETUP_PAUSE.saturating_mul(again));
     if let Some(said) = kept(pin, have.as_deref()) {
         println!("{said}");
-        return run_setup(pin, &pause);
+        return run_setup(pin, &paused);
     }
     if let Some(said) = replacing(pin, have.as_deref()) {
         println!("{said}");
@@ -238,5 +237,10 @@ fn install_one(pin: &Pin, installed: &dyn Fn(&Pin) -> Option<String>, how: Fetch
         return false;
     }
     println!("  installed {} {}", pin.crate_name, pin.want);
-    run_setup(pin, &pause)
+    run_setup(pin, &paused)
+}
+
+/// Waits before an attempt of a setup line, longer at each one after the first.
+fn paused(again: u32) {
+    std::thread::sleep(SETUP_PAUSE.saturating_mul(again));
 }

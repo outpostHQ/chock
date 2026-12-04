@@ -266,12 +266,8 @@ fn linked_whole(doc: &Doc) -> bool {
 }
 
 fn is_full_debug(value: &Value) -> bool {
-    match value {
-        Value::Text(name) => name == "full",
-        Value::Bool(full) => *full,
-        Value::Int(level) => *level == 2,
-        Value::List(_) | Value::Table(_) | Value::Other => false,
-    }
+    matches!(value, Value::Bool(true) | Value::Int(2))
+        || matches!(value, Value::Text(name) if name == "full")
 }
 
 /// One lint namespace: the groups and single rules whose crate-wide `allow` removes a check.

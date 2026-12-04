@@ -86,10 +86,14 @@ pub fn is_exempt(text: &str) -> bool {
 fn marker<'a>(line: &str, marks: &[&'a str]) -> Option<&'a str> {
     // A compiletest directive (`//@`) or a shebang is not a comment, and a doc section heading
     // such as `/// # Errors` ends a block.
-    if line.starts_with("//@") || line.starts_with("#!") || SECTIONS.contains(&line.trim_end()) {
-        return None;
-    }
-    marks.iter().find(|m| line.starts_with(**m)).copied()
+    let comment = || {
+        !(line.starts_with("//@") || line.starts_with("#!") || SECTIONS.contains(&line.trim_end()))
+    };
+    marks
+        .iter()
+        .find(|m| line.starts_with(**m))
+        .copied()
+        .filter(|_| comment())
 }
 
 /// Every block over the limit, as (first line, length). A block is a run of one marker, so a `///`

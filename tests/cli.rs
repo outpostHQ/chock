@@ -1550,18 +1550,12 @@ fn edited_reports_a_file_at_its_line_and_says_nothing_about_a_clean_one() {
     assert_eq!(exits(&dir, &["edited", "src/font.woff2"], 0).out, "");
 }
 
-#[test]
-fn edited_with_no_path_says_what_it_takes() {
-    let dir = project("edited-none", &[]);
-    let ran = exits(&dir, &["edited"], 2);
-    assert!(ran.err.contains("one or more paths"), "{}", ran.err);
-}
-
+/// With no path, `edited` says what it takes.
 #[test]
 fn edited_refuses_a_path_it_cannot_open_rather_than_reporting_it_clean() {
     let dir = project("edited-absent", &[]);
-    let ran = exits(&dir, &["edited", "src/gone.rs"], 2);
-    assert!(ran.err.contains("cannot read"), "{}", ran.err);
+    refused(&dir, &["edited"], &["one or more paths"]);
+    refused(&dir, &["edited", "src/gone.rs"], &["cannot read"]);
 }
 
 /// The hook hands chock the editor's own JSON, so nothing between them needs `jq`. Its answer goes
@@ -1692,49 +1686,39 @@ fn staging_a_gate_records_only_a_stage_other_than_its_default() {
     assert!(!config().contains("binsize\": \""), "{}", config());
 }
 
-/// A hook declared at the top of a repository runs from there, names the message file from there,
-/// and judges the project below it by that project's own rules.
+/// `chock message` is what the commit-msg hook runs, so the rule must also hold by hand. A hook
+/// declared at the top of a repository judges the project below it by that project's own rules.
 #[test]
-fn a_hook_for_a_project_below_the_top_moves_into_it_and_still_finds_the_message() {
-    let top = project(
-        "hook-below",
-        &[
-            ("sub/Cargo.toml", MANIFEST),
-            ("sub/src/lib.rs", "pub fn f() {}\n"),
-        ],
-    );
-    std::fs::write(top.join("good.txt"), "A subject that says what changed\n").unwrap();
-    exits(
-        &top,
-        &["hook", "commit-msg", "--project", "sub", "good.txt"],
-        0,
-    );
-    std::fs::write(top.join("bad.txt"), format!("{}\n", "x".repeat(200))).unwrap();
-    let bad = exits(
-        &top,
-        &["hook", "commit-msg", "--project", "sub", "bad.txt"],
-        1,
-    );
-    says(&bad.err, "subject");
-    // A project that is not there is a hook chock could not run, not one that passed.
-    let said = ["no Cargo.toml there"];
-    let asked = ["hook", "commit-msg", "--project", "gone", "good.txt"];
-    refused(&top, &asked, &said);
-}
-
-/// `chock message` is what the commit-msg hook runs, so the rule must also hold by hand.
-#[test]
-fn a_commit_message_is_checked_against_the_projects_own_limits() {
+fn a_commit_message_is_checked_by_hand_and_by_the_hook_of_a_project_below_the_top() {
+    let below = [
+        ("sub/Cargo.toml", MANIFEST),
+        ("sub/src/lib.rs", "pub fn f() {}\n"),
+    ];
+    let top = project("hook-below", &below);
     let dir = project("message-by-hand", &[("src/lib.rs", "pub fn f() {}\n")]);
-    std::fs::write(dir.join("good.txt"), "A subject that says what changed\n").unwrap();
-    exits(&dir, &["message", "good.txt"], 0);
-    let over = "x".repeat(200);
-    std::fs::write(dir.join("bad.txt"), format!("{over}\n")).unwrap();
-    let bad = exits(&dir, &["message", "bad.txt"], 1);
-    says(&bad.err, "subject");
-    // A file that is not there is a hook chock could not run, not a message that passed.
-    let said = ["cannot read nowhere.txt"];
-    refused(&dir, &["message", "nowhere.txt"], &said);
+    // A file or a project that is not there is a hook chock could not run, not one that passed.
+    let cases: [(&Path, &[&str], &[&str], &str); 2] = [
+        (
+            &top,
+            &["hook", "commit-msg", "--project", "sub"],
+            &["hook", "commit-msg", "--project", "gone", "good.txt"],
+            "no Cargo.toml there",
+        ),
+        (
+            &dir,
+            &["message"],
+            &["message", "nowhere.txt"],
+            "cannot read nowhere.txt",
+        ),
+    ];
+    for (dir, asked, gone, said) in cases {
+        std::fs::write(dir.join("good.txt"), "A subject that says what changed\n").unwrap();
+        std::fs::write(dir.join("bad.txt"), format!("{}\n", "x".repeat(200))).unwrap();
+        exits(dir, &[asked, &["good.txt"]].concat(), 0);
+        let bad = exits(dir, &[asked, &["bad.txt"]].concat(), 1);
+        says(&bad.err, "subject");
+        refused(dir, gone, &[said]);
+    }
 }
 
 const WORKSPACE: &str = "[workspace]\nmembers = [\"one\", \"two\"]\nresolver = \"2\"\n";
@@ -1919,6 +1903,13 @@ exit "$FIXTURE_EXIT"
 #[cfg(unix)]
 fn with_tools(dir: &Path, args: &[&str], env: &[(&str, &str)], code: i32) -> Ran {
     exited(tools(dir, args, env), code)
+}
+
+/// Runs `gate` alone with the fake tools and `env`, and gives its report.
+#[cfg(unix)]
+fn report_of(dir: &Path, gate: &str, env: &[(&str, &str)], code: i32) -> GateReport {
+    let result = with_tools(dir, &["run", gate, "--json"], env, code);
+    gate_of(&parsed(&result.out), gate).clone()
 }
 
 /// Runs chock with only the fake tools of `dir/bin` on `PATH`.
@@ -2216,13 +2207,8 @@ esac
     );
     turn_on(&dir, &["bsize"]);
     for (failed, verdict, code) in [("no", Verdict::Pass, 0), ("yes", Verdict::CannotRun, 2)] {
-        let result = with_tools(
-            &dir,
-            &["run", "bsize", "--json"],
-            &[("FIXTURE_FAILED", failed)],
-            code,
-        );
-        assert_eq!(gate_of(&parsed(&result.out), "bsize").verdict, verdict);
+        let report = report_of(&dir, "bsize", &[("FIXTURE_FAILED", failed)], code);
+        assert_eq!(report.verdict, verdict);
     }
     let mut config = Config::of(["acl"]);
     config.features = Some(vec!["testkit".to_string()]);
@@ -2613,16 +2599,8 @@ esac
 fn changed_external_coverage_inputs_cannot_reuse_a_previous_report() {
     let dir = coverage_project("coverage-external");
     for (hits, missed) in [("1", 0), ("0", 1)] {
-        let result = with_tools(
-            &dir,
-            &["run", "coverage", "--json"],
-            &[("FIXTURE_HITS", hits)],
-            0,
-        );
-        assert_eq!(
-            gate_of(&parsed(&result.out), "coverage").measured,
-            Some(missed)
-        );
+        let report = report_of(&dir, "coverage", &[("FIXTURE_HITS", hits)], 0);
+        assert_eq!(report.measured, Some(missed));
     }
     assert_eq!(calls(&dir), "coverage\ncoverage\n");
 }
@@ -2640,17 +2618,8 @@ printf 'error: fixture cannot continue\n' >&2
 while :; do :; done
 ",
     );
-    let failed = with_tools(
-        &dir,
-        &["run", "coverage", "--json"],
-        &[("CHOCK_TIMEOUT", "1")],
-        2,
-    );
-    let report = parsed(&failed.out);
-    let why = gate_of(&report, "coverage")
-        .cannot_run_reason
-        .as_deref()
-        .unwrap();
+    let report = report_of(&dir, "coverage", &[("CHOCK_TIMEOUT", "1")], 2);
+    let why = report.cannot_run_reason.as_deref().unwrap();
     says(why, "still running after 1s");
     says(why, "fixture is waiting for its input");
     says(why, "fixture cannot continue");
