@@ -1467,6 +1467,16 @@ mod tests {
         }
     }
 
+    /// A tree with no manifest of its own names no package, though a workspace above it does; so
+    /// a run whose root is no project starts no cargo, which Miri could not follow.
+    #[test]
+    fn a_tree_without_a_manifest_holds_no_package_of_the_workspace_above_it() {
+        let root = crate::testdir::tree("held-no-manifest", &[("a.rs", "")]);
+        let packages = std::cell::OnceCell::new();
+        assert!(!super::measured_ratchet::held(&root, "chock", &packages));
+        assert!(super::measured_ratchet::held(&root, "a.rs", &packages));
+    }
+
     /// scm's `duplicates` record held one item at zero, and its first new duplicate read as a
     /// changed reader, so the gate could not run where it should have tripped.
     #[test]

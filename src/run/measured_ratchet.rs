@@ -86,9 +86,11 @@ pub(super) fn held(root: &Path, key: &str, packages: &OnceCell<Vec<String>>) -> 
 }
 
 /// The names of the workspace's own packages and of their directories, which `cargo sort` names
-/// them by; none where cargo cannot say.
+/// them by; none where the tree has no manifest of its own or cargo cannot say.
 fn package_names(root: &Path) -> Vec<String> {
-    let read = crate::project::workspace::Metadata::of(root).unwrap_or_default();
+    let cargo = root.join("Cargo.toml").is_file();
+    let read = cargo.then(|| crate::project::workspace::Metadata::of(root).unwrap_or_default());
+    let read = read.unwrap_or_default();
     let dir = |path: &str| Some(Path::new(path).parent()?.file_name()?.to_str()?.into());
     let named =
         crate::gates::cargo::members(&read).map(|p| [Some(p.name.clone()), dir(&p.manifest_path)]);
