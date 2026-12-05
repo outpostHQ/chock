@@ -165,6 +165,17 @@ mod tests {
         format!("Content-Length: {}\r\n\r\n{body}", body.len())
     }
 
+    /// What `lsp` answers to `sent`, written into 64 KiB, so a loop that never ends fails at once
+    /// rather than filling the memory.
+    fn served(sent: &str) -> Result<String, String> {
+        let mut buffer = vec![0; 1 << 16];
+        let mut output = std::io::Cursor::new(&mut buffer[..]);
+        lsp(PathBuf::from("/a"), &mut sent.as_bytes(), &mut output)?;
+        let end = usize::try_from(output.position()).unwrap();
+        buffer.truncate(end);
+        Ok(String::from_utf8(buffer).unwrap())
+    }
+
     #[test]
     fn a_message_has_its_size_before_it() {
         let read = |text: &str| message(&mut text.as_bytes());
@@ -205,14 +216,7 @@ mod tests {
             &json!({"jsonrpc": "2.0", "id": "chock-1", "method": "window/showDocument",
             "params": {"uri": "file:///a/b.rs", "takeFocus": true}}),
         );
-        let mut output = Vec::new();
-        lsp(
-            PathBuf::from("/a"),
-            &mut format!("{able}{open}").as_bytes(),
-            &mut output,
-        )
-        .unwrap();
-        let output = String::from_utf8(output).unwrap();
+        let output = served(&format!("{able}{open}")).unwrap();
         assert!(output.ends_with(&format!("{opened}{shown}")), "{output}");
         for (sent, said) in [
             (format!("{shutdown}{exit}{shutdown}"), reply.clone()),
@@ -220,11 +224,9 @@ mod tests {
             (framed(&json!({"method": "initialized"})), String::new()),
             (String::new(), String::new()),
         ] {
-            let mut output = Vec::new();
-            lsp(PathBuf::from("/a"), &mut sent.as_bytes(), &mut output).unwrap();
-            assert_eq!(String::from_utf8(output).unwrap(), said);
+            assert_eq!(served(&sent), Ok(said));
         }
-        let bad = lsp(PathBuf::from("/a"), &mut &b"\r\n"[..], &mut Vec::new());
+        let bad = served("\r\n");
         assert_eq!(bad, Err("a message has no Content-Length".to_string()));
     }
 

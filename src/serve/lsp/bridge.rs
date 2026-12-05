@@ -385,12 +385,16 @@ mod tests {
         assert_eq!(ended, Ok(()), "a side that ends ends the relay");
     }
 
-    /// A side's messages reach the relay one by one, then its end.
+    /// A side's messages reach the relay one by one, then its end. The relay takes at most three
+    /// and then stops listening, so a pump that never ends fails rather than filling the memory.
     #[test]
     fn a_pump_sends_each_message_then_the_end() {
         let (send, heard) = mpsc::channel();
-        pump(&b"Content-Length: 2\r\n\r\n{}"[..], Side::Behind, &send);
-        let got: Vec<Heard> = heard.try_iter().collect();
+        let input = &b"Content-Length: 2\r\n\r\n{}"[..];
+        let pumped = std::thread::spawn(move || pump(input, Side::Behind, &send));
+        let got: Vec<Heard> = heard.iter().take(3).collect();
+        drop(heard);
+        pumped.join().unwrap();
         assert_eq!(
             got,
             [(Side::Behind, Some("{}".into())), (Side::Behind, None)]
