@@ -1470,6 +1470,7 @@ mod tests {
     /// A tree with no manifest of its own names no package, though a workspace above it does; so
     /// a run whose root is no project starts no cargo, which Miri could not follow.
     #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_tree_without_a_manifest_holds_no_package_of_the_workspace_above_it() {
         let root = crate::testdir::tree("held-no-manifest", &[("a.rs", "")]);
         let packages = std::cell::OnceCell::new();
