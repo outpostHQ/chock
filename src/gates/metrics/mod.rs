@@ -17,6 +17,30 @@ pub mod splits;
 pub mod testlint;
 pub mod unsafety;
 
+/// A function of a file, which a baseline keys as `file#name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    /// Where the function lives, as reports show the path.
+    pub file: String,
+    /// What the source calls the function.
+    pub name: String,
+}
+
+impl Site {
+    /// The function the source in `file` calls `name`.
+    #[must_use]
+    pub fn of(file: &str, name: impl Into<String>) -> Self {
+        let (file, name) = (file.to_string(), name.into());
+        Self { file, name }
+    }
+
+    /// `file#name`, the key a baseline holds the function under.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}#{}", self.file, self.name)
+    }
+}
+
 /// What `parse` reads in the text of `file` under `root`, or the default where the tree holds no
 /// such file.
 /// # Errors

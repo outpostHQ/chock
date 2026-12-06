@@ -9,6 +9,7 @@ use syn::visit::{Visit, visit_expr_closure, visit_pat_ident, visit_signature};
 use syn::{Attribute, Block, Signature};
 
 use super::{SEED, Shape, hash_text, mix, numbered, path_text};
+use crate::gates::rules::visit_each;
 
 /// The canonical form of one function, signature included.
 #[must_use]
@@ -156,7 +157,7 @@ impl<'ast> Visit<'ast> for Form {
     }
 
     // `&mut` is not `&`, in an expression or in a type, and neither is a node of its own.
-    crate::gates::rules::visit_each!(
+    visit_each!(
         [
             visit_expr_reference(ExprReference),
             visit_type_reference(TypeReference)

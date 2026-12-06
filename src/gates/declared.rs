@@ -11,7 +11,7 @@ pub const GATE: Gate = Gate::new(
     "commands",
     Group::OptIn,
     Kind::Debt {
-        inspect: quick,
+        inspect: |ctx| inspect(ctx, Needs::NoCompiler),
         unit: "declared finding(s)",
     },
     "the project's own declared checks that need no compiler",
@@ -22,20 +22,12 @@ pub const BUILDS: Gate = Gate::new(
     "commands-build",
     Group::OptIn,
     Kind::Debt {
-        inspect: building,
+        inspect: |ctx| inspect(ctx, Needs::Compiler),
         unit: "declared finding(s)",
     },
     "the project's own declared checks that need a compiler",
 )
 .building();
-
-fn quick(ctx: &Ctx) -> Result<Inspection, String> {
-    inspect(ctx, Needs::NoCompiler)
-}
-
-fn building(ctx: &Ctx) -> Result<Inspection, String> {
-    inspect(ctx, Needs::Compiler)
-}
 
 fn inspect(ctx: &Ctx, needs: Needs) -> Result<Inspection, String> {
     let chosen: Vec<&Command> = ctx
@@ -278,13 +270,13 @@ mod tests {
             ],
             ..Ctx::at(&dir)
         };
-        let quick = quick(&ctx).unwrap();
+        let quick = inspect(&ctx, Needs::NoCompiler).unwrap();
         assert_eq!(quick.blockers, Vec::new());
         assert_eq!(
             said_by(&quick.debt),
             [("warn".to_string(), "counted by `counted`".to_string())]
         );
-        let slow = building(&ctx).unwrap();
+        let slow = inspect(&ctx, Needs::Compiler).unwrap();
         assert_eq!(
             slow.blockers
                 .iter()
@@ -321,17 +313,17 @@ mod tests {
         let said = "`schema` changed this file it generates: commit what it wrote";
         let at = |file: &str| Finding::at(file, said).item("schema");
         assert_eq!(
-            quick(&ctx).unwrap().blockers,
+            inspect(&ctx, Needs::NoCompiler).unwrap().blockers,
             [at("gen/a.json"), at("gen/new.json")]
         );
         assert_eq!(
-            quick(&ctx).unwrap().blockers,
+            inspect(&ctx, Needs::NoCompiler).unwrap().blockers,
             Vec::new(),
             "the same bytes again"
         );
     }
 
     fn quick_or_reason(ctx: &Ctx) -> String {
-        quick(ctx).map_or_else(|why| why, |found| format!("{found:?}"))
+        inspect(ctx, Needs::NoCompiler).map_or_else(|why| why, |found| format!("{found:?}"))
     }
 }

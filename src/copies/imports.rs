@@ -1,5 +1,5 @@
-//! The imports of a file, and a one-line Rust attribute that skips a test. Two files that need the
-//! same modules have the same imports, two tests skipped alike have the same mark: neither is a copy.
+//! Imports, a one-line Rust attribute that skips a test, and a derive list: two files or types that
+//! need the same modules, skips or traits share them, and none of the three is a copy.
 
 use std::mem::replace;
 
@@ -21,6 +21,7 @@ const SHUT: u64 = hash(b"]");
 const IGNORE: u64 = hash(b"ignore");
 
 const CFG_ATTR: u64 = hash(b"cfg_attr");
+const DERIVE: u64 = hash(b"derive");
 
 /// Most tokens one import can hold; a word that opens more than that opened something else.
 const LONGEST: usize = 400;
@@ -60,6 +61,25 @@ pub(super) fn kept(tokens: &[Token], lang: Lang) -> Vec<bool> {
     }
     kept.resize(tokens.len(), true);
     kept
+}
+
+/// The traits each Rust `#[derive(…)]` names, made words of the language: two places still agree in
+/// them, and they weigh nothing.
+pub(super) fn derived(tokens: &mut [Token], lang: Lang) {
+    let head = [HASH, BRACKET, DERIVE, OPEN];
+    let opens = |four: &[Token]| four.iter().map(|token| token.text).eq(head);
+    let starts = tokens
+        .windows(head.len())
+        .enumerate()
+        .filter(|(_, four)| opens(four));
+    let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
+    for at in starts.into_iter().filter(|_| lang == Lang::Rust) {
+        let list = tokens.iter_mut().skip(at.saturating_add(2)).take(LONGEST);
+        let names = list.take_while(|token| token.text != CLOSE);
+        names
+            .filter(|token| token.kind.says())
+            .for_each(|token| token.kind = Kind::Word);
+    }
 }
 
 /// Where the import that starts at `at` ends, if one does.

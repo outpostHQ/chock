@@ -209,8 +209,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_repository_with_no_script_is_no_count() {
         let dir = crate::testdir::repo("shellcheck-none", &[("src/lib.rs", "")]);
-        let mut ctx = Ctx::at(&dir);
-        ctx.vcs = Some(crate::project::vcs::Kind::Git);
+        let mut ctx = Ctx::in_git(&dir);
         let said = inspect(&ctx).err().unwrap_or_default();
         assert!(said.contains("tracks no shell script"), "{said}");
         let clean = crate::testdir::repo("shellcheck-clean", &[("run.sh", "#!/bin/sh\necho ok\n")]);

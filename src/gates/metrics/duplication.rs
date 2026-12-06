@@ -46,10 +46,8 @@ pub const NEAR_THRESHOLD: u64 = 7_500;
 /// One function and the canonical form it is compared on; the baseline keys it by `file#name`.
 #[derive(Debug, Clone)]
 pub struct Function {
-    /// Where the function lives, as reports show the path.
-    pub file: String,
-    /// What the source calls the function.
-    pub name: String,
+    /// Its file and its name.
+    pub site: super::Site,
     /// The form that two functions are compared on.
     pub shape: Shape,
     /// The lines from `fn` to the closing brace, for navigation; never part of a key.
@@ -187,8 +185,7 @@ impl<'ast> Visit<'ast> for Runs<'_> {
         self.found.push((
             named_trait,
             Function {
-                file: self.file.to_string(),
-                name,
+                site: super::Site::of(self.file, name),
                 shape: run,
                 line: line_number(node.impl_token.span.start().line),
                 last: line_number(braces.close().end().line),
@@ -213,9 +210,9 @@ fn repeated(runs: Vec<Run>) -> Vec<Finding> {
             let others: Vec<&Function> = others.iter().collect();
             let count = first.shape.statements;
             let said = format!("the {count} small functions of this `impl` are copied in another");
-            let mut finding = Finding::at(&first.file, &said)
+            let mut finding = Finding::at(&first.site.file, &said)
                 .line(first.line)
-                .item(&first.name)
+                .item(&first.site.name)
                 .candidate();
             finding.places = places(first, &others);
             finding.fix = Some(
@@ -240,7 +237,7 @@ fn details(families: &[Vec<Function>], sources: &BTreeMap<String, String>) -> De
                 .filter(|(other, _)| *other != index)
                 .map(|(_, other)| other)
                 .collect();
-            let key = format!("{}#{}", member.file, member.name);
+            let key = member.site.key();
             details
                 .entry(key)
                 .or_insert_with(|| detail(member, &others, sources));
@@ -268,9 +265,9 @@ fn places(member: &Function, others: &[&Function]) -> Vec<Place> {
                 let alike = similarity(&member.shape.nodes, &other.shape.nodes) / 100;
                 format!("near copy, {alike}% alike")
             };
-            Place::at(&role, &other.file, other.line)
+            Place::at(&role, &other.site.file, other.line)
                 .through(other.last)
-                .item(&other.name)
+                .item(&other.site.name)
         })
         .collect()
 }
@@ -292,7 +289,7 @@ fn merge(member: &Function, others: &[&Function], sources: &BTreeMap<String, Str
     match (pairs.as_ref()).and_then(|(left, right)| differs(left, right)) {
         Some(pairs) if pairs.is_empty() => format!(
             "delete this copy and call `{}`; saves about {saves} line(s)",
-            exact.name
+            exact.site.name
         ),
         Some(pairs) => format!(
             "keep one function, with what differs as parameters ({}); saves about {saves} line(s)",
@@ -316,7 +313,9 @@ fn named(pairs: &[(&str, &str)]) -> String {
 
 /// The names and literal values of a body, in order, read again from its file.
 fn leaves(function: &Function, sources: &BTreeMap<String, String>) -> Option<Vec<String>> {
-    let text = sources.get(&function.file)?.get(function.bytes.clone())?;
+    let text = sources
+        .get(&function.site.file)?
+        .get(function.bytes.clone())?;
     let mut out = Vec::new();
     super::splits::leaves(text.parse().ok()?, &mut |leaf| out.push(leaf.to_string()));
     Some(out)
@@ -350,7 +349,7 @@ fn series(families: &[Vec<Function>]) -> Series {
     for family in families {
         let others = u64::try_from(family.len().saturating_sub(1)).unwrap_or(u64::MAX);
         for member in family {
-            let key = format!("{}#{}", member.file, member.name);
+            let key = member.site.key();
             crate::gates::metrics::complexity::keep_worst(&mut series, &key, others);
         }
     }
@@ -386,7 +385,9 @@ fn forms(functions: Vec<Function>) -> Vec<Vec<Function>> {
     }
     let mut forms: Vec<Vec<Function>> = by_digest.into_values().collect();
     for members in &mut forms {
-        members.sort_by(|left, right| (&left.file, &left.name).cmp(&(&right.file, &right.name)));
+        members.sort_by(|left, right| {
+            (&left.site.file, &left.site.name).cmp(&(&right.site.file, &right.site.name))
+        });
     }
     forms.sort_by_key(|members| {
         members
@@ -480,8 +481,7 @@ pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
         .map(|found| {
             let braces = found.block.brace_token.span;
             Function {
-                file: file.to_string(),
-                name: found.name,
+                site: super::Site::of(file, found.name),
                 shape: shape(found.sig, found.block),
                 line: line_number(found.sig.fn_token.span.start().line),
                 last: line_number(braces.close().end().line),
@@ -568,7 +568,7 @@ mod tests {
     }
 
     fn names(source: &str) -> Vec<String> {
-        found(source).into_iter().map(|f| f.name).collect()
+        found(source).into_iter().map(|f| f.site.name).collect()
     }
 
     /// A body over both floors whose names, bound and extra statement the caller chooses.
@@ -635,8 +635,7 @@ mod tests {
     /// One function with its form given outright, for sizes no real source lands on exactly.
     fn formed(file: &str, name: &str, digest: u64, nodes: usize) -> Function {
         Function {
-            file: file.to_string(),
-            name: name.to_string(),
+            site: crate::gates::metrics::Site::of(file, name),
             shape: Shape {
                 digest,
                 nodes: (0..nodes)
@@ -662,12 +661,7 @@ mod tests {
     fn keyed(functions: Vec<Function>) -> Vec<Vec<String>> {
         let mut out: Vec<Vec<String>> = families(functions)
             .into_iter()
-            .map(|family| {
-                family
-                    .into_iter()
-                    .map(|f| format!("{}#{}", f.file, f.name))
-                    .collect()
-            })
+            .map(|family| family.into_iter().map(|f| f.site.key()).collect())
             .collect();
         out.sort();
         out
@@ -811,7 +805,7 @@ mod tests {
         let runs = small_runs(&source, "t.rs").unwrap();
         let held: Vec<(&str, &str, usize)> = runs
             .iter()
-            .map(|(of, run)| (of.as_str(), run.name.as_str(), run.shape.statements))
+            .map(|(of, run)| (of.as_str(), run.site.name.as_str(), run.shape.statements))
             .collect();
         assert_eq!(held, [("", "impl A", 3)]);
     }
@@ -1352,10 +1346,7 @@ mod tests {
     fn a_long_list_of_differences_names_the_first_four_and_counts_the_rest() {
         let owned: Vec<(String, String)> =
             (0..6).map(|n| (format!("a{n}"), format!("b{n}"))).collect();
-        let pairs: Vec<(&str, &str)> = owned
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .collect();
+        let pairs = crate::exec::borrowed(&owned);
         assert_eq!(
             named(&pairs),
             "a0 / b0, a1 / b1, a2 / b2, a3 / b3, and 2 more"

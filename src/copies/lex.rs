@@ -217,6 +217,7 @@ pub(crate) fn tokens(source: &str, lang: Lang) -> Vec<Token> {
     let mut found: Vec<Token> = Reader::of(source, lang).collect();
     let mut kept = super::imports::kept(&found, lang).into_iter();
     found.retain(|_| kept.next().unwrap_or(true));
+    super::imports::derived(&mut found, lang);
     found
 }
 

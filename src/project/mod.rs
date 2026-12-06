@@ -4,6 +4,7 @@ pub mod config;
 pub mod document;
 pub mod places;
 pub mod release;
+pub(crate) mod toml;
 pub mod vcs;
 pub mod workspace;
 

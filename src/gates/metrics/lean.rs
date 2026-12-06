@@ -648,10 +648,10 @@ mod tests {
         assert!(named, "{:?}", read.unmeasured);
         let report = crate::run::run_one(&GATE, &root);
         assert_eq!(report.exit_code, 2);
-        let reason = report.cannot_run_reason.unwrap_or_default();
+        let reason = report.cannot_run_reason.clone().unwrap_or_default();
         assert!(reason.contains(": src/broken.rs: line 1:"), "{reason}");
-        let shown = report.findings.iter().find(|it| it.measured == Some(1));
-        assert_eq!(shown.map(|it| it.file.as_str()), Some("src/lib.rs"));
+        let shown = crate::gates::testing::measured_in(&report, 1);
+        assert_eq!(shown, Some("src/lib.rs"));
     }
 
     /// A function holding a six-line run that differs from its copies only in `value`.

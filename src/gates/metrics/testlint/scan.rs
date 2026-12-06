@@ -155,11 +155,6 @@ fn waivers_in(raw: &str, lines: RangeInclusive<usize>) -> Vec<Waiver> {
 mod tests {
     use super::*;
 
-    fn names(src: &str) -> Vec<String> {
-        let tests = scan_source("src/thing.rs", src).tests;
-        tests.into_iter().map(|test| test.name).collect()
-    }
-
     #[test]
     fn a_test_under_another_item_keeps_its_block_and_the_waiver_on_its_last_line() {
         let src = "#[derive(Debug)]\nstruct A;\n#[inline]\nfn helper() {}\n#[test]\n\
@@ -344,5 +339,10 @@ mod tests {
     #[test]
     fn a_file_that_does_not_lex_holds_no_test() {
         assert_eq!(names("#[test]\nfn t( {\n"), [""; 0]);
+    }
+
+    fn names(src: &str) -> Vec<String> {
+        let tests = scan_source("src/thing.rs", src).tests;
+        tests.into_iter().map(|test| test.name).collect()
     }
 }

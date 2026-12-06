@@ -126,21 +126,25 @@ pub fn telling(survivors: &[Survivor]) -> BTreeMap<String, u64> {
     counted
 }
 
-/// Each telling survivor under a key whose count rose past its record, so a rise names the
-/// mutations a test has to catch.
+/// Each telling survivor, where it is: a finding under a key that rose past its record, and a lead
+/// under one the record holds, so a passing run still names the survivors left.
 #[must_use]
-pub fn sites_over(survivors: &[Survivor], was: &Series) -> Vec<Finding> {
+pub fn sites(survivors: &[Survivor], was: &Series) -> Vec<Finding> {
     let now = telling(survivors);
-    survivors
+    let over =
+        |key: &String| (now.get(key)).is_some_and(|count| *count > was.get(key).unwrap_or(0));
+    let named = survivors
         .iter()
-        .filter(|survivor| {
-            let key = survivor.key();
-            now.get(&key)
-                .is_some_and(|count| *count > was.get(&key).unwrap_or(0))
-        })
+        .filter(|survivor| now.contains_key(&survivor.key()));
+    named
         .map(|survivor| {
             let said = format!("no test caught: {} ({})", survivor.what, survivor.operator);
-            Finding::at(&survivor.file, &said).line(survivor.line)
+            let found = Finding::at(&survivor.file, &said).line(survivor.line);
+            if over(&survivor.key()) {
+                found
+            } else {
+                found.candidate()
+            }
         })
         .collect()
 }
@@ -202,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn a_count_past_its_record_names_each_telling_survivor_and_one_at_it_names_none() {
+    fn a_count_past_its_record_names_each_telling_survivor_and_one_at_it_leads_to_each() {
         let found = [
             survivor("eq_op_invert", 3),
             survivor("eq_op_invert", 7),
@@ -218,9 +222,13 @@ mod tests {
             Finding::at("src/a.rs", &said).line(line)
         };
         let twice = [told("eq_op_invert", 3), told("eq_op_invert", 7)];
-        assert_eq!(sites_over(&found, &was), twice);
+        let held = told("continue_break_swap", 5).candidate();
         assert_eq!(
-            sites_over(&found, &Series::default()),
+            sites(&found, &was),
+            [twice[0].clone(), twice[1].clone(), held]
+        );
+        assert_eq!(
+            sites(&found, &Series::default()),
             [
                 twice[0].clone(),
                 twice[1].clone(),

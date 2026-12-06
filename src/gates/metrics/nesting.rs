@@ -5,9 +5,6 @@ use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
 
-/// Depth a function may reach before it is keyed; shallower nesting is too common to be signal.
-pub const SHALLOW: u32 = 4;
-
 /// The `nesting` gate: how deep the blocks of each function nest.
 pub const GATE: Gate = Gate::new(
     "nesting",
@@ -24,6 +21,9 @@ pub const GATE: Gate = Gate::new(
 fn measure(ctx: &Ctx) -> Result<Series, String> {
     for_each_source(ctx, &past_shallow).map(keyed)
 }
+
+/// Depth a function may reach before it is keyed; shallower nesting is too common to be signal.
+pub const SHALLOW: u32 = 4;
 
 /// Each function of `src` that nests past [`SHALLOW`], with the levels it goes past it.
 fn past_shallow(src: &str) -> Result<Vec<(String, u64)>, String> {

@@ -181,7 +181,10 @@ fn clean(cwd: &Path, args: &[&str]) -> String {
 /// Runs `args`, which trip `gate`, and returns that gate's report from the run document.
 fn tripped(dir: &Path, args: &[&str], gate: &str, rerun: &str) -> GateReport {
     let run = parsed(&exits(dir, args, 1).out);
-    assert_eq!((run.version, run.chock.as_str()), (SCHEMA, VERSION));
+    assert_eq!(
+        (run.head.version, run.head.chock.as_str()),
+        (SCHEMA, VERSION)
+    );
     let report = gate_of(&run, gate).clone();
     let shown = (report.verdict, report.exit_code, report.rerun.as_str());
     assert_eq!(shown, (Verdict::Tripped, 1, rerun));
@@ -248,6 +251,13 @@ fn config_of(dir: &Path) -> Config {
 /// The first gate of a run document: the one gate where the run asked for one.
 fn first_gate(out: &str) -> GateReport {
     parsed(out).gates.into_iter().next().unwrap()
+}
+
+/// The verdict of the first gate that `out` reports, and the number it measured.
+#[cfg(unix)]
+fn counted(out: &str) -> (Verdict, Option<u64>) {
+    let gate = first_gate(out);
+    (gate.verdict, gate.numbers.measured)
 }
 
 fn says(haystack: &str, needle: &str) {
@@ -363,7 +373,7 @@ fn slop_names_the_file_and_the_line_of_an_over_long_block_in_text_and_in_json() 
     assert_eq!(ran.err, "");
 
     let report = tripped(&dir, &["slop", &path, "--json"], "slop", "chock slop");
-    assert_eq!(report.measured, Some(1));
+    assert_eq!(report.numbers.measured, Some(1));
     let finding = report.findings.iter().find(|f| f.file == "src/legacy.rs");
     let shown = finding.map(|f| (f.line, f.message.as_str()));
     assert_eq!(shown, Some((Some(1), "comment block of 3 lines, over 2")));
@@ -698,8 +708,8 @@ fn the_first_run_of_a_gate_writes_its_record_and_ci_writes_none() {
 
     let written = record_text(&dir);
     let recorded = record_of(&dir);
-    assert_eq!(recorded.version, chock::run::baseline::SCHEMA);
-    assert_eq!(recorded.chock, VERSION);
+    assert_eq!(recorded.head.version, chock::run::baseline::SCHEMA);
+    assert_eq!(recorded.head.chock, VERSION);
     assert_eq!(recorded.gate("slop").get("src/legacy.rs"), Some(1));
     assert_eq!(recorded.unit("slop"), Some("over-long comment block(s)"));
 
@@ -1921,7 +1931,7 @@ fn with_tools(dir: &Path, args: &[&str], env: &[(&str, &str)], code: i32) -> Ran
 
 /// Runs `gate` alone with the fake tools and `env`, and gives its report.
 #[cfg(unix)]
-fn report_of(dir: &Path, gate: &str, env: &[(&str, &str)], code: i32) -> GateReport {
+fn report_of(gate: &str, dir: &Path, env: &[(&str, &str)], code: i32) -> GateReport {
     let result = with_tools(dir, &["run", gate, "--json"], env, code);
     gate_of(&parsed(&result.out), gate).clone()
 }
@@ -2023,7 +2033,7 @@ fn coverage_and_crap_share_only_the_report_from_their_own_invocation() {
     for args in checks {
         let result = with_tools(&dir, &args, &[("FIXTURE_HITS", "0")], 0);
         let report = parsed(&result.out);
-        assert_eq!(gate_of(&report, "coverage").measured, Some(1));
+        assert_eq!(gate_of(&report, "coverage").numbers.measured, Some(1));
         assert_eq!(gate_of(&report, "crap").verdict, Verdict::Pass);
         expected.push_str("coverage\ncrap\n");
         assert_eq!(calls(&dir), expected);
@@ -2104,7 +2114,10 @@ fn a_local_run_adopts_orphan_debt_without_weakening_missing_module_checks() {
     says(&first.err, "chock: wrote the first record for modcheck");
     let baseline = record_text(&dir);
     let adopted = exits(&dir, &["run", "modcheck", "--json"], 0);
-    assert_eq!(gate_of(&parsed(&adopted.out), "modcheck").measured, Some(1));
+    assert_eq!(
+        gate_of(&parsed(&adopted.out), "modcheck").numbers.measured,
+        Some(1)
+    );
     let new = trips_after(&dir, "modcheck", "src/new.rs", "pub fn new() {}\n");
     says(&new.out, "src/new.rs");
     let broken = trips_after(&dir, "modcheck", "src/lib.rs", "mod missing;\n");
@@ -2199,7 +2212,7 @@ esac
     );
     turn_on(&dir, &["bsize"]);
     for (failed, verdict, code) in [("no", Verdict::Pass, 0), ("yes", Verdict::CannotRun, 2)] {
-        let report = report_of(&dir, "bsize", &[("FIXTURE_FAILED", failed)], code);
+        let report = report_of("bsize", &dir, &[("FIXTURE_FAILED", failed)], code);
         assert_eq!(report.verdict, verdict);
     }
     let mut config = Config::of(["acl"]);
@@ -2486,7 +2499,7 @@ esac
     let result = with_tools(&dir, &["run", "test", "coverage", "--json"], &[], 0);
     let report = parsed(&result.out);
     assert_eq!(gate_of(&report, "test").verdict, Verdict::Pass);
-    assert_eq!(gate_of(&report, "coverage").measured, Some(1));
+    assert_eq!(gate_of(&report, "coverage").numbers.measured, Some(1));
     for gate in ["test", "coverage"] {
         with_tools(&dir, &["run", gate, "--no-cache"], &[], 0);
     }
@@ -2581,8 +2594,8 @@ esac
 fn changed_external_coverage_inputs_cannot_reuse_a_previous_report() {
     let dir = coverage_project("coverage-external");
     for (hits, missed) in [("1", 0), ("0", 1)] {
-        let report = report_of(&dir, "coverage", &[("FIXTURE_HITS", hits)], 0);
-        assert_eq!(report.measured, Some(missed));
+        let report = report_of("coverage", &dir, &[("FIXTURE_HITS", hits)], 0);
+        assert_eq!(report.numbers.measured, Some(missed));
     }
     assert_eq!(calls(&dir), "coverage\ncoverage\n");
 }
@@ -2600,7 +2613,7 @@ printf 'error: fixture cannot continue\n' >&2
 while :; do :; done
 ",
     );
-    let report = report_of(&dir, "coverage", &[("CHOCK_TIMEOUT", "1")], 2);
+    let report = report_of("coverage", &dir, &[("CHOCK_TIMEOUT", "1")], 2);
     let why = report.cannot_run_reason.as_deref().unwrap();
     says(why, "still running after 1s");
     says(why, "fixture is waiting for its input");
@@ -2622,7 +2635,7 @@ fn failed_coverage_is_not_retried_by_crap_or_recorded_as_a_new_baseline() {
     let report = parsed(&failed.out);
     for name in ["coverage", "crap"] {
         assert_eq!(gate_of(&report, name).verdict, Verdict::CannotRun);
-        assert_eq!(gate_of(&report, name).measured, None);
+        assert_eq!(gate_of(&report, name).numbers.measured, None);
         says(
             gate_of(&report, name).cannot_run_reason.as_deref().unwrap(),
             "fails_to_measure",
@@ -2645,8 +2658,8 @@ fn mutation_scope_notes_reach_baseline_output_and_run_json() {
     says(&recorded.err, "not mutation-covered");
     let baseline = record_text(&dir);
     let result = mutation_tool(&dir, &["run", "mutest", "--json"], "2", Harness::Built, 0);
+    assert_eq!(counted(&result.out), (Verdict::Pass, Some(1)));
     let gate = first_gate(&result.out);
-    assert_eq!((gate.verdict, gate.measured), (Verdict::Pass, Some(1)));
     let note = gate.findings.first().unwrap();
     assert_eq!(note.item.as_deref(), Some("integration test commands"));
     says(&note.message, "not mutation-covered");
@@ -2678,7 +2691,7 @@ fn a_cargo_mutest_that_is_not_the_fork_stops_the_check_and_names_the_install() {
     );
     says(&said, &format!("\n  fix: {install}"));
     assert!(!said.contains("unexpected argument"), "{said}");
-    let gate = report_of(&dir, "mutest", &[], 2);
+    let gate = report_of("mutest", &dir, &[], 2);
     assert_eq!(gate.verdict, Verdict::CannotRun);
     says(gate.fix.as_deref().unwrap(), install);
 }
@@ -2691,8 +2704,8 @@ fn mutation_target_failure_never_replaces_a_baseline_with_partial_results() {
     let series = put_record(&dir, "mutest", unit, &[("src/lib.rs#eq_op_invert", 7)]);
     for code in ["0", "4", "101"] {
         let result = mutation_tool(&dir, &["run", "mutest", "--json"], code, Harness::Broken, 2);
+        assert_eq!(counted(&result.out), (Verdict::CannotRun, None));
         let gate = first_gate(&result.out);
-        assert_eq!((gate.verdict, gate.measured), (Verdict::CannotRun, None));
         says(gate.cannot_run_reason.as_deref().unwrap(), "launch");
         mutation_tool(&dir, &["baseline", "mutest"], code, Harness::Broken, 2);
         let record: Baseline =

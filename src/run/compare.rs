@@ -74,6 +74,6 @@ fn dropped_finding(key: &str, was: &Series, unit: &str) -> Finding {
     let recorded = was.get(key).unwrap_or_default();
     let message = format!("not measured this run; the baseline records {recorded} {unit}");
     let mut finding = placed(key, &message);
-    finding.baseline = Some(recorded);
+    finding.numbers.baseline = Some(recorded);
     finding
 }

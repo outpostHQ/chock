@@ -691,6 +691,22 @@ pub fn untracked(root: &Path, held: Option<Kind>) -> Result<Vec<String>, String>
     by_holder(held, NO_REPOSITORY, root, git_untracked, |_| Ok(Vec::new()))
 }
 
+/// The files `listed` names, such as [`tracked`] or [`dirty`], and then the [`untracked`] ones.
+/// # Errors
+/// When either list cannot be read.
+pub fn and_untracked(
+    root: &Path,
+    held: Option<Kind>,
+    listed: Lister,
+) -> Result<Vec<String>, String> {
+    let mut files = listed(root, held)?;
+    files.extend(untracked(root, held)?);
+    Ok(files)
+}
+
+/// A list of the files of a tree that a repository holds.
+pub type Lister = fn(&Path, Option<Kind>) -> Result<Vec<String>, String>;
+
 /// What the local tree changed since its fork, with each file that git does not track yet.
 fn git_local(root: &Path) -> Result<Vec<String>, String> {
     let mut found = match git_fork(root)? {

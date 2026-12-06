@@ -286,7 +286,7 @@ impl Forbidden {
 }
 
 fn schema_url() -> String {
-    document::schema_url("config", SCHEMA)
+    document::url::<Config>()
 }
 
 /// Reads past the file's `$schema`, which names the chock that wrote it, not this one.
@@ -355,12 +355,6 @@ impl Stage {
     pub fn named(name: &str) -> Option<Self> {
         Stage::ALL.into_iter().find(|stage| stage.name() == name)
     }
-}
-
-impl Versioned for Config {
-    const SCHEMA: u32 = SCHEMA;
-    const FILE: &'static str = FILE;
-    const IS: &'static str = "a chock config";
 }
 
 impl Config {
@@ -556,6 +550,13 @@ impl Config {
             .cloned()
             .collect()
     }
+}
+
+impl Versioned for Config {
+    const SCHEMA: u32 = SCHEMA;
+    const FILE: &'static str = FILE;
+    const IS: &'static str = "a chock config";
+    const NAME: &'static str = "config";
 }
 
 #[cfg(test)]

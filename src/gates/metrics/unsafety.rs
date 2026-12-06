@@ -8,6 +8,7 @@ use syn::visit::Visit;
 use crate::gates::metrics::prodlines::{
     drop_gated, for_each_source, is_test_gated, keyed, parse_rust, under_any,
 };
+use crate::gates::rules::visit_each;
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind};
@@ -73,7 +74,7 @@ impl Count {
 }
 
 impl<'ast> Visit<'ast> for Count {
-    crate::gates::rules::visit_each!(
+    visit_each!(
         [
             visit_expr_unsafe(ExprUnsafe) as site = ("block", true),
             visit_signature(Signature) as site =

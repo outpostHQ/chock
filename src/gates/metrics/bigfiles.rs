@@ -6,9 +6,6 @@ use crate::run::baseline::Keys;
 use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Measurement};
 
-/// Production lines a file may hold before it is listed and held to its own count.
-pub const BUDGET: usize = 1000;
-
 /// The `bigfiles` gate: no Rust file grows past its size budget.
 pub const GATE: Gate = Gate::new(
     "bigfiles",
@@ -25,6 +22,9 @@ pub const GATE: Gate = Gate::new(
 fn measure(ctx: &Ctx) -> Result<Measurement, String> {
     read(ctx, BUDGET)
 }
+
+/// Production lines a file may hold before it is listed and held to its own count.
+pub const BUDGET: usize = 1000;
 
 /// The files over the budget, each with its count and the parts that could leave it; a file under
 /// it is left out so it may grow.

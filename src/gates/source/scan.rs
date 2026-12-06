@@ -8,6 +8,7 @@ use super::{
     COMMAND_NEW, CRATE_LEVEL, DISABLED_TLS, DYNAMIC_SHELL, Delivery, Imports, LEAST_REASON,
     Reading, SHELLS, Seen, TLS_BUILDERS, UNREASONED, named, reasoned, said, shipped, stack,
 };
+use crate::gates::rules::visit_each;
 use crate::project::release::{LINT_REASONS, Release};
 use crate::run::report::Finding;
 use proc_macro2::LineColumn;
@@ -206,7 +207,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         });
     }
 
-    crate::gates::rules::visit_each!(|me, node, walk| {
+    visit_each!(|me, node, walk| {
         me.within(&node.attrs, |scan| walk(scan, node));
     });
 

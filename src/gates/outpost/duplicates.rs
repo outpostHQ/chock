@@ -1,18 +1,18 @@
 //! Copied code that ships, as Outpost finds it: by shape rather than syntax, in any language. The
 //! `duplication` gate is the Rust-only syntax-tree check.
 
-use crate::gates::outpost::{Tested, UNKNOWN};
+use crate::gates::outpost::{Tested, UNKNOWN, judged};
 use crate::run::baseline::Keys;
 use crate::run::report::{Detail, Place};
 use crate::run::verdicts::OUTPOST;
-use crate::run::{Ctx, Details, Gate, Group, Kind, Measurement};
+use crate::run::{Details, Gate, Group, Kind, Measurement};
 
 /// Counts shipped code that repeats elsewhere in the tree.
 pub const GATE: Gate = Gate::new(
     "duplicates",
     Group::OptIn,
     Kind::AnnotatedRatchet {
-        measure,
+        measure: |ctx| judged(ctx, measured),
         keys: Keys::Items,
         unit: "duplicated line(s)",
     },
@@ -30,10 +30,6 @@ const GROUPS: &str = "duplicate_groups";
 /// The sides that can hold copies that ship beside the production one. A group with a copy in a
 /// test is `mixed`, however many of its copies ship.
 const SIDES: [&str; 2] = ["mixed", UNKNOWN];
-
-fn measure(ctx: &Ctx) -> Result<Measurement, String> {
-    super::judged(ctx, measured)
-}
 
 /// The lines of each copy, and where its other copies are. A group that Outpost does not call
 /// production counts unless the places of its copies show that at most one of them ships.
@@ -249,11 +245,14 @@ mod tests {
             let on = ["duplicate_lines_mixed", "duplicate_groups_mixed"];
             let check = sides(&on.map(|side| (side, found.as_str())));
             assert!(ctx.checked.set(Ok(check)).is_ok());
-            assert_eq!(measure(&ctx).unwrap().series.get("src/lib.rs#w"), held);
+            assert_eq!(
+                judged(&ctx, measured).unwrap().series.get("src/lib.rs#w"),
+                held
+            );
         }
     }
 
-    /// Two groups can have one key: each is judged by its own line.
+    /// Two groups can have one key: each is judged by its own line, and the first names the places.
     #[test]
     fn a_finding_is_judged_by_the_group_at_its_own_line() {
         let line = |line: u32, measured: u32| {
@@ -275,6 +274,9 @@ mod tests {
         ]);
         let series = measured(&check, &tested).unwrap().series;
         assert_eq!(series.get("src/a.rs#new"), Some(4));
+        let groups = check.shipped(GROUPS, &SIDES, &|_| true).unwrap();
+        let first = details(&groups).remove("src/a.rs#new");
+        assert_eq!(first.and_then(|it| it.line), Some(1));
     }
 
     #[test]

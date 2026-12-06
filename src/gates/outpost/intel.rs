@@ -773,7 +773,10 @@ mod tests {
                 verdict == Tripped || written == [kept.clone(), kept],
                 "{case}"
             );
-            assert!(report.baseline == Some(1) || first == flag, "{case}");
+            assert!(
+                report.numbers.baseline == Some(1) || first == flag,
+                "{case}"
+            );
         }
         assert!(!leaves_out(HAZARDS.name, "hazard_long_comment_block"));
         assert!(!leaves_out("measures", "hazard_long_comment_block"));

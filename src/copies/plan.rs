@@ -162,7 +162,7 @@ fn steady(aligned: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 /// What a step of the alignment takes: a token of both sides, or of one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Step {
     Both,
     Left,

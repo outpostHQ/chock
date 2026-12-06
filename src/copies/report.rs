@@ -40,14 +40,14 @@ impl At {
 }
 
 /// A value that a place has of its own, and what the other places have for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Parameter {
     pub(crate) value: String,
     pub(crate) others: Vec<String>,
 }
 
 /// Lines that differ between the first place and another one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Differs {
     /// The number of the other place in the group, where the first place is 0.
     pub(crate) place: usize,
@@ -72,7 +72,7 @@ impl From<(String, Vec<String>)> for Parameter {
 }
 
 /// Places that say the same, and what a person does with them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Row {
     pub(crate) likeness: &'static str,
     pub(crate) removable_lines: usize,
@@ -289,17 +289,17 @@ impl Likes {
 /// What two places have in common.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Two {
-    pub(crate) chock: String,
+    chock: String,
     pub(crate) left: At,
     pub(crate) right: At,
     /// None where they are not alike.
     pub(crate) likeness: Option<&'static str>,
     /// Tokens that agree, in percent of both places.
-    pub(crate) percent: usize,
-    pub(crate) plan: String,
+    percent: usize,
+    plan: String,
     pub(crate) values: Vec<Value>,
     /// Lines that only one place has, or that the two have in its place.
-    pub(crate) blocks: Vec<(Range, Range)>,
+    blocks: Vec<(Range, Range)>,
 }
 
 impl Two {

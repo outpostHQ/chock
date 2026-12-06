@@ -1,7 +1,7 @@
 //! The `mutest` gate. An eligible target that failed to build stops the run before any survivor is
 //! compared; an ineligible one is only an advisory.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::exec;
 use crate::run::baseline::Series;
@@ -10,7 +10,9 @@ use crate::run::{Ctx, Measurement};
 
 use super::kills::Worktree;
 use super::results::{Joined, Reads, Results};
+use super::sandbox::Sandbox;
 use super::scope;
+use super::scripts;
 use super::survivors::{self, Survivor};
 use super::tool;
 use crate::gates::tools::suite;
@@ -91,19 +93,35 @@ fn mutated<T>(
     let argv = invocation(&ctx.features, &flag, filter, &added(ctx, &results));
     let before = suite::changes_and_new(ctx);
     let tree = Worktree::of(before.as_ref());
-    let measured = ran(ctx, ctx.wrapped("cargo", &argv), &|output| {
+    let place = placed(ctx, &std::env::temp_dir())?;
+    let (program, words) = ctx.wrapped("cargo", &argv);
+    let measured = ran(ctx, (&place, program, words), &|output| {
         judge((output, &|| results.survivors(), was))
             .and_then(|measured| accounted(ctx, output, &results).map(|()| measured))
             .map_err(|error| results.with_stderr(output, &error))
     })
-    .map_err(|error| format!("{error}{}{}", results.unbuilt(&error), results.retained()))?;
+    .map_err(|error| {
+        let copied = copied(&place, &ctx.root);
+        format!(
+            "{error}{}{}{copied}",
+            results.unbuilt(&error),
+            results.retained()
+        )
+    })?;
+    recorded(ctx, results, before, tree).map(|()| measured)
+}
+
+/// What a judged run leaves: its results kept, the tree checked as unchanged, and its kills.
+fn recorded(ctx: &Ctx, results: Results, before: Changes, tree: Worktree) -> Result<(), String> {
     let kills = results.kills();
     results.accept()?;
     left_alone(before, suite::changes_and_new(ctx))?;
     let commit = crate::project::vcs::head(&ctx.root, ctx.vcs);
-    super::kills::write(&ctx.root, kills?, commit, tree)?;
-    Ok(measured)
+    super::kills::write(&ctx.root, kills?, commit, tree)
 }
+
+/// Each changed or new file of the tree, and its time, where a repository lists them.
+type Changes = Option<std::collections::BTreeMap<String, Option<u64>>>;
 
 /// Most changed files a refusal names.
 const LEFT_NAMED: usize = 10;
@@ -134,16 +152,67 @@ fn left_alone<V: PartialEq>(
     ))
 }
 
+/// Where mutest runs, and what its environment gains there.
+#[derive(Debug)]
+struct Place {
+    dir: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+/// A copy of the tree under `base` (the tree itself where no repository lists its files), after the
+/// nextest profile's setup scripts ran in it, so a mutant reaches neither the tree nor its index.
+fn placed(ctx: &Ctx, base: &Path) -> Result<Place, String> {
+    let target =
+        crate::project::workspace::Metadata::of(&ctx.root).map(|read| read.target_directory);
+    let target = target.ok().filter(|dir| !dir.is_empty());
+    let target = target.unwrap_or_else(|| ctx.root.join("target").display().to_string());
+    let listed = crate::project::vcs::tracked;
+    let files = crate::project::vcs::and_untracked(&ctx.root, ctx.vcs, listed).ok();
+    let (dir, mut env) = match files {
+        Some(files) => {
+            let sandbox = Sandbox::level(&ctx.root, &files, base)?;
+            let env = sandbox.environment(&target);
+            (sandbox.root, env)
+        }
+        None => (ctx.root.clone(), Vec::new()),
+    };
+    let profile = std::env::var("NEXTEST_PROFILE").unwrap_or_else(|_| "default".to_string());
+    let named = scripts::named(&dir, Path::new(&target), &profile)?;
+    let file = crate::project::document::scratch_path(&ctx.root, "nextest-env", "")
+        .map_err(|e| format!("cannot make a file for the setup scripts: {e}"))?;
+    let exported = scripts::ran(&named, &dir, &env, &file)?;
+    env.extend(exported);
+    Ok(Place { dir, env })
+}
+
+/// What a failed run adds where it ran in a copy, which may lack a file the tree holds.
+fn copied(place: &Place, root: &Path) -> String {
+    if place.dir == root {
+        return String::new();
+    }
+    format!(
+        "; mutest ran in a copy of the tree at {}, which holds the files the repository tracks \
+         or would add",
+        place.dir.display()
+    )
+}
+
 /// How a finished run's output is judged.
 type Check<'a, T> = &'a dyn Fn(&exec::Output) -> Result<T, String>;
 
-/// Runs a command in the project with its progress watched, and judges its output with `check`.
+/// Where a command runs, then the command and its arguments.
+type Call<'a> = (&'a Place, &'a str, Vec<&'a str>);
+
+/// Runs a command at `place` with its progress watched, and judges its output with `check`.
 #[cfg(target_os = "linux")]
-fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) -> Result<T, String> {
+fn ran<T>(ctx: &Ctx, (at, program, args): Call<'_>, check: Check<'_, T>) -> Result<T, String> {
     let mut watch = super::watch::Watch::create(&ctx.root)?;
-    let output = paced(watch.environment()?, |env| {
+    let more = watch
+        .environment()?
+        .map(|(name, value)| (name.to_string(), value));
+    let output = paced(at.env.iter().cloned().chain(more), |env| {
         let pace: Option<exec::Pace> = Some((moving, exec::deadline()));
-        exec::run_full(program, &args, &ctx.root, exec::ALL, env, &mut watch, pace)
+        exec::run_full(program, &args, &at.dir, exec::ALL, env, &mut watch, pace)
     })
     .map_err(|error| format!("{error}{}", watch.retained()))?;
     let measured = check(&output).map_err(|error| format!("{error}{}", watch.retained()))?;
@@ -151,12 +220,12 @@ fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) ->
     Ok(measured)
 }
 
-/// Runs a command in the project under the deadline, and judges its output with `check`.
+/// Runs a command at `place` under the deadline, and judges its output with `check`.
 #[cfg(not(target_os = "linux"))]
-fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) -> Result<T, String> {
+fn ran<T>(_: &Ctx, (at, program, args): Call<'_>, check: Check<'_, T>) -> Result<T, String> {
     let pace: Option<exec::Pace> = Some((moving, exec::deadline()));
-    let output = paced([], |env| {
-        exec::run_full(program, &args, &ctx.root, exec::ALL, env, &mut (), pace)
+    let output = paced(at.env.iter().cloned(), |env| {
+        exec::run_full(program, &args, &at.dir, exec::ALL, env, &mut (), pace)
     })
     .map_err(|error| error.to_string())?;
     check(&output)
@@ -165,16 +234,13 @@ fn ran<T>(ctx: &Ctx, (program, args): (&str, Vec<&str>), check: Check<'_, T>) ->
 /// What `run` gives with `more` and the lane's caps on test threads and on a driver's cargo jobs
 /// as its environment.
 fn paced<T>(
-    more: impl IntoIterator<Item = (&'static str, String)>,
+    more: impl IntoIterator<Item = (String, String)>,
     run: impl FnOnce(&[(&str, &str)]) -> T,
 ) -> T {
     let caps = [exec::budget::test_threads(), exec::budget::driver_jobs()];
+    let caps = caps.map(|(name, value)| (name.to_string(), value));
     let pairs: Vec<_> = more.into_iter().chain(caps).collect();
-    let env: Vec<_> = pairs
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
-    run(&env)
+    run(&exec::borrowed(&pairs))
 }
 
 /// Checks that every target cargo tests either wrote results or was named ineligible.
@@ -235,7 +301,7 @@ pub(super) fn read((out, results, was): Finished<'_>) -> Result<Measurement, Str
         Rerun::Unconfirmed
     };
     findings.extend(timeouts(&found.timed_out, rerun));
-    findings.extend(survivors::sites_over(&found.survivors, was));
+    findings.extend(survivors::sites(&found.survivors, was));
     findings.extend(found.tests);
     Ok(Measurement::of(
         Series(survivors::telling(&found.survivors)),
@@ -545,12 +611,53 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let said = "mutest reported no mutation totals";
         assert!(refused.starts_with(said), "{refused}");
-        let gone = super::ran(&held, ("chock-no-such-program", Vec::new()), &|_| Ok(()));
+        let place = super::placed(&held, &held.root).unwrap();
+        let call = (&place, "chock-no-such-program", Vec::new());
+        let gone = super::ran(&held, call, &|_| Ok(()));
         let gone = gone.unwrap_err();
         assert!(
             gone.starts_with("could not start chock-no-such-program"),
             "{gone}"
         );
+    }
+
+    /// In a repository mutest runs in a copy outside it, built in the project's target; where no
+    /// repository lists the files, in the tree.
+    #[test]
+    #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
+    fn mutest_runs_in_a_copy_of_a_repository_and_in_a_tree_no_repository_holds() {
+        let files = [
+            ("Cargo.toml", crate::gates::testing::FIXTURE),
+            ("src/lib.rs", ""),
+        ];
+        let root = crate::testdir::repo("mutest-placed", &files);
+        let base = crate::testdir::make("mutest-placed-base");
+        let mut ctx = Ctx::in_git(&root);
+        let copy = super::placed(&ctx, &base).unwrap();
+        assert!(copy.dir.starts_with(&base), "{}", copy.dir.display());
+        assert!(copy.dir.join("src/lib.rs").is_file());
+        let built = copy.env.iter().find(|(name, _)| name == "CARGO_TARGET_DIR");
+        assert!(
+            built.is_some_and(|(_, dir)| !dir.is_empty()),
+            "{:?}",
+            copy.env
+        );
+        ctx.vcs = None;
+        let here = super::placed(&ctx, &base).unwrap();
+        assert_eq!((here.dir.as_path(), here.env.len()), (root.as_ref(), 0));
+    }
+
+    /// A failed run in a copy says where it ran; one in the tree itself says nothing more.
+    #[test]
+    fn a_failed_run_names_the_copy_only_where_it_ran_in_one() {
+        let at = |dir: &str| Place {
+            dir: PathBuf::from(dir),
+            env: Vec::new(),
+        };
+        let root = Path::new("w");
+        assert_eq!(super::copied(&at("w"), root), "");
+        let said = super::copied(&at("c"), root);
+        assert!(said.contains("ran in a copy of the tree at c,"), "{said}");
     }
 
     /// A file as the root, so asking cargo which tool it has fails before a run starts.
@@ -593,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn a_survivor_past_its_record_is_named_where_it_is_and_one_at_it_is_not() {
+    fn a_survivor_past_its_record_is_named_where_it_is_and_one_at_it_is_a_lead() {
         let out = ran(TOTALS, Some(2));
         let over = unrecorded(&out, &one).unwrap();
         assert_rendered(
@@ -601,7 +708,12 @@ mod tests {
             &["src/a.rs:7: no test caught: does a thing (eq_op_invert)"],
         );
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
-        assert_eq!(read((&out, &one, &was)).unwrap().findings, Vec::new());
+        let held = over
+            .findings
+            .into_iter()
+            .map(Finding::candidate)
+            .collect::<Vec<_>>();
+        assert_eq!(read((&out, &one, &was)).unwrap().findings, held);
     }
 
     #[test]
@@ -675,14 +787,18 @@ mod tests {
         timeout_said(CONFIRMED_PAST, counts(1, 4, 10), hangs);
     }
 
-    /// What a run that printed `text` makes of the one timeout among `totals`: one lead, which
-    /// ends in `next`.
+    /// What a run that printed `text` makes of the one timeout among `totals`: a lead, which ends
+    /// in `next`, then a lead to the survivor the record holds.
     fn timeout_said(text: &str, totals: survivors::Totals, next: &str) -> Measurement {
         let timed = || Ok(timed_out(totals));
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
         let some = read((&ran(text, Some(3)), &timed, &was)).unwrap();
         let lead = "timed out, so mutest counted it as detected: does a thing (call_delete)";
-        assert_rendered(&some.findings, &[&format!("src/a.rs:7: {lead}; {next}")]);
+        let held = "src/a.rs:7: no test caught: does a thing (eq_op_invert)";
+        assert_rendered(
+            &some.findings,
+            &[&format!("src/a.rs:7: {lead}; {next}"), held],
+        );
         some
     }
 
@@ -724,7 +840,13 @@ mod tests {
             crate::run::report::Grade::Candidate
         );
         let none = read((&ran(TOTALS, Some(2)), &one, &was)).unwrap();
-        assert!(none.findings.is_empty(), "{:?}", none.findings);
+        let grades: Vec<_> = none.findings.iter().map(|found| found.grade).collect();
+        assert_eq!(
+            grades,
+            [crate::run::report::Grade::Candidate],
+            "{:?}",
+            none.findings
+        );
     }
 
     #[test]
@@ -816,10 +938,10 @@ mod tests {
         let was = Series([("src/a.rs#eq_op_invert".to_string(), 1)].into());
         let measured = read((&out, &one, &was)).unwrap();
         assert_eq!(measured.series.get("src/a.rs#eq_op_invert"), Some(1));
-        assert_eq!(
-            measured.findings,
-            vec![Finding::at("", NOT_LINKED).item("integration test commands")]
-        );
+        let held = "no test caught: does a thing (eq_op_invert)";
+        let ineligible = Finding::at("", NOT_LINKED).item("integration test commands");
+        let lead = Finding::at("src/a.rs", held).line(7).candidate();
+        assert_eq!(measured.findings, vec![ineligible, lead]);
     }
 
     #[test]

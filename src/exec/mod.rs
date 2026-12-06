@@ -327,15 +327,19 @@ pub(crate) const ALL: Held = Held {
     keep: None,
 };
 
+/// `pairs` as `run_env` takes them.
+#[must_use]
+pub fn borrowed(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
+    let each = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()));
+    each.collect()
+}
+
 /// `run` with extra environment variables, such as `RUSTDOCFLAGS`.
 /// # Errors
 /// When the program cannot start or be read, or is stopped before its end.
-pub fn run_env(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-) -> Result<Output, ExecError> {
+pub fn run_env(program: &str, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Ran {
     run_full(program, args, cwd, ALL, env, &mut (), None)
 }
 

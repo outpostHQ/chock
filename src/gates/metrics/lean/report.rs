@@ -247,12 +247,6 @@ impl Report {
         }
     }
 
-    /// The whole report as pretty JSON, every row and place included.
-    #[must_use]
-    pub fn render_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
-    }
-
     /// The totals, the kinds, and the files that could lose the most lines.
     #[must_use]
     pub fn render(&self) -> String {
@@ -537,7 +531,7 @@ mod tests {
         twin.twin = Some("b.rs:9".to_string());
         let cuts = vec![("a.rs", twin), ("a.rs", cut("forwarder", 8, 1))];
         let report = tally(&BTreeMap::new(), cuts, Asked::default(), &|_| 20);
-        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        let json = serde_json::to_value(&report).unwrap();
         let fields: [(&str, serde_json::Value); 3] = [
             ("/removable_lines", 3.into()),
             ("/by_kind/repeat", 2.into()),

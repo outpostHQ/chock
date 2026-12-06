@@ -1,19 +1,19 @@
 //! Production code longer than the tree's density explains, measured by Outpost with comments and
 //! strings discarded.
 
-use crate::gates::outpost::{Tested, UNKNOWN};
+use crate::gates::outpost::{Tested, UNKNOWN, judged};
 use crate::run::baseline::{Keys, Series};
 use crate::run::verdicts::OUTPOST;
-use crate::run::{Ctx, Gate, Group, Kind};
+use crate::run::{Gate, Group, Kind};
 
 /// Counts production code that is longer than the density of this tree explains.
 pub const GATE: Gate = Gate::new(
     "padding",
     Group::OptIn,
     Kind::Ratchet {
-        measure,
         keys: Keys::Items,
         unit: "line(s) over",
+        measure: |ctx| judged(ctx, over_the_bar),
     },
     "production code longer than this tree's own density explains; needs `outpost`",
 )
@@ -22,10 +22,6 @@ pub const GATE: Gate = Gate::new(
 const MEASURE: &str = "excess_lines_production";
 
 const LINES: &str = "excess_lines";
-
-fn measure(ctx: &Ctx) -> Result<Series, String> {
-    super::judged(ctx, over_the_bar)
-}
 
 /// Every entity over the bar that ships, as Outpost or chock places it, provided two runs can be
 /// compared against that bar.
@@ -187,7 +183,10 @@ mod tests {
             ("src/lib.rs#opened", 7),
             ("src/lib.rs#shipped", 2),
         ];
-        assert_eq!(crate::testdir::rows(&measure(&ctx).unwrap()), expected);
+        assert_eq!(
+            crate::testdir::rows(&judged(&ctx, over_the_bar).unwrap()),
+            expected
+        );
     }
 
     #[test]

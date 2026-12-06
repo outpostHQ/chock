@@ -570,21 +570,13 @@ pub(crate) mod tests {
     }
 
     fn end(seq: u64, elapsed: u64, id: u64, result: &str, cleanup: &str) -> Value {
-        row(
-            "test_end",
-            seq,
-            elapsed,
-            json!({"invocation_id":id,"result":result,"cleanup":cleanup}),
-        )
+        let ended = json!({"invocation_id":id,"result":result,"cleanup":cleanup});
+        row("test_end", seq, elapsed, ended)
     }
 
     fn terminal(seq: u64, elapsed: u64, status: &str, code: i64) -> Value {
-        row(
-            "terminal",
-            seq,
-            elapsed,
-            json!({"status":status,"exit_code":code}),
-        )
+        let ended = json!({"status":status,"exit_code":code});
+        row("terminal", seq, elapsed, ended)
     }
 
     /// A terminal row the run refuses stays its failure: each later check and the completion

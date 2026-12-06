@@ -2,6 +2,7 @@
 //! directory's name holds the hash, so a new pin never finds the file of an old one.
 
 use std::collections::BTreeMap;
+use std::env::consts::{ARCH, OS};
 use std::path::{Path, PathBuf};
 
 use crate::gates::proofs::Tools;
@@ -248,7 +249,7 @@ impl Download {
     /// # Errors
     /// When `chosen` fails for this machine.
     pub fn here(&self) -> Result<Option<Chosen>, String> {
-        self.chosen(std::env::consts::OS, std::env::consts::ARCH)
+        self.chosen(OS, ARCH)
     }
 
     /// Where the file with this hash is unpacked.
@@ -325,11 +326,7 @@ pub fn located(
         return Err(format!("`{name}`{NOT_PINNED}"));
     };
     let Some(file) = pin.here()? else {
-        return Err(format!(
-            "the {stem} pin has no file for {} on {}{NO_FILE}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
+        return Err(format!("the {stem} pin has {}{NO_FILE}", no_file()));
     };
     let home = home.ok_or("no home directory holds chock's tools; set CHOCK_TOOLS")?;
     let dir = pin.dir(home, &file.sha256);
@@ -384,6 +381,11 @@ fn find(dir: &Path, wanted: &str, depth: u32) -> Option<PathBuf> {
     less.and_then(|less| deeper.find_map(|path| find(path, wanted, less)))
 }
 
+/// What a pin that names no file for this machine lacks, such as `no file for linux on x86_64`.
+fn no_file() -> String {
+    format!("no file for {OS} on {ARCH}")
+}
+
 /// Fetches one pin's file for this machine with curl, checks its hash, and unpacks it. The line it
 /// returns says what happened.
 /// # Errors
@@ -391,11 +393,8 @@ fn find(dir: &Path, wanted: &str, depth: u32) -> Option<PathBuf> {
 pub fn fetch(pin: &Download, home: &Path, tools: &Tools) -> Result<String, String> {
     let failed = |why: String| format!("  FAILED    {} {} — {why}", pin.name, pin.want);
     let Some(file) = pin.here().map_err(failed)? else {
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        return Ok(format!(
-            "  skipped   {} — its pin has no file for {os} on {arch}",
-            pin.name
-        ));
+        let name = &pin.name;
+        return Ok(format!("  skipped   {name} — its pin has {}", no_file()));
     };
     let dir = pin.dir(home, &file.sha256);
     if fetched(&dir, &file.sha256) {
@@ -688,8 +687,7 @@ mod tests {
             homeless,
             "no home directory holds chock's tools; set CHOCK_TOOLS"
         );
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let elsewhere = format!("the E pin has no file for {os} on {arch}{NO_FILE}");
+        let elsewhere = format!("the E pin has no file for {OS} on {ARCH}{NO_FILE}");
         assert_eq!(locate("E", "e").unwrap_err(), elsewhere);
         std::fs::remove_file(dir.join(STAMP)).unwrap();
         let missing = crate::gates::fixes::not_fetched("example-tool");
@@ -804,8 +802,7 @@ esac
         let plain = fetched(pin("http://x/p.jar", ABC)).unwrap_err();
         assert_eq!(plain, "  FAILED    p 1 — P_URL must start with https://");
         let elsewhere = format!("P_VERSION=1\nP_URL_{OTHER}=https://x\nP_SHA256_{OTHER}={ABC}\n");
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let skipped = format!("  skipped   p — its pin has no file for {os} on {arch}");
+        let skipped = format!("  skipped   p — its pin has no file for {OS} on {ARCH}");
         assert_eq!(fetched(elsewhere).unwrap(), skipped);
         let gone = Tools {
             home: None,

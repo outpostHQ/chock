@@ -15,8 +15,7 @@ use crate::run::verdicts::Reads;
 use crate::run::{Ctx, Gate, Group, Kind, Outcome};
 
 mod floor;
-mod toml;
-use toml::parse;
+use crate::project::toml::{Doc, Value};
 
 pub use floor::Floor;
 
@@ -563,40 +562,23 @@ fn slurp(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// One TOML value in the shapes this gate reads; any other legal TOML is `Other`, not an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Value {
-    Bool(bool),
-    Int(i64),
-    Text(String),
-    List(Vec<String>),
-    Table(Vec<(String, Value, u32)>),
-    Other,
+/// The top-level tables this gate reads; cargo refuses an array of tables (`[[…]]`) at any of them.
+const JUDGED: [&str; 5] = ["profile", "lints", "workspace", "build", "target"];
+
+/// Namespaces cargo defines at every depth, so `[[…]]` anywhere below them is refused. Not
+/// `workspace` or `target`: `workspace.metadata` and `target.<cfg>` sub-tables are free-form.
+const STRICT: [&str; 3] = ["profile", "lints", "build"];
+
+fn not_a_table_here(path: &str) -> bool {
+    JUDGED.contains(&path)
+        || STRICT
+            .iter()
+            .any(|root| path.starts_with(&format!("{root}.")))
 }
 
-/// Leaf settings by dotted path, with their lines. Flat, so a table header and a dotted key naming
-/// the same setting land on one key.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Doc {
-    keys: BTreeMap<String, (Value, u32)>,
-    tables: BTreeMap<String, u32>,
-}
-
-impl Doc {
-    fn get(&self, path: &str) -> Option<&Value> {
-        self.keys.get(path).map(|(value, _)| value)
-    }
-
-    fn line(&self, path: &str) -> Option<u32> {
-        self.keys.get(path).map(|(_, line)| *line)
-    }
-
-    fn text(&self, path: &str) -> Option<&str> {
-        match self.get(path) {
-            Some(Value::Text(text)) => Some(text),
-            _ => None,
-        }
-    }
+/// A manifest or cargo config, read with cargo's own refusals of an array of tables.
+fn parse(text: &str) -> Result<Doc, String> {
+    crate::project::toml::parse(text, not_a_table_here)
 }
 
 fn under(table: &str, key: &str) -> String {

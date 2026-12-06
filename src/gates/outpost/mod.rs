@@ -11,6 +11,7 @@ pub mod wrappers;
 use serde::de::DeserializeOwned;
 
 use crate::exec;
+use crate::run::Ctx;
 
 /// Parse Outpost's JSON; a failed command or an unknown shape is an error, never an empty answer.
 /// Outpost exits non-zero on findings, so only output that does not parse asks how it exited.
@@ -294,7 +295,7 @@ impl Measure {
 /// The run's one `outpost check --json`, started by whichever gate asks first and held on `Ctx`.
 /// # Errors
 /// An `outpost check` that cannot run or that chock cannot read.
-pub fn once(ctx: &crate::run::Ctx) -> Result<&Check, String> {
+pub fn once(ctx: &Ctx) -> Result<&Check, String> {
     ctx.checked
         .get_or_init(|| {
             // Outpost reports the grouping rows `boundaries` reads even below modularity 0.3.
@@ -308,7 +309,7 @@ pub fn once(ctx: &crate::run::Ctx) -> Result<&Check, String> {
 /// # Errors
 /// A check that cannot run, a tree that cannot be walked, or what `read` refuses.
 pub fn judged<T>(
-    ctx: &crate::run::Ctx,
+    ctx: &Ctx,
     read: impl FnOnce(&Check, Tested<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let code = crate::gates::metrics::prodlines::TestCode::of(ctx)?;
@@ -541,7 +542,7 @@ mod tests {
             err.ends_with(" — this gate needs `outpost` on PATH"),
             "{err}"
         );
-        let ctx = crate::run::Ctx::at(nowhere);
+        let ctx = Ctx::at(nowhere);
         let crate::run::Kind::Binary(unread) = intel::UNREAD.kind else {
             panic!("`unread` judges without a number");
         };

@@ -2,7 +2,7 @@
 //! paths run through it.
 
 use crate::gates::metrics::prodlines;
-use crate::gates::rules::{line_number, line_of};
+use crate::gates::rules::{line_number, line_of, visit_each};
 use crate::project;
 use crate::run::baseline::Keys;
 use crate::run::baseline::Series;
@@ -42,11 +42,9 @@ pub const GATE: Gate = Gate::new(
 
 /// One function and its score. `line` is for navigation and stays out of the baseline key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Function {
-    /// Where the function lives, as reports show the path.
-    pub file: String,
-    /// What the source calls the function.
-    pub name: String,
+pub struct Scored {
+    /// Its file and its name.
+    pub site: super::Site,
     /// Where the function starts, counted from 1.
     pub line: u32,
     /// The cognitive complexity, which the ratchet holds.
@@ -86,12 +84,12 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
 }
 
 /// Each of one file's functions over the bar, with its detail.
-fn keep_over_bar(scored: Vec<Function>, series: &mut Series, details: &mut Details) {
+fn keep_over_bar(scored: Vec<Scored>, series: &mut Series, details: &mut Details) {
     for found in scored {
         if found.score <= HARD_TO_FOLLOW {
             continue;
         }
-        let key = format!("{}#{}", found.file, found.name);
+        let key = found.site.key();
         // Two functions under one key: the detail goes with the number kept, the worse one.
         let worse = (series.get(&key)).is_none_or(|held| u64::from(found.score) > held);
         keep_worst(series, &key, u64::from(found.score));
@@ -105,7 +103,7 @@ fn keep_over_bar(scored: Vec<Function>, series: &mut Series, details: &mut Detai
 /// below that the cost is spread.
 const CONCENTRATED: u32 = 4;
 
-fn detail(found: &Function) -> Detail {
+fn detail(found: &Scored) -> Detail {
     let concentrated = found
         .costliest
         .as_ref()
@@ -113,7 +111,7 @@ fn detail(found: &Function) -> Detail {
     let places = concentrated
         .iter()
         .map(|cost| {
-            Place::at("costs most", &found.file, cost.line)
+            Place::at("costs most", &found.site.file, cost.line)
                 .through(cost.last)
                 .item(cost.what)
         })
@@ -167,16 +165,15 @@ fn walked(ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<String>), String> {
 /// for the caller to prefix with the path.
 /// # Errors
 /// When `source` does not parse as Rust.
-pub fn functions(source: &str, file: &str) -> Result<Vec<Function>, String> {
+pub fn functions(source: &str, file: &str) -> Result<Vec<Scored>, String> {
     let parsed = syn::parse_file(source)
         .map_err(|e| format!("{}: {e}", line_number(e.span().start().line)))?;
     Ok(bodies(&parsed)
         .into_iter()
-        .map(|found| Function {
-            file: file.to_string(),
+        .map(|found| Scored {
             score: score(&found),
             costliest: costliest(&found),
-            name: found.name,
+            site: super::Site::of(file, found.name),
             line: found.line,
         })
         .collect())
@@ -240,7 +237,7 @@ impl<'ast> Collector<'ast> {
 }
 
 impl<'ast> Visit<'ast> for Collector<'ast> {
-    crate::gates::rules::visit_each!(
+    visit_each!(
         [
             visit_item_fn(ItemFn) as form = Form::Free,
             visit_impl_item_fn(ImplItemFn) as form = Form::Method,
@@ -304,9 +301,8 @@ mod tests {
 
     #[test]
     fn a_key_keeps_its_worst_function_and_its_detail_and_one_at_the_bar_is_left_out() {
-        let function = |name: &str, line: u32, score: u32| Function {
-            file: "t.rs".to_string(),
-            name: name.to_string(),
+        let function = |name: &str, line: u32, score: u32| Scored {
+            site: crate::gates::metrics::Site::of("t.rs", name),
             line,
             score,
             costliest: None,
@@ -332,9 +328,9 @@ mod tests {
         let scored = functions(source, "t.rs")
             .unwrap()
             .into_iter()
-            .map(|f| f.name);
+            .map(|f| f.site.name);
         let shaped = crate::gates::metrics::duplication::functions(source, "t.rs").unwrap();
-        let shaped: Vec<String> = shaped.into_iter().map(|f| f.name).collect();
+        let shaped: Vec<String> = shaped.into_iter().map(|f| f.site.name).collect();
         let scored: Vec<String> = scored.collect();
         assert_eq!(scored, shaped, "{source}");
         scored

@@ -313,8 +313,7 @@ mod tests {
                 "{step}"
             );
         }
-        let mut ctx = Ctx::at(&dir);
-        ctx.vcs = Some(crate::project::vcs::Kind::Git);
+        let ctx = Ctx::in_git(&dir);
         let found = check(&ctx).unwrap().findings;
         let said: Vec<&str> = found.iter().map(|it| it.message.as_str()).collect();
         let full_stop = "the subject ends in a full stop, which reads as half a sentence";

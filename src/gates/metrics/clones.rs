@@ -15,9 +15,9 @@ pub const GATE: Gate = Gate::new(
     "clone-abuse",
     Group::Quality,
     Kind::AnnotatedRatchet {
-        measure: |ctx| shipped_hits(ctx, &hits, "clone"),
         keys: Keys::Items,
         unit: "clone(s)",
+        measure: |ctx| shipped_hits(ctx, &hits, "clone"),
     },
     "a `.clone()` chained on another clone, or made on every pass through a loop",
 );
@@ -36,10 +36,6 @@ struct Clones {
 }
 
 impl<'ast> Visit<'ast> for Clones {
-    visit_each!(|me, node, walk| if !is_test(&node.attrs) {
-        walk(me, node);
-    });
-
     /// What a `for` iterates is worked out once, before the first pass; its pattern and its body
     /// run on every pass.
     fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
@@ -58,6 +54,10 @@ impl<'ast> Visit<'ast> for Clones {
         [visit_expr_while(ExprWhile), visit_expr_loop(ExprLoop)],
         |me, node, walk| deeper(me, |it| &mut it.depth, |me| walk(me, node))
     );
+
+    visit_each!(|me, node, walk| if !is_test(&node.attrs) {
+        walk(me, node);
+    });
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         if node.method == "clone" {

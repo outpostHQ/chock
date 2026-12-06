@@ -17,9 +17,6 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, Ident, Item, ItemImpl, Meta, Type, Visibility};
 
-/// Lines a part must hold, and lines the file must keep without it, before a move is worth a file.
-pub const PART: usize = 100;
-
 /// The `splits` gate: parts of a file that could move to a child module.
 pub const GATE: Gate = Gate::new(
     "splits",
@@ -42,6 +39,9 @@ fn measure(ctx: &Ctx) -> Result<Measurement, String> {
         movable.then_some(file.parts.len())
     })
 }
+
+/// Lines a part must hold, and lines the file must keep without it, before a move is worth a file.
+pub const PART: usize = 100;
 
 /// The files `sized` keeps, each counted by `count` and told whether a part could leave it; a file
 /// counted as `None` is left out.

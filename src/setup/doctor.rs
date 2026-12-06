@@ -1042,7 +1042,7 @@ mod tests {
         assert_eq!(rows.first().unwrap().command, "line 1: TOOL_UNKNOWN");
         assert_eq!(verdict(&rows), Verdict::Tripped);
         let (key, want) = ("TEST_NIGHTLY".to_string(), "nightly-1900-01-01".to_string());
-        let toolchains = vec![ToolchainPin { key, want }];
+        let toolchains = vec![ToolchainPin { want, key }];
         let pins = AdditionalPins {
             toolchains,
             ..AdditionalPins::default()

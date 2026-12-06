@@ -790,7 +790,7 @@ fn uncommitted(gate: &str) -> String {
 /// A report with the number it measured and what that counts.
 fn counted_in(gate: &Gate, verdict: Verdict, now: u64, unit: &str) -> GateReport {
     let mut report = GateReport::new(gate.name, verdict, rerun(gate.name).as_str());
-    report.measured = Some(now);
+    report.numbers.measured = Some(now);
     report.unit = Some(unit.to_string());
     report
 }
@@ -798,7 +798,7 @@ fn counted_in(gate: &Gate, verdict: Verdict, now: u64, unit: &str) -> GateReport
 /// The same with the number on record.
 fn numbered(gate: &Gate, verdict: Verdict, now: u64, was: u64, unit: &str) -> GateReport {
     let mut report = counted_in(gate, verdict, now, unit);
-    report.baseline = Some(was);
+    report.numbers.baseline = Some(was);
     report
 }
 
@@ -893,7 +893,8 @@ fn with_findings(mut report: GateReport, read: Measurement, over: Vec<Finding>) 
 /// not measure it yet. A local run records each first; CI writes no record, so there it fails.
 fn newly_measured(gate: &Gate, ctx: &Ctx, now: &Series, was: &Series) -> Series {
     let older = |since: &str| {
-        crate::setup::version::compare(&ctx.baseline.chock, since) == Some(std::cmp::Ordering::Less)
+        crate::setup::version::compare(&ctx.baseline.head.chock, since)
+            == Some(std::cmp::Ordering::Less)
     };
     let mut added = Series::new();
     if ctx.ci {
@@ -985,9 +986,12 @@ mod tests {
     use crate::gates::tools::miri::Part;
     use crate::run::baseline::{Baseline, Change};
     use crate::run::compare::finding_for;
-    use crate::run::report::{Detail, Gating, locked_in, settle};
+    use crate::run::report::{Detail, Gating, Numbers, locked_in, settle};
     use crate::testdir::Scratch;
     use std::path::PathBuf;
+
+    /// What the probe gates of these tests measure.
+    const PROBED: [(&str, u64); 2] = [("src/a.rs", 10), ("src/b.rs", 5)];
 
     fn ctx_with(gate: &str, pairs: &[(&str, u64)]) -> Ctx {
         let mut baseline = Baseline::empty("0.1.0");
@@ -1181,7 +1185,7 @@ mod tests {
     fn reached(gate: &Gate, ctx: &Ctx, want: (Verdict, Option<u64>, Option<u64>)) -> GateReport {
         let report = ruled(gate, ctx, want.0);
         assert_eq!(
-            (report.measured, report.baseline),
+            (report.numbers.measured, report.numbers.baseline),
             (want.1, want.2),
             "{report:?}"
         );
@@ -1233,7 +1237,7 @@ mod tests {
     }
 
     fn two_items(_ctx: &Ctx) -> Result<Series, String> {
-        let series = Series::of(&[("src/a.rs", 10), ("src/b.rs", 5)]);
+        let series = Series::of(&PROBED);
         Ok(series)
     }
 
@@ -1346,8 +1350,9 @@ mod tests {
         let ctx = ctx_with("someone-else", &[]);
         assert!(!ctx.baseline.has("probe"), "the point is there is none");
         let report = survey_one(&ratchet_gate(), &ctx);
-        let measured = (report.verdict, report.measured, report.unit.as_deref());
-        assert_eq!(measured, (Verdict::Pass, Some(15), Some("lines")));
+        let measured = (report.verdict, report.numbers, report.unit.as_deref());
+        let numbers = Numbers::of(15, None);
+        assert_eq!(measured, (Verdict::Pass, numbers, Some("lines")));
         let nothing = ratchet_of(measured_nothing, Keys::Items);
         assert!(why_not(survey_one(&nothing, &ctx)).contains("nothing chock could read"));
         let gate = declaring(agreeable);
@@ -1406,7 +1411,7 @@ mod tests {
         assert!(why.contains("a-tool-nothing-installs"), "{why}");
         assert!(!why.contains("baseline"), "{why}");
         let dir = crate::testdir::make("fetched-tool");
-        let mut ctx = ctx_with("probe", &[("src/a.rs", 10), ("src/b.rs", 5)]);
+        let mut ctx = ctx_with("probe", &PROBED);
         ctx.root = dir.to_path_buf();
         ctx.tools.home = Some(dir.join("tools"));
         let program = format!("a-tool-nothing-installs{}", std::env::consts::EXE_SUFFIX);
@@ -1533,11 +1538,11 @@ mod tests {
     /// would be refused until it re-recorded everything.
     #[test]
     fn a_ratchet_holding_its_baseline_passes_and_shows_both_numbers() {
-        let ctx = ctx_with("probe", &[("src/a.rs", 10), ("src/b.rs", 5)]);
+        let ctx = ctx_with("probe", &PROBED);
         assert_eq!(ctx.baseline.unit("probe"), None);
         let report = run_one(&ratchet_gate(), &ctx);
-        let numbers = (report.verdict, report.measured, report.baseline);
-        assert_eq!(numbers, (Verdict::Pass, Some(15), Some(15)));
+        let numbers = Numbers::of(15, Some(15));
+        assert_eq!((report.verdict, report.numbers), (Verdict::Pass, numbers));
         assert_eq!(report.findings, Vec::<Finding>::new());
         let below = ctx_with("probe", &[("src/a.rs", 99), ("src/b.rs", 99)]);
         let report = run_one(&ratchet_gate(), &below);
@@ -1588,7 +1593,7 @@ mod tests {
             &[("src/a.rs", 12), ("src/b.rs", 5), ("src/gone.rs", 3)],
         );
         let report = ruled(&settling_gate(), &ctx, Verdict::Pass);
-        let lower = Series::of(&[("src/a.rs", 10), ("src/b.rs", 5)]);
+        let lower = Series::of(&PROBED);
         settles(
             &ctx,
             report,
@@ -1633,7 +1638,7 @@ mod tests {
             assert_eq!(left, (Verdict::Tripped, None), "{said:?}");
             assert_eq!(Finding::rendered(&report.findings), said);
         }
-        let held = ctx_with("slop", &[("src/a.rs", 10), ("src/b.rs", 5)]);
+        let held = ctx_with("slop", &PROBED);
         let ci = Ctx { ci: true, ..held };
         assert_eq!(
             run_one(&settling_gate(), &ci).verdict,
@@ -1648,7 +1653,7 @@ mod tests {
         assert_eq!(tripped.verdict, Verdict::Tripped);
         assert_eq!(tripped.fix.as_deref(), crate::gates::fixes::fix("slop"));
         assert!(tripped.fix.is_some());
-        let held = ctx_with("slop", &[("src/a.rs", 10), ("src/b.rs", 5)]);
+        let held = ctx_with("slop", &PROBED);
         assert_eq!(run_one(&settling_gate(), &held).fix, None);
         let unknown = run_one(&ratchet_gate(), &ctx_with("probe", &[("src/a.rs", 1)]));
         assert_eq!((unknown.verdict, unknown.fix), (Verdict::Tripped, None));
@@ -2006,7 +2011,7 @@ mod tests {
             )
         );
         // No number, because none was taken. A zero here would read as a clean measurement.
-        assert_eq!(report.measured, None);
+        assert_eq!(report.numbers.measured, None);
         assert_eq!(report.unit.as_deref(), Some("lines"));
     }
 
@@ -2055,7 +2060,7 @@ mod tests {
             ..annotated_of(three_long, Keys::Measures, "findings")
         };
         let mut ctx = ctx_with(gate.name, &[("clippy::redundant_clone", 2)]);
-        ctx.baseline.chock = version.to_string();
+        ctx.baseline.head.chock = version.to_string();
         (gate, ctx)
     }
 
@@ -2071,11 +2076,11 @@ mod tests {
             settle(&dir, held, &Run::new("0.20.0", vec![report]), Gating::Other);
         };
         let mut typos = GateReport::new("typos", Verdict::Pass, "chock run typos");
-        typos.measured = Some(0);
+        typos.numbers.measured = Some(0);
         typos.tightened = Some(Series::new());
         settled(&older.baseline, typos);
         assert_eq!(
-            read().chock,
+            read().head.chock,
             "0.19.0",
             "codeslop has not recorded its new keys yet"
         );
@@ -2086,7 +2091,7 @@ mod tests {
         let report = run_one(&gate, &ctx);
         assert_eq!(report.verdict, Verdict::Pass);
         settled(&ctx.baseline, report);
-        assert_eq!(read().chock, "0.20.0");
+        assert_eq!(read().head.chock, "0.20.0");
         assert_eq!(read().gate(gate.name), three_long(&ctx).unwrap().series);
         let mut lacking = read();
         let old_keys = Series::of(&[("clippy::redundant_clone", 2)]);
@@ -2188,7 +2193,7 @@ mod tests {
             report.findings.first().unwrap().render(),
             "quiet: 0 hazard(s), newly measured — `chock baseline probe` puts it on record"
         );
-        assert_eq!(report.findings.first().unwrap().baseline, None);
+        assert_eq!(report.findings.first().unwrap().numbers.baseline, None);
     }
 
     /// An item is somebody's to add, so a new one is debt and fails. It must not also be reported as
@@ -2298,7 +2303,10 @@ mod tests {
             missing.render(),
             "half-an-inverse: not measured this run; the baseline records 2 hazard(s)"
         );
-        assert_eq!((missing.baseline, missing.measured), (Some(2), None));
+        assert_eq!(
+            (missing.numbers.baseline, missing.numbers.measured),
+            (Some(2), None)
+        );
     }
 
     #[test]
@@ -2330,7 +2338,7 @@ mod tests {
         let gate = ratchet_of(broken, Keys::Items);
         let report = run_one(&gate, &ctx_with("probe", &[]));
         refusal(&report);
-        assert_eq!(report.measured, None);
+        assert_eq!(report.numbers.measured, None);
     }
 
     #[test]
@@ -2415,7 +2423,11 @@ mod tests {
         let both = (Some(3), Some(2), Some("function(s)".to_string()));
         for outcome in [Outcome::passed(), tripped()] {
             let report = judged(outcome.counting(3, 2, "function(s)"));
-            let numbers = (report.measured, report.baseline, report.unit);
+            let numbers = (
+                report.numbers.measured,
+                report.numbers.baseline,
+                report.unit,
+            );
             assert_eq!(numbers, both, "{:?}", report.verdict);
         }
     }
@@ -2445,7 +2457,7 @@ mod tests {
         let ctx = ctx_with("probe", &[("src/a.rs#eq_op_invert", 1)]);
         let report = run_one(&scoped_ratchet(), &ctx);
         assert_eq!(report.verdict, Verdict::Pass);
-        assert_eq!(report.measured, Some(1));
+        assert_eq!(report.numbers.measured, Some(1));
         assert_eq!(report.findings, scoped_measurement(&ctx).unwrap().findings);
         let run = Run::new("0.1.0", vec![report]);
         let read: Run = serde_json::from_str(&run.render_json()).unwrap();
@@ -2457,12 +2469,12 @@ mod tests {
         let regressed = ctx_with("probe", &[("src/a.rs#eq_op_invert", 0)]);
         let report = run_one(&scoped_ratchet(), &regressed);
         assert_eq!(report.verdict, Verdict::Tripped);
-        assert_eq!(report.findings.first().unwrap().measured, Some(1));
+        assert_eq!(report.findings.first().unwrap().numbers.measured, Some(1));
         assert_eq!(
             report.findings.get(1).unwrap().item.as_deref(),
             Some("integration test commands")
         );
-        assert_eq!(report.baseline, Some(0));
+        assert_eq!(report.numbers.baseline, Some(0));
         let gate = scoped_ratchet();
         let ctx = ctx_with("probe", &[]);
         let result = measured(&gate, &ctx).unwrap();
@@ -2484,7 +2496,8 @@ mod tests {
             ("run", run_one(&gate, &ctx)),
             ("survey", survey_one(&gate, &ctx)),
         ] {
-            let got = (report.verdict, report.measured, report.cannot_run_reason);
+            let measured = report.numbers.measured;
+            let got = (report.verdict, measured, report.cannot_run_reason);
             assert_eq!(got, (Verdict::CannotRun, None, why.clone()), "{how}");
         }
         assert!(measured(&gate, &ctx).is_err());
@@ -2507,13 +2520,13 @@ mod tests {
             let report = run_one(&gate, &ctx);
             assert_eq!((report.verdict, report.exit_code), (Verdict::CannotRun, 2));
             assert_eq!(report.tightened, None);
-            let reason = report.cannot_run_reason.unwrap_or_default();
+            let reason = report.cannot_run_reason.clone().unwrap_or_default();
             assert!(
                 reason.ends_with(": src/b.rs: line 1: expected `)`"),
                 "{reason}"
             );
-            let over = report.findings.iter().find(|it| it.measured == Some(2));
-            assert_eq!(over.map(|it| it.file.as_str()), Some("src/a.rs"));
+            let over = crate::gates::testing::measured_in(&report, 2);
+            assert_eq!(over, Some("src/a.rs"));
             assert!(report.findings.iter().any(|it| it.message == "a note"));
         }
         let unrecorded = ctx_with("another", &[]);
@@ -2832,7 +2845,7 @@ mod tests {
             let carried = (finding.file.as_str(), finding.item.as_deref());
             assert_eq!(carried, (file, item), "{key}");
             assert_eq!(
-                (finding.baseline, finding.measured),
+                (finding.numbers.baseline, finding.numbers.measured),
                 (Some(3), Some(9)),
                 "{key}"
             );

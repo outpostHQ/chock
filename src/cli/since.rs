@@ -31,7 +31,7 @@ pub fn before(root: &Path) -> Last {
         .collect();
     Last {
         gates,
-        chock: Some(last.chock),
+        chock: Some(last.head.chock),
     }
 }
 

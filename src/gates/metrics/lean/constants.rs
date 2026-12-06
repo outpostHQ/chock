@@ -7,7 +7,7 @@ use syn::visit::Visit;
 use syn::{Attribute, Expr, Item, Lit, StaticMutability, UnOp};
 
 use crate::gates::metrics::{duplication::gated_to_a_harness, prodlines};
-use crate::gates::rules::line_of;
+use crate::gates::rules::{line_of, visit_each};
 use crate::run::report::{Finding, Place};
 
 /// Fewest characters of a text that is worth a name of its own: a shorter one repeats by chance.
@@ -215,7 +215,7 @@ impl Reader<'_> {
 }
 
 impl<'ast> Visit<'ast> for Reader<'_> {
-    crate::gates::rules::visit_each!(
+    visit_each!(
         [
             visit_item_mod(ItemMod) as own = node
                 .content
@@ -233,7 +233,7 @@ impl<'ast> Visit<'ast> for Reader<'_> {
 
     // A declaration is the one place that should write its value.
     // An attribute's text is not code.
-    crate::gates::rules::visit_each!(
+    visit_each!(
         [
             visit_item_const(ItemConst),
             visit_item_static(ItemStatic),

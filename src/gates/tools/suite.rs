@@ -385,8 +385,8 @@ fn changes(ctx: &Ctx) -> Option<BTreeMap<String, Option<u64>>> {
 
 /// `changes`, and each file the repository neither holds nor ignores: a run should add none.
 pub(in crate::gates) fn changes_and_new(ctx: &Ctx) -> Option<BTreeMap<String, Option<u64>>> {
-    let mut paths = crate::project::vcs::dirty(&ctx.root, ctx.vcs).ok()?;
-    paths.extend(crate::project::vcs::untracked(&ctx.root, ctx.vcs).ok()?);
+    let listed = crate::project::vcs::dirty;
+    let paths = crate::project::vcs::and_untracked(&ctx.root, ctx.vcs, listed).ok()?;
     Some(hashed(ctx, paths))
 }
 
@@ -762,8 +762,7 @@ mod tests {
     fn a_new_file_the_repository_does_not_ignore_is_a_change_too() {
         let files = [("src/a.rs", "a"), (".gitignore", "/target\n")];
         let root = crate::testdir::repo("suite-new-files", &files);
-        let mut ctx = Ctx::at(&root);
-        ctx.vcs = Some(crate::project::vcs::Kind::Git);
+        let mut ctx = Ctx::in_git(&root);
         let before = changes_and_new(&ctx).unwrap();
         assert!(before.is_empty(), "{before:?}");
         std::fs::write(root.join("src/new.rs"), "new").unwrap();

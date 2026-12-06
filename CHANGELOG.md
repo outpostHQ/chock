@@ -5,6 +5,25 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **mutest runs in a copy of the tree.** A mutant that writes where an emptied path points, or
+  walks up to a repository and stages a file, reaches the copy and not the project or its index.
+  The copy holds the files the repository tracks or would add, outside every repository, and it
+  builds in the project's own target directory. A copy kept between runs copies only what changed.
+- **mutest runs the nextest setup scripts first.** Each script a rule of the profile names runs
+  once, in the order the file defines them, and the tests get what it writes to `NEXTEST_ENV`. A
+  script that fails stops the gate and is named. A rule's filter and platform are not read.
+- **A passing mutest run names the survivors its record holds,** as leads that `chock explain
+  mutest` lists, so CI can show what is left to kill.
+- **`chock copies` reads a Rust `#[derive(…)]` list as words of the language.** Two types that
+  need the same traits have the same derive, as two files that need the same modules have the same
+  imports, so types that share a derive and no field are no copy. On the judged Rust copies it
+  finds the same 214 of 219 and reports no judged non-copy.
+- **In JSON, a gate's `fix` comes after `cannot_run_reason`, and its `findings` come last,** so a
+  long list no longer hides the fields after it. No field changed its name or its value.
+- **Newest tools:** cargo-deny 0.22.3; mutest's nightly is nightly-2026-12-06, as the fork's
+  newest commit builds with; the VS Code extension takes vscode-languageclient 12 and needs VS
+  Code 1.91 or newer.
+
 ## [0.25.0] - 2026-12-05
 
 - **`chock lsp --with rust-analyzer` runs both servers as one.** An editor that starts one server

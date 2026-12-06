@@ -115,7 +115,7 @@ impl Settled {
             return self.said();
         }
         // The file names the chock that wrote it, as `chock baseline` leaves it.
-        self.record.chock = self.record.stamp(chock_version, measured);
+        self.record.head.chock = self.record.stamp(chock_version, measured);
         let file = crate::run::baseline::FILE;
         let staging = (gating == Gating::Commit)
             .then(|| crate::project::vcs::Staging::before(root, index, file))
@@ -199,8 +199,8 @@ pub fn locked_in(held: &Baseline, reports: &[GateReport], gating: Gating) -> Opt
 /// What a finished run leaves behind: its record for `chock explain`, and each first record and
 /// each gain written into the baseline for the change to commit. CI writes neither.
 pub fn settle(root: &std::path::Path, held: &Baseline, run: &Run, gating: Gating) {
-    remember_or_say(root, &run.gates, &run.chock);
-    say(settles(root, held, &run.gates, &run.chock, gating));
+    remember_or_say(root, &run.gates, &run.head.chock);
+    say(settles(root, held, &run.gates, &run.head.chock, gating));
 }
 
 /// Tells the user each line on stderr.
@@ -242,7 +242,7 @@ pub(super) fn settles(
         }
         let measured: Vec<String> = reports
             .iter()
-            .filter(|report| report.measured.is_some())
+            .filter(|report| report.numbers.measured.is_some())
             .map(|report| report.gate.clone())
             .collect();
         let index = crate::project::vcs::commit_index(root);

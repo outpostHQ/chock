@@ -212,7 +212,7 @@ pub fn render_json(hits: &[Block], root: &Path, chock_version: &str) -> String {
         Verdict::Tripped
     };
     let mut report = GateReport::new("slop", verdict, "chock slop");
-    report.measured = Some(u64::try_from(hits.len()).unwrap_or(u64::MAX));
+    report.numbers.measured = Some(u64::try_from(hits.len()).unwrap_or(u64::MAX));
     report.unit = Some("over-long comment block(s)".to_string());
     report.run_json(
         hits.iter().map(|hit| {

@@ -1,7 +1,45 @@
-//! A minimal TOML reader for the settings the `profile` gate judges.
+//! A minimal TOML reader for the settings chock judges: cargo's profiles and lints, and the setup
+//! scripts of nextest.
 
-use super::{Doc, Value, under};
+use std::collections::BTreeMap;
+
 use crate::setup::merge::joined;
+
+/// One TOML value in the shapes chock reads; any other legal TOML is `Other`, not an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Value {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+    List(Vec<String>),
+    Table(Vec<(String, Value, u32)>),
+    Other,
+}
+
+/// Leaf settings by dotted path, with their lines. Flat, so a table header and a dotted key naming
+/// the same setting land on one key. The `n`th table of an array `[[a]]` is `a[n]`, from 0.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Doc {
+    pub(crate) keys: BTreeMap<String, (Value, u32)>,
+    pub(crate) tables: BTreeMap<String, u32>,
+}
+
+impl Doc {
+    pub(crate) fn get(&self, path: &str) -> Option<&Value> {
+        self.keys.get(path).map(|(value, _)| value)
+    }
+
+    pub(crate) fn line(&self, path: &str) -> Option<u32> {
+        self.keys.get(path).map(|(_, line)| *line)
+    }
+
+    pub(crate) fn text(&self, path: &str) -> Option<&str> {
+        match self.get(path) {
+            Some(Value::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+}
 
 /// The lines a TOML string may span: only a triple-quoted string crosses a newline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +57,7 @@ fn insert(doc: &mut Doc, path: &str, value: Value, line: u32) {
         Value::Table(entries) => {
             doc.tables.insert(path.to_string(), line);
             for (key, inner, at) in entries {
-                insert(doc, &under(path, &key), inner, at);
+                insert(doc, &joined(path, &key), inner, at);
             }
         }
         leaf
@@ -29,32 +67,19 @@ fn insert(doc: &mut Doc, path: &str, value: Value, line: u32) {
     }
 }
 
-/// The top-level tables this gate reads; cargo refuses an array of tables (`[[…]]`) at any of them.
-const JUDGED: [&str; 5] = ["profile", "lints", "workspace", "build", "target"];
-
-/// Namespaces cargo defines at every depth, so `[[…]]` anywhere below them is refused. Not
-/// `workspace` or `target`: `workspace.metadata` and `target.<cfg>` sub-tables are free-form.
-const STRICT: [&str; 3] = ["profile", "lints", "build"];
-
-fn not_a_table_here(path: &str) -> bool {
-    JUDGED.contains(&path)
-        || STRICT
-            .iter()
-            .any(|root| path.starts_with(&format!("{root}.")))
-}
-
 /// Whether `byte` may stand in a bare key.
 fn bare_key(byte: Option<u8>) -> bool {
     byte.is_some_and(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
 }
 
-/// A minimal TOML reader (headers, dotted keys, strings, arrays, inline tables), since chock
-/// carries no TOML parser. Whatever it cannot place is an error.
-pub(super) fn parse(text: &str) -> Result<Doc, String> {
+/// A minimal TOML reader, since chock carries no TOML parser. What it cannot place is an error, as
+/// is an array of tables at a path `refused` names.
+pub(crate) fn parse(text: &str, refused: fn(&str) -> bool) -> Result<Doc, String> {
     let mut toml = Toml {
         text,
         at: 0,
         line: 1,
+        refused,
     };
     let mut doc = Doc::default();
     let mut table = Some(String::new());
@@ -72,6 +97,7 @@ struct Toml<'a> {
     text: &'a str,
     at: usize,
     line: u32,
+    refused: fn(&str) -> bool,
 }
 
 impl Toml<'_> {
@@ -153,10 +179,15 @@ impl Toml<'_> {
             doc.tables.insert(path.clone(), line);
             return Ok(Some(path));
         }
-        if not_a_table_here(&path) {
+        if (self.refused)(&path) {
             return Err(self.fault("an array of tables where a table was expected"));
         }
-        Ok(Some(format!("{path}[]")))
+        let first = format!("{path}[");
+        let held = doc.tables.keys().filter_map(|at| at.strip_prefix(&first));
+        let count = held.filter(|rest| rest.trim_end_matches(']').parse::<u32>().is_ok());
+        let table = format!("{first}{}]", count.count());
+        doc.tables.insert(table.clone(), line);
+        Ok(Some(table))
     }
 
     fn assignment(&mut self, doc: &mut Doc, table: Option<&str>) -> Result<(), String> {
@@ -178,7 +209,7 @@ impl Toml<'_> {
         Ok((key, self.value()?, line))
     }
 
-    /// The dotted key, or `None` when a quoted segment holds a dot; every setting this gate reads
+    /// The dotted key, or `None` when a quoted segment holds a dot; every setting chock reads
     /// is spelled with bare keys.
     fn key(&mut self) -> Result<Option<String>, String> {
         let mut parts = vec![self.segment()?];
@@ -232,8 +263,8 @@ impl Toml<'_> {
         }
     }
 
-    /// A quoted string with escapes left as written, from its opening `quote`; every value this
-    /// gate judges is a plain word.
+    /// A quoted string with escapes left as written, from its opening `quote`; every value chock
+    /// reads is a plain word or a command line.
     fn string(&mut self, quote: u8) -> Result<String, String> {
         self.bump();
         if self.matches(&[quote, quote]) {
@@ -267,8 +298,8 @@ impl Toml<'_> {
         Err(self.fault("a string with no closing quote"))
     }
 
-    /// A list of strings, or `Other` for an array holding anything else; the only lists this gate
-    /// reads are flags.
+    /// A list of strings, or `Other` for an array holding anything else; the lists chock reads
+    /// are flags, names and command lines.
     fn array(&mut self) -> Result<Value, String> {
         let mut items = Vec::new();
         let mut plain = true;
@@ -338,5 +369,28 @@ impl Toml<'_> {
                 .parse::<i64>()
                 .map_or(Value::Other, Value::Int),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, parse};
+
+    /// Each table of an array is its own, by its place in the array; a path the caller refuses
+    /// is a fault.
+    #[test]
+    fn each_table_of_an_array_keeps_its_own_keys_by_its_place() {
+        let text = "[[a.b]]\nx = 1\nc = { d = 2 }\n\n[[a.b]]\nx = 3\n\n[[e]]\n";
+        let doc = parse(text, |_| false).unwrap();
+        let x = ["a.b[0].x", "a.b[1].x"].map(|key| doc.get(key).cloned());
+        assert_eq!(x, [Some(Value::Int(1)), Some(Value::Int(3))]);
+        let tables: Vec<&str> = doc.tables.keys().map(String::as_str).collect();
+        assert_eq!(tables, ["a.b[0]", "a.b[0].c", "a.b[1]", "e[0]"]);
+        assert_eq!(doc.line("a.b[1].x"), Some(6));
+        let refused = parse(text, |path| path == "e").unwrap_err();
+        assert_eq!(
+            refused,
+            "line 8: an array of tables where a table was expected"
+        );
     }
 }

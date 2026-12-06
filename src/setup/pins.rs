@@ -126,21 +126,19 @@ pub enum ParseError {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        let (line, said) = match self {
             Self::Unreadable { line, text } => {
-                write!(f, "line {line}: expected KEY=VALUE, found `{text}`")
+                (line, format!("expected KEY=VALUE, found `{text}`"))
             }
             Self::EmptyVersion { line, key } | Self::InvalidToolchain { line, key } => {
-                write!(f, "line {line}: {key} {}", self.invalid_value())
+                (line, format!("{key} {}", self.invalid_value()))
             }
             Self::Orphan { line, key, suffix } => {
-                write!(
-                    f,
-                    "line {line}: {key}{suffix} has no matching {key}_VERSION"
-                )
+                (line, format!("{key}{suffix} has no matching {key}_VERSION"))
             }
-            Self::Refused { line, key, why } => write!(f, "line {line}: {key} {why}"),
-        }
+            Self::Refused { line, key, why } => (line, format!("{key} {why}")),
+        };
+        write!(f, "line {line}: {said}")
     }
 }
 
@@ -185,10 +183,10 @@ fn qualifier(key: &str) -> Option<(&'static str, &str)> {
 /// A toolchain the pin file names with a `_NIGHTLY` key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainPin {
-    /// The key as written, such as `MUTEST_NIGHTLY`.
-    pub key: String,
     /// The toolchain, `nightly` or `nightly-` and a date.
     pub want: String,
+    /// The key as written, such as `MUTEST_NIGHTLY`.
+    pub key: String,
 }
 
 /// Non-crate assignments must not become `cargo install` inputs or disappear from doctor.
@@ -227,7 +225,7 @@ pub fn additional(text: &str) -> Result<AdditionalPins, ParseError> {
             return Err(ParseError::InvalidToolchain { line, key });
         }
         let want = value.to_string();
-        found.toolchains.push(ToolchainPin { key, want });
+        found.toolchains.push(ToolchainPin { want, key });
     }
     Ok(found)
 }

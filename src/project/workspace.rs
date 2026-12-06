@@ -11,6 +11,9 @@ pub struct Metadata {
     /// The directory that holds the workspace's root `Cargo.toml`.
     #[serde(default)]
     pub workspace_root: String,
+    /// Where cargo builds: `CARGO_TARGET_DIR`, the cargo config, or the root's `target`.
+    #[serde(default)]
+    pub target_directory: String,
     /// The package id of each workspace member.
     #[serde(default)]
     pub workspace_members: Vec<String>,

@@ -15,6 +15,7 @@ use syn::{
 
 use crate::copies::Lines;
 use crate::gates::metrics::prodlines::{self, Code};
+use crate::gates::rules::visit_each;
 use crate::run::report::Place;
 use shape::{Inside, shape};
 
@@ -818,12 +819,12 @@ impl Walk<'_> {
 }
 
 impl<'ast> Visit<'ast> for Walk<'_> {
-    crate::gates::rules::visit_each!(
-        [visit_item_mod(ItemMod), visit_item_impl(ItemImpl)],
+    visit_each!(
+        [visit_item_impl(ItemImpl), visit_item_mod(ItemMod)],
         |me, node, walk| me.within(&node.attrs, |it| walk(it, node))
     );
 
-    crate::gates::rules::visit_each!(|me, node, _| {
+    visit_each!(|me, node, _| {
         me.function(&node.attrs, &node.sig.ident, &node.block);
     });
 

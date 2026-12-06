@@ -13,7 +13,7 @@ use syn::{
 use super::repeats::Facts;
 use super::{Forwarder, Read, Uses};
 use crate::gates::metrics::prodlines;
-use crate::gates::rules::{line_number, line_of};
+use crate::gates::rules::{line_number, line_of, visit_each};
 use crate::run::report::{Finding, Place};
 
 /// The most lines past its first that a one-caller function may span and still read as well
@@ -85,7 +85,7 @@ pub(super) struct Lean<'a> {
 }
 
 impl<'ast> Visit<'ast> for Lean<'_> {
-    crate::gates::rules::visit_each!(
+    visit_each!(
         [
             visit_item_fn(ItemFn) as read = |me: &mut Self| {
                 me.function(&Fun(&node.attrs, &node.vis, &node.sig, &node.block));
@@ -97,6 +97,11 @@ impl<'ast> Visit<'ast> for Lean<'_> {
             walk(me, node);
         }
     );
+
+    fn visit_expr_match(&mut self, node: &'ast ExprMatch) {
+        self.same_arms(node);
+        visit::visit_expr_match(self, node);
+    }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
         if prodlines::is_test_gated(&node.attrs) {
@@ -114,11 +119,6 @@ impl<'ast> Visit<'ast> for Lean<'_> {
                 visit::visit_impl_item(self, item);
             }
         }
-    }
-
-    fn visit_expr_match(&mut self, node: &'ast ExprMatch) {
-        self.same_arms(node);
-        visit::visit_expr_match(self, node);
     }
 }
 

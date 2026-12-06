@@ -173,16 +173,6 @@ fn counted(mut reader: impl BufRead) -> std::io::Result<u64> {
 mod tests {
     use super::*;
 
-    /// A `Ctx` rooted at `dir`, as if a git repository held it.
-    fn git_ctx(dir: &Path) -> Ctx {
-        let mut ctx = Ctx::for_root(
-            dir.to_path_buf(),
-            crate::run::baseline::Baseline::empty("0.1.0"),
-        );
-        ctx.vcs = Some(crate::project::vcs::Kind::Git);
-        ctx
-    }
-
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn each_newline_counts_and_a_path_with_no_file_counts_none() {
@@ -230,7 +220,7 @@ mod tests {
         // A tracked path that holds a directory now, as a submodule does.
         std::fs::remove_file(dir.join("dir")).unwrap();
         std::fs::create_dir(dir.join("dir")).unwrap();
-        let mut ctx = git_ctx(&dir);
+        let mut ctx = Ctx::in_git(&dir);
         let series = measure(&ctx).unwrap().series;
         let keys = crate::testdir::rows(&series);
         assert_eq!(keys, [("total", 4)]);
@@ -317,7 +307,7 @@ mod tests {
                 let out = crate::exec::run("git", &["add", "."], &dir).unwrap();
                 assert!(out.success(), "{}", out.stderr);
             }
-            let findings = grown_packages(&git_ctx(&dir)).unwrap();
+            let findings = grown_packages(&Ctx::in_git(&dir)).unwrap();
             assert_eq!(Finding::rendered(&findings), expected, "{name}");
         }
     }
@@ -326,7 +316,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot start a process")]
     fn a_tree_with_nothing_dirty_or_outside_git_names_no_package() {
         let dir = crate::testdir::repo("lines-no-growth", &[("src/lib.rs", "fn a() {}\n")]);
-        let mut ctx = git_ctx(&dir);
+        let mut ctx = Ctx::in_git(&dir);
         assert_eq!(grown_packages(&ctx).unwrap(), Vec::new());
         ctx.vcs = Some(crate::project::vcs::Kind::Outpost);
         std::fs::write(dir.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();

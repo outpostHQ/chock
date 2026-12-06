@@ -1003,13 +1003,17 @@ mod tests {
         ]
     }
 
-    /// `lint` formats, then runs clippy, on a real crate; a clean one passes both.
+    /// `lint` formats, then runs clippy, on a real crate; a clean one passes both, and `fmt` names
+    /// the file of one that rustfmt would change.
     #[test]
     #[cfg_attr(any(miri, mutest), ignore = "Miri and CI mutest cannot start cargo")]
-    fn a_clean_crate_passes_formatting_and_clippy() {
+    fn a_clean_crate_passes_formatting_and_clippy_and_an_unformatted_one_names_its_file() {
         let dir = crate::gates::testing::one_crate("lint-clean", "pub fn f() {}\n");
         let outcome = lint(&Ctx::at(&dir));
         assert!(outcome.as_ref().is_ok_and(|it| it.passed), "{outcome:?}");
+        let messy = crate::gates::testing::one_crate("lint-messy", "pub fn f(){}\n");
+        let found = fmt(&Ctx::at(&messy)).map(|outcome| outcome.findings);
+        assert_eq!(found, Ok(vec![Finding::at("src/lib.rs", UNFORMATTED)]));
     }
 
     #[test]

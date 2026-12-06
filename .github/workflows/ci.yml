@@ -79,7 +79,7 @@ jobs:
         run: cargo build --locked
 
       - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -346,6 +346,8 @@ jobs:
           status=0
           chock run --ci mutest --mutest-partition=${{ matrix.part }}/4 || status=$?
           kill "$beat"
+          # A passing part still names each survivor its record holds, so the record can go to 0.
+          chock explain mutest | grep -F 'no test caught' || true
           # The start of each file a run left in the tree names the test that wrote it.
           if [ "$status" != 0 ]; then
             git status --porcelain --untracked-files=all | cut -c 4- | head -n 5 | while read -r left; do

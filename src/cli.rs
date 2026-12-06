@@ -863,7 +863,7 @@ fn record_baseline(asked: &[&str]) -> ExitCode {
         Ok(written) => written,
         Err(code) => return code,
     };
-    recorded.chock = recorded.stamp(VERSION, &whole);
+    recorded.head.chock = recorded.stamp(VERSION, &whole);
     // The lock is a file in `.chock`, so holding it means the directory is there.
     let path = ctx.root.join(crate::run::baseline::FILE);
     if let Err(e) = document::write(&path, &document::render(&recorded)) {

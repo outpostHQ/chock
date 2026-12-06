@@ -72,7 +72,7 @@ impl Place {
 }
 
 /// Places that say the same.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Group {
     /// How alike the two least alike places are.
     pub(crate) likeness: Likeness,

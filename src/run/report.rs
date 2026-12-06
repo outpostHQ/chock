@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::project::document::{Head, Versioned};
 use crate::run::baseline::Series;
 
 mod settle;
@@ -28,10 +29,6 @@ pub enum Verdict {
     Tripped,
     /// The gate could not run, so its silence means nothing.
     CannotRun,
-}
-
-fn schema_url() -> String {
-    crate::project::document::schema_url("run", SCHEMA)
 }
 
 impl Verdict {
@@ -78,12 +75,9 @@ pub struct Finding {
     /// The function, lint or measure this is about, when the file alone is not the subject.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
-    /// The number the gate measured, for a ratchet.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub measured: Option<u64>,
-    /// The number the baseline holds, for a ratchet.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub baseline: Option<u64>,
+    /// The number the gate measured and the number the baseline holds, for a ratchet.
+    #[serde(flatten)]
+    pub numbers: Numbers,
     /// What is wrong, in words.
     pub message: String,
     /// The other places it is about, each named by what it is to this one.
@@ -95,6 +89,26 @@ pub struct Finding {
     /// Whether the finding counts toward the verdict or is only a lead.
     #[serde(default, skip_serializing_if = "Grade::is_finding")]
     pub grade: Grade,
+}
+
+/// What a ratchet measured and what its record holds, each absent where nothing was counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Numbers {
+    /// The number this run measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured: Option<u64>,
+    /// The number the record holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<u64>,
+}
+
+impl Numbers {
+    /// `measured`, against what the record holds where it holds anything.
+    #[must_use]
+    pub const fn of(measured: u64, baseline: Option<u64>) -> Self {
+        let measured = Some(measured);
+        Self { measured, baseline }
+    }
 }
 
 /// How sure a gate is: a finding counts toward its verdict, a candidate is a lead the source alone
@@ -137,8 +151,7 @@ impl Finding {
             file: file.to_string(),
             line: None,
             item: None,
-            measured: None,
-            baseline: None,
+            numbers: Numbers::default(),
             message: message.to_string(),
             places: Vec::new(),
             fix: None,
@@ -176,8 +189,7 @@ impl Finding {
     /// The same finding, with the number measured and the number on record.
     #[must_use]
     pub fn numbers(mut self, measured: u64, baseline: Option<u64>) -> Self {
-        self.measured = Some(measured);
-        self.baseline = baseline;
+        self.numbers = Numbers::of(measured, baseline);
         self
     }
 
@@ -303,16 +315,20 @@ impl Place {
 
     /// The same place, ending at `last` where that is past its first line.
     #[must_use]
-    pub fn through(mut self, last: u32) -> Self {
-        self.last = (last > self.line).then_some(last);
-        self
+    pub fn through(self, last: u32) -> Self {
+        Self {
+            last: (last > self.line).then_some(last),
+            ..self
+        }
     }
 
     /// The same place, naming `item`.
     #[must_use]
-    pub fn item(mut self, item: &str) -> Self {
-        self.item = Some(item.to_string());
-        self
+    pub fn item(self, item: &str) -> Self {
+        Self {
+            item: Some(item.to_string()),
+            ..self
+        }
     }
 
     /// `role: file:line-last item`.
@@ -360,21 +376,19 @@ pub struct GateReport {
     pub verdict: Verdict,
     /// The verdict's exit code.
     pub exit_code: u8,
-    /// What this run measured, summed over the gate's keys. Absent for a gate that is pass/fail.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub measured: Option<u64>,
-    /// What the record holds, summed over the gate's keys. Absent for a gate that is pass/fail.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub baseline: Option<u64>,
+    /// What this run measured and what the record holds, each summed over the gate's keys. Absent
+    /// for a gate that is pass/fail.
+    #[serde(flatten)]
+    pub numbers: Numbers,
     /// What the gate counts, such as `finding(s)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     /// Why no number was produced. Present exactly when the verdict is `CannotRun`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cannot_run_reason: Option<String>,
-    /// What the gate found.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<Finding>,
+    /// What to do about a gate that tripped, in one sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
     /// The narrowest command that re-runs this gate.
     pub rerun: String,
     /// How long the gate took, in ms.
@@ -394,9 +408,6 @@ pub struct GateReport {
     /// Keys a newer chock measures that the record lacks, which this run records first.
     #[serde(skip)]
     pub new_measures: Series,
-    /// What to do about a gate that tripped, in one sentence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
     /// The most memory in MB the gate's processes held at once, read on Linux, so a later run knows
     /// which slow gates fit side by side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,6 +416,9 @@ pub struct GateReport {
     /// (`miri`), so a later run starts the slowest first.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tests_ms: std::collections::BTreeMap<String, u64>,
+    /// What the gate found: last, so a long list comes after every other field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Finding>,
     /// The key another clone gives this verdict, where it has one, so that the pre-commit hook can
     /// write a pass into the commit. Not serialised.
     #[serde(skip)]
@@ -471,8 +485,7 @@ impl GateReport {
             gate: gate.to_string(),
             verdict,
             exit_code: verdict.code(),
-            measured: None,
-            baseline: None,
+            numbers: Numbers::default(),
             unit: None,
             cannot_run_reason: None,
             findings: Vec::new(),
@@ -544,7 +557,11 @@ impl GateReport {
     /// One line, aligned, for a human reading a whole run.
     #[must_use]
     pub fn summary(&self) -> String {
-        let detail = match (&self.cannot_run_reason, self.measured, self.baseline) {
+        let detail = match (
+            &self.cannot_run_reason,
+            self.numbers.measured,
+            self.numbers.baseline,
+        ) {
             (Some(reason), _, _) => reason.clone(),
             (None, Some(now), Some(was)) => self.against(now, was),
             (None, Some(now), None) => format!("{now}, not yet recorded"),
@@ -606,16 +623,19 @@ pub(crate) fn listed<T>(all: &[T], most: usize, said: fn(&T) -> String, then: &s
     out
 }
 
+impl Versioned for Run {
+    const SCHEMA: u32 = SCHEMA;
+    const FILE: &'static str = LAST_RUN;
+    const IS: &'static str = "a chock run";
+    const NAME: &'static str = "run";
+}
+
 /// Every gate a run touched, in the order it ran them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
-    /// Recomputed on every write and never read back, so an older chock's URL never carries over.
-    #[serde(rename = "$schema", skip_deserializing, default = "schema_url")]
-    pub schema_url: String,
-    /// The schema of the report, which `SCHEMA` names.
-    pub version: u32,
-    /// The chock that ran the gates.
-    pub chock: String,
+    /// Its schema and version, and the chock that ran the gates.
+    #[serde(flatten)]
+    pub head: Head<Run>,
     /// Each gate's report, in the order the run ran them.
     pub gates: Vec<GateReport>,
 }
@@ -625,9 +645,7 @@ impl Run {
     #[must_use]
     pub fn new(chock_version: &str, gates: Vec<GateReport>) -> Self {
         Self {
-            schema_url: schema_url(),
-            version: SCHEMA,
-            chock: chock_version.to_string(),
+            head: Head::new(chock_version),
             gates,
         }
     }
@@ -976,16 +994,14 @@ mod tests {
     #[test]
     fn a_summary_shows_the_measurement_against_the_baseline() {
         let mut report = GateReport::new("bigfiles", Verdict::Tripped, "chock run bigfiles");
-        report.measured = Some(12);
-        report.baseline = Some(9);
+        report.numbers = Numbers::of(12, Some(9));
         assert_eq!(report.summary(), "  bigfiles   TRIPPED     12 against 9");
     }
 
     #[test]
     fn a_trip_at_or_under_the_recorded_total_says_how_many_findings_tripped_it() {
         let mut report = GateReport::new("bigfiles", Verdict::Tripped, "chock run bigfiles");
-        report.measured = Some(9);
-        report.baseline = Some(9);
+        report.numbers = Numbers::of(9, Some(9));
         report.findings = vec![Finding::at("src/a.rs", "not in the baseline")];
         assert_eq!(
             report.summary(),
@@ -998,7 +1014,7 @@ mod tests {
     #[test]
     fn a_gate_with_no_baseline_yet_says_so_rather_than_showing_a_zero() {
         let mut report = GateReport::passing("slop");
-        report.measured = Some(3);
+        report.numbers.measured = Some(3);
         assert_eq!(
             report.summary(),
             "  slop       ok          3, not yet recorded"
@@ -1881,7 +1897,11 @@ mod tests {
             &run_of(vec![first.clone(), gained]),
             Gating::Other,
         );
-        assert_eq!(written().chock, "0.1.0", "the chock that wrote the file");
+        assert_eq!(
+            written().head.chock,
+            "0.1.0",
+            "the chock that wrote the file"
+        );
         assert_eq!(written().gate("typos"), lower);
         assert_eq!(written().unit("typos"), Some("typo(s)"));
         assert_eq!(written().gate("slop"), Series::of(&[("src/a.rs", 4)]));

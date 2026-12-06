@@ -135,9 +135,9 @@ mod tests {
         let files: Vec<(&str, &str)> = many.iter().map(|name| (name.as_str(), COPY)).collect();
         let read = measured_tree("gate-copies-places", &files);
         let places = &read.details.get("f0.rs").unwrap().places;
-        let roles: Vec<&str> = places.iter().map(|place| place.role.as_str()).collect();
+        let roles = places.iter().map(|place| &place.role);
         assert_eq!(
-            roles,
+            roles.collect::<Vec<_>>(),
             [
                 "copy", "same as", "same as", "same as", "same as", "same as"
             ]

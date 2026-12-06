@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::project::document::{self, Versioned};
+use crate::project::document::{self, Head, Versioned};
 
 /// The on-disk shape. Bumped only by adding a field; a file declaring a higher version is refused
 /// rather than half-read. See `document::parse`.
@@ -80,10 +80,6 @@ impl Keys {
 /// One gate's numbers, lower always better. A `BTreeMap` so the file is sorted and diffs are small.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Series(pub BTreeMap<String, u64>);
-
-fn schema_url() -> String {
-    document::schema_url("baseline", SCHEMA)
-}
 
 impl Series {
     /// A series with no rows.
@@ -343,13 +339,10 @@ pub enum Keep {
 /// one is a second copy that can disagree with the commit that wrote it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
-    /// Recomputed on every write and never read back, so an older chock's URL never carries over.
-    #[serde(rename = "$schema", skip_deserializing, default = "schema_url")]
-    pub schema_url: String,
-    /// The schema of the file, which `SCHEMA` must match.
-    pub version: u32,
-    /// The chock that wrote the file, which decides the keys a later chock waits for.
-    pub chock: String,
+    /// Its schema and version, and the chock that wrote it, which decides the keys a later chock
+    /// waits for.
+    #[serde(flatten)]
+    pub head: Head<Baseline>,
     /// Each gate's record, by the name `kept_as` gives it.
     pub gates: BTreeMap<String, Series>,
     /// What each gate counted when recorded. A unit change keeps the keys, so only this field shows
@@ -362,6 +355,7 @@ impl Versioned for Baseline {
     const SCHEMA: u32 = SCHEMA;
     const FILE: &'static str = FILE;
     const IS: &'static str = "a chock baseline";
+    const NAME: &'static str = "baseline";
 }
 
 impl Baseline {
@@ -378,9 +372,7 @@ impl Baseline {
     #[must_use]
     pub fn empty(chock_version: &str) -> Self {
         Self {
-            schema_url: schema_url(),
-            version: SCHEMA,
-            chock: chock_version.to_string(),
+            head: Head::new(chock_version),
             gates: BTreeMap::new(),
             units: BTreeMap::new(),
         }
@@ -411,10 +403,10 @@ impl Baseline {
     pub fn stamp(&self, running: &str, measured: &[String]) -> String {
         let waits = |name: &String| {
             let gate = name.split_once('@').map_or(name.as_str(), |(gate, _)| gate);
-            !measured.contains(name) && crate::gates::counts_after(gate, &self.chock)
+            !measured.contains(name) && crate::gates::counts_after(gate, &self.head.chock)
         };
         if self.gates.keys().any(waits) {
-            self.chock.clone()
+            self.head.chock.clone()
         } else {
             running.to_string()
         }

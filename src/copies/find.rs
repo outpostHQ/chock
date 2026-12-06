@@ -114,7 +114,7 @@ impl Likeness {
 }
 
 /// Two places that say the same.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Pair {
     /// The file of each place.
     pub(crate) files: (usize, usize),
@@ -169,7 +169,7 @@ pub(crate) fn pairs(files: &[Code<'_>], limits: Limits, of: Option<usize>) -> Ve
 }
 
 /// A window of tokens in one file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Window {
     shape: u64,
     file: usize,
@@ -433,6 +433,35 @@ mod tests {
             let pairs = found(&[("a.rs", COPY), ("b.rs", &other)]);
             assert_eq!(pairs, ["renamed a.rs:1-5 b.rs:1-5"], "{other}");
         }
+    }
+
+    /// Two types that need the same traits have the same derive: it weighs nothing, so types that
+    /// share it and no field are no copy, and types that share their fields still are.
+    #[test]
+    fn types_that_share_only_their_derive_are_no_copy() {
+        let derive = "#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]";
+        let types = |names: [&str; 4]| {
+            let [one, first, two, second] = names;
+            format!(
+                "{derive}\npub struct {one} {{\n    pub {first}: bool,\n}}\n\n{derive}\npub struct {two} {{\n    pub {second}: u8,\n}}\n"
+            )
+        };
+        let one = types(["A", "said", "B", "count"]);
+        let other = types(["C", "shown", "D", "total"]);
+        assert_eq!(found(&[("a.rs", &one), ("b.rs", &other)]), [""; 0]);
+        let both = [("a.rs", one.as_str()), ("b.rs", one.as_str())];
+        assert_eq!(found(&both), ["identical a.rs:1-9 b.rs:1-9"]);
+        let said = |source: &str| {
+            lex::tokens(source, lex::Lang::Rust)
+                .iter()
+                .filter(|token| token.kind.says())
+                .count()
+        };
+        assert_eq!(
+            said("#[derive(A, B)] #[serde(C)] struct D;"),
+            3,
+            "serde, C and D say something"
+        );
     }
 
     #[test]

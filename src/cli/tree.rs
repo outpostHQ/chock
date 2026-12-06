@@ -101,7 +101,8 @@ fn lean(rest: &[&str], format: Format) -> Result<u8, Stop> {
         .map_err(|why| format!("{why}; lean reads a tree, and `--json` has a row for each file"))?;
     let ctx = Ctx::for_root(root, Baseline::empty(VERSION));
     let found = report::survey(&ctx, asked, VERSION)?;
-    shown(format, &found.render_json(), &found.render());
+    let json = serde_json::to_string_pretty(&found).unwrap_or_default();
+    shown(format, &json, &found.render());
     found.whole().map_err(Stop::CannotRun)
 }
 

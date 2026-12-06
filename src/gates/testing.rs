@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::exec;
-use crate::run::report::{Detail, Finding, Grade, Place};
+use crate::run::report::{Detail, Finding, GateReport, Grade, Place};
 use crate::run::{Ctx, Inspection, Measurement};
 
 /// The manifest of a one-package crate that is its own workspace, so cargo never climbs to chock's.
@@ -187,4 +187,13 @@ pub(crate) fn unreadable(
 ) -> String {
     std::fs::write(ctx.root.join(file), [0xff, 0xfe]).unwrap();
     inspect(ctx).map(|found| found.debt).unwrap_err()
+}
+
+/// The file of the first finding of `report` that measured `count`.
+pub(crate) fn measured_in(report: &GateReport, count: u64) -> Option<&str> {
+    let found = report
+        .findings
+        .iter()
+        .find(|it| it.numbers.measured == Some(count));
+    found.map(|it| it.file.as_str())
 }

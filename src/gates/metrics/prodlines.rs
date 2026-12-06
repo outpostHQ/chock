@@ -12,6 +12,7 @@ use syn::visit::Visit;
 use syn::{AttrStyle, Attribute, ItemMod, Meta};
 
 use crate::project;
+use crate::run::Ctx;
 use crate::run::baseline::Series;
 
 /// Whether code ships in the build or only tests build it.
@@ -83,7 +84,7 @@ pub type Counted = Vec<(PathBuf, usize)>;
 /// Every production file with its line count, or the first crate file that does not parse.
 /// # Errors
 /// When the tree cannot be walked, a source cannot be read, or a crate file does not parse.
-pub fn measure(ctx: &crate::run::Ctx) -> Result<Counted, String> {
+pub fn measure(ctx: &Ctx) -> Result<Counted, String> {
     let (counted, unread) = parsed(ctx)?;
     unread.into_iter().next().map_or(Ok(counted), Err)
 }
@@ -92,7 +93,7 @@ pub fn measure(ctx: &crate::run::Ctx) -> Result<Counted, String> {
 /// that does not. Files gated `#[cfg(test)]` from another file go once every file is scanned.
 /// # Errors
 /// When the tree cannot be walked or a source cannot be read.
-pub fn parsed(ctx: &crate::run::Ctx) -> Result<(Counted, Vec<String>), String> {
+pub fn parsed(ctx: &Ctx) -> Result<(Counted, Vec<String>), String> {
     let root = &ctx.root;
     let (paths, crates) = walked(ctx, Kept::Production)?;
     let mut counted: Vec<(PathBuf, usize, Vec<PathBuf>)> = Vec::new();
@@ -350,7 +351,7 @@ pub(crate) fn filed<K: Ord, T>(
 /// # Errors
 /// When the tree cannot be walked, a source cannot be read, or `of` fails on a compiled file.
 pub fn for_each_source<T>(
-    ctx: &crate::run::Ctx,
+    ctx: &Ctx,
     of: &dyn Fn(&str) -> Result<T, String>,
 ) -> Result<Vec<(String, T)>, String> {
     let root = &ctx.root;
@@ -397,7 +398,7 @@ impl TestCode {
     /// test code; the gate that reads it says why.
     /// # Errors
     /// When the tree cannot be walked.
-    pub fn of(ctx: &crate::run::Ctx) -> Result<Self, String> {
+    pub fn of(ctx: &Ctx) -> Result<Self, String> {
         let root = &ctx.root;
         let mut code = Self {
             root: root.clone(),
@@ -485,7 +486,7 @@ where
 /// # Errors
 /// When the tree cannot be walked, or a file cannot be read or parsed.
 pub(crate) fn shipped_hits(
-    ctx: &crate::run::Ctx,
+    ctx: &Ctx,
     hits: &dyn Fn(&str) -> super::Hits,
     role: &str,
 ) -> Result<crate::run::Measurement, String> {
@@ -510,13 +511,13 @@ pub(crate) fn hit(detail: &mut crate::run::report::Detail, role: &str, shown: &s
 /// Every Rust source, test files and `tests` directories too; fixture crates are left out.
 /// # Errors
 /// When the tree cannot be walked.
-pub fn sources(ctx: &crate::run::Ctx) -> Result<Vec<PathBuf>, String> {
+pub fn sources(ctx: &Ctx) -> Result<Vec<PathBuf>, String> {
     Ok(walked(ctx, Kept::Every)?.0)
 }
 
 /// The sources `kept` names, and every crate directory, from one walk; fixture crates are left
 /// out.
-fn walked(ctx: &crate::run::Ctx, kept: Kept) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+fn walked(ctx: &Ctx, kept: Kept) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let tests = kept == Kept::Every;
     let (sources, dirs, fixtures) = rust_sources(
         ctx,
@@ -544,7 +545,7 @@ pub(crate) type Sources = (Vec<PathBuf>, Vec<String>, BTreeSet<String>);
 /// # Errors
 /// When the tree cannot be walked.
 pub(crate) fn rust_sources(
-    ctx: &crate::run::Ctx,
+    ctx: &Ctx,
     entered: project::EnterDir<'_>,
     named: project::KeepFile<'_>,
     kept: &dyn Fn(&str, &[String]) -> bool,
@@ -576,7 +577,7 @@ pub(crate) fn rust_sources(
 /// Every `.rs` file outside the directories chock skips, by its path from the root and on disk.
 /// # Errors
 /// When the tree cannot be walked.
-pub(crate) fn rust_files(ctx: &crate::run::Ctx) -> Result<Vec<(String, PathBuf)>, String> {
+pub(crate) fn rust_files(ctx: &Ctx) -> Result<Vec<(String, PathBuf)>, String> {
     let entered = |name: &str| !project::SKIPPED.contains(&name);
     let rust = |name: &str, _: &Path| Path::new(name).extension().is_some_and(|ext| ext == "rs");
     let found = project::walked(&ctx.listing, &ctx.root, &entered, &rust)?;
@@ -678,10 +679,10 @@ mod tests {
             ],
         );
         let parse = |src: &str| syn::parse_file(src).map(|_| ()).map_err(|e| e.to_string());
-        let read = for_each_source(&crate::run::Ctx::at(&root), &parse).unwrap();
+        let read = for_each_source(&Ctx::at(&root), &parse).unwrap();
         assert_eq!(read, [("src/lib.rs".to_string(), ())]);
         std::fs::write(root.join("src/broken.rs"), "fn f( {\n").unwrap();
-        let err = for_each_source(&crate::run::Ctx::at(&root), &parse).unwrap_err();
+        let err = for_each_source(&Ctx::at(&root), &parse).unwrap_err();
         assert!(err.starts_with("src/broken.rs: "), "{err}");
     }
 
@@ -699,7 +700,7 @@ mod tests {
                 ("tests/sample/src/lib.rs", "fn s() {}\n"),
             ],
         );
-        let mut shown: Vec<String> = (sources(&crate::run::Ctx::at(&root)).unwrap().iter())
+        let mut shown: Vec<String> = (sources(&Ctx::at(&root)).unwrap().iter())
             .map(|path| project::relative(&root, path))
             .collect();
         shown.sort();
@@ -708,7 +709,7 @@ mod tests {
     }
 
     fn kept(root: &Path) -> Vec<String> {
-        measure(&crate::run::Ctx::at(root))
+        measure(&Ctx::at(root))
             .unwrap()
             .into_iter()
             .map(|(path, _)| project::relative(root, &path))
@@ -904,7 +905,7 @@ mod tests {
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_file_the_parser_rejects_or_a_root_that_is_not_there_fails_rather_than_measuring_zero() {
-        let failed = |root: &Path| measure(&crate::run::Ctx::at(root)).unwrap_err();
+        let failed = |root: &Path| measure(&Ctx::at(root)).unwrap_err();
         let err = failed(&tree("prodlines-unparsable", &crate::testdir::UNPARSABLE));
         assert!(err.starts_with("src/lib.rs: line 1:"), "{err}");
         let err = failed(&crate::testdir::make("prodlines-missing").join("gone"));

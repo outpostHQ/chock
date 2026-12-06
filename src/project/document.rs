@@ -1,10 +1,11 @@
 //! Reading and writing chock's versioned JSON documents. `write` is the atomic writer every file
 //! chock produces goes through.
 
-use std::fmt;
+use std::marker::PhantomData;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A JSON document chock owns, versioned so an older chock refuses a newer file rather than
@@ -17,6 +18,46 @@ pub trait Versioned: DeserializeOwned {
 
     /// What the document is, for a message a reader can act on.
     const IS: &'static str;
+
+    /// The name its schema is published under, such as `baseline`.
+    const NAME: &'static str;
+}
+
+/// What a document `D` opens with: where its schema is published, its version, and the chock that
+/// wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "D: Versioned")]
+pub struct Head<D> {
+    /// Recomputed on every read, so an older chock's URL never carries over.
+    #[serde(rename = "$schema", skip_deserializing, default = "url::<D>")]
+    pub schema_url: String,
+    /// The schema of the file, which `D::SCHEMA` must match.
+    pub version: u32,
+    /// The chock that wrote the file.
+    pub chock: String,
+    #[serde(skip)]
+    of: PhantomData<D>,
+}
+
+impl<D: Versioned> Head<D> {
+    /// The head of a document that `chock` writes now.
+    #[must_use]
+    pub fn new(chock: &str) -> Self {
+        let (schema_url, chock) = (url::<D>(), chock.to_string());
+        let of = PhantomData;
+        Self {
+            schema_url,
+            version: D::SCHEMA,
+            chock,
+            of,
+        }
+    }
+}
+
+/// Where the schema of the document `D` this chock writes is published.
+#[must_use]
+pub fn url<D: Versioned>() -> String {
+    schema_url(D::NAME, D::SCHEMA)
 }
 
 /// The version a document declares, whatever it holds beside it.
@@ -68,8 +109,8 @@ pub enum Error {
     },
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreadable(Refused { path, reason }) => write!(f, "cannot read {path}: {reason}"),
             Self::Unparsable {
@@ -265,7 +306,7 @@ struct InOrder;
 impl<'de> serde::de::Visitor<'de> for InOrder {
     type Value = Entries;
 
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a JSON object")
     }
 
@@ -379,6 +420,7 @@ mod tests {
         const SCHEMA: u32 = 2;
         const FILE: &'static str = ".chock/probe.json";
         const IS: &'static str = "a probe";
+        const NAME: &'static str = "probe";
     }
 
     #[test]
@@ -604,8 +646,7 @@ mod tests {
             crate::run::report::Verdict::Tripped,
             "chock run slop",
         );
-        gate.measured = Some(3);
-        gate.baseline = Some(2);
+        gate.numbers = crate::run::report::Numbers::of(3, Some(2));
         gate.unit = Some("comment(s)".to_string());
         gate.cannot_run_reason = Some("clippy is not installed".to_string());
         gate.ran_at = Some(1_758_600_000);

@@ -290,14 +290,20 @@ fn too_complicated(path: &str, src: &str, rules: &Rules) -> Vec<Finding> {
     found
         .filter(|one| {
             let score = u64::from(one.score);
-            rules.over("complexity", &complexity::skipped, &one.name, score, limit)
+            rules.over(
+                "complexity",
+                &complexity::skipped,
+                &one.site.name,
+                score,
+                limit,
+            )
         })
         .map(|one| {
             Finding::at(
                 path,
                 &format!(
                     "{}: {} cognitive, over {}",
-                    one.name,
+                    one.site.name,
                     one.score,
                     complexity::HARD_TO_FOLLOW
                 ),

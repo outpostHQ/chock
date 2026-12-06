@@ -253,6 +253,10 @@ pub enum Written {
     },
 }
 
+pub(crate) fn unwritable(path: &Path, e: &std::io::Error) -> Error {
+    Error::Unwritable(Refused::of(path, e))
+}
+
 impl fmt::Display for Written {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -266,10 +270,6 @@ impl fmt::Display for Written {
             }
         }
     }
-}
-
-pub(crate) fn unwritable(path: &Path, e: &std::io::Error) -> Error {
-    Error::Unwritable(Refused::of(path, e))
 }
 
 /// Writes `text` to `path`, or says which file could not be written.

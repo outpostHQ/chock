@@ -15,7 +15,7 @@ pub(super) fn told_after(before: &super::since::Last, result: &Run, ctx: &Ctx) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let moved = super::since::chock_moved(before.chock.as_deref(), &result.chock);
+    let moved = super::since::chock_moved(before.chock.as_deref(), &result.head.chock);
     for line in super::since::told(&before.gates, &result.gates, &modified, now) {
         eprintln!("{line}{moved}");
     }

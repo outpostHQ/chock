@@ -1,5 +1,6 @@
 //! The score of one body by Campbell's rules: what each structure costs, deeper ones more.
 
+use crate::gates::rules::visit_each;
 use syn::visit::Visit;
 use syn::{BinOp, Expr, ExprBinary, ExprIf};
 
@@ -147,7 +148,7 @@ impl<'ast> Visit<'ast> for Scorer {
         self.nested(|s| s.visit_expr(&node.body));
     }
 
-    crate::gates::rules::visit_each!(|me, node, _| me.nested(|s| s.visit_block(&node.block)));
+    visit_each!(|me, node, _| me.nested(|s| s.visit_block(&node.block)));
 }
 
 /// The two operators cognitive complexity counts. `&` and `|` are arithmetic, not control flow.

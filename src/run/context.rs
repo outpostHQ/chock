@@ -543,6 +543,13 @@ impl Ctx {
         Self::for_root(root.to_path_buf(), Baseline::empty("0.1.0"))
     }
 
+    /// A test's context at `root`, which a git repository holds.
+    pub(crate) fn in_git(root: &std::path::Path) -> Self {
+        let mut ctx = Self::at(root);
+        ctx.vcs = Some(crate::project::vcs::Kind::Git);
+        ctx
+    }
+
     /// This context with every feature on and with `build`, as a project's config sets them.
     pub(crate) fn building(mut self, build: &[&str]) -> Self {
         self.features = vec!["--all-features".to_string()];
