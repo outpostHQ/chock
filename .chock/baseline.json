@@ -158,7 +158,7 @@
       "src/project/document.rs": 0,
       "src/project/mod.rs": 0,
       "src/project/release.rs": 0,
-      "src/project/vcs.rs": 0,
+      "src/project/vcs.rs": 20,
       "src/project/vcs/hooks.rs": 0,
       "src/project/workspace.rs": 0,
       "src/run/baseline.rs": 0,
