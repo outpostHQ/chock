@@ -1,5 +1,9 @@
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.157 is 3 days old on 2026-12-10; chock reads no RawValue from a Map" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.157 is 3 days old on 2026-12-10; a crafted file only ends a run" },
+]
 
 [licenses]
 # Your own crates are judged by your repository, not by this list; without this a project that has
