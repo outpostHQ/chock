@@ -62,6 +62,7 @@ allow_unsafe = true
 
 [pkg.serde_json]
 allow_unsafe = true
+build.allow_apis = ["fs"]
 
 # The workflows gate's YAML reader, saphyr-parser, and what it pulls in.
 [pkg.arraydeque]
