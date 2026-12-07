@@ -1,6 +1,6 @@
 [package]
 name = "chock"
-version = "0.26.0"
+version = "0.26.1"
 edition = "2024"
 rust-version = "1.100.0"
 description = "Quality gates for Rust: new code must be clean, and old debt has a limit that each fix lowers."
@@ -42,7 +42,7 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 saphyr-parser = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 syn = { version = "3.0.10", features = ["full", "visit"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

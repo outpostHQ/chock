@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-07
+
+- **serde_json 1.0.157, for RUSTSEC-2026-0649 and -0650,** taken before it is 3 days old.
+
 ## [0.26.0] - 2026-12-07
 
 - **mutest runs in a copy of the tree.** A mutant that writes where an emptied path points, or
