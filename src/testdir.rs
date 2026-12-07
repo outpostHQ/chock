@@ -157,6 +157,19 @@ pub(crate) fn linked(name: &str, files: &[(&str, &str)], links: &[(&str, &str)])
     dir
 }
 
+/// `file` closed to each new reader while the returned handle lives, so a read fails for a reason
+/// other than its bytes: on Windows the handle shares nothing; elsewhere the mode lets no one in.
+pub(crate) fn unreadable(file: &Path) -> std::fs::File {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let held = options.open(file).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    held
+}
+
 /// Writes each of `files` under `dir`, with the directories its path names.
 pub(crate) fn put(dir: &Path, files: &[(&str, &str)]) {
     for (path, text) in files {

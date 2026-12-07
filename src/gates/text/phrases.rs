@@ -359,14 +359,8 @@ mod tests {
             inspect(&blank).unwrap_err(),
             "a `forbidden` entry has no text, which would match every line"
         );
-        // Miri prints the code of an OS error twice.
-        #[cfg(all(unix, not(miri)))]
-        {
-            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("src/gone.rs")).unwrap();
-            assert_eq!(
-                inspect(&shimmed(&dir)).unwrap_err(),
-                "src/gone.rs: No such file or directory (os error 2)"
-            );
-        }
+        let _held = crate::testdir::unreadable(&dir.join("src/lib.rs"));
+        let refused = inspect(&shimmed(&dir)).unwrap_err();
+        assert!(refused.starts_with("src/lib.rs: "), "{refused}");
     }
 }

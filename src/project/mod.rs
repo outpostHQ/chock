@@ -877,6 +877,8 @@ mod tests {
         std::fs::write(dir.join("kept.rs"), "").unwrap();
         let err = walk(&dir.join("absent"), &|_| true, &|_, _| true).unwrap_err();
         assert!(err.starts_with("cannot read "), "{err}");
+        let err = read_tree(&dir, vec![dir.join("no\0name")]).unwrap_err();
+        assert!(err.starts_with("cannot read "), "{err}");
     }
 
     #[test]

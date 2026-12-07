@@ -971,6 +971,8 @@ mod tests {
         }
         let unset = startable(&dir, "chock", None);
         assert_eq!(unset, Err("PATH is not available".to_string()));
+        let named = runnable(Path::new("no\0name")).unwrap_err();
+        assert!(named.starts_with("cannot inspect"), "{named}");
         #[cfg(unix)]
         {
             let dir = crate::testdir::tree("hook-not-executable", &[("chock", "unused")]);

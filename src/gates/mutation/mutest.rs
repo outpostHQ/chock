@@ -659,6 +659,20 @@ mod tests {
         );
     }
 
+    /// A judged run removes its results and records its kills, with the state of the tree.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_judged_run_removes_its_results_and_records_its_kills() {
+        let held = crate::testdir::Held::tree("mutest-recorded", &[]);
+        let results = Results::create(&held.root).unwrap();
+        let flag = results.flag();
+        let made = PathBuf::from(flag.strip_prefix("--metadata-out-root-dir=").unwrap());
+        recorded(&held, results, None, Worktree::Dirty).unwrap();
+        assert!(!made.exists(), "{}", made.display());
+        let record = std::fs::read_to_string(held.root.join(super::super::kills::FILE)).unwrap();
+        assert!(record.contains("\"dirty\": true"), "{record}");
+    }
+
     /// A failed run in a copy says where it ran; one in the tree itself says nothing more.
     #[test]
     fn a_failed_run_names_the_copy_only_where_it_ran_in_one() {

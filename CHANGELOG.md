@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-07
+
 - **mutest runs in a copy of the tree.** A mutant that writes where an emptied path points, or
   walks up to a repository and stages a file, reaches the copy and not the project or its index.
   The copy holds the files the repository tracks or would add, outside every repository, and it

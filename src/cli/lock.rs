@@ -161,6 +161,11 @@ mod tests {
         })
         .unwrap();
         drop(held);
+        named_by_this_run(&dir);
+    }
+
+    /// Asserts that the lock under `dir` names this process, as its holder or its last one.
+    fn named_by_this_run(dir: &Path) {
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert_eq!(holder(&text).0, std::process::id().to_string());
     }
@@ -192,6 +197,7 @@ mod tests {
             "{refused}"
         );
         drop(first);
+        named_by_this_run(&dir);
     }
 
     #[test]

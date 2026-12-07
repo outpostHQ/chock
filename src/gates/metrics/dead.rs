@@ -432,27 +432,20 @@ mod tests {
         }
     }
 
-    /// A crate `p` with an empty `src/`, in its own scratch directory.
-    #[cfg(unix)]
-    fn crate_p(name: &str) -> crate::testdir::Scratch {
-        let dir = crate::testdir::make(name);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
-        dir
-    }
-
-    #[cfg(unix)]
     #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn a_test_file_that_cannot_be_opened_is_stepped_over_rather_than_ending_the_read() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate_p("dead-unreadable-tests");
+        let files = [
+            ("Cargo.toml", "[package]\nname = \"p\"\n"),
+            ("src/a_tests.rs", "fn t() { hidden(); }\n"),
+            ("src/z_tests.rs", "fn t() { used(); }\n"),
+        ];
+        let dir = crate::testdir::tree("dead-unreadable-tests", &files);
         let locked = dir.join("src/a_tests.rs");
-        std::fs::write(&locked, "fn t() { hidden(); }\n").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        std::fs::write(dir.join("src/z_tests.rs"), "fn t() { used(); }\n").unwrap();
+        let held = crate::testdir::unreadable(&locked);
         let refused = std::fs::read_to_string(&locked).is_err();
         let named = names_in_test_files(&dir);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(held);
         assert!(refused, "this proves nothing while the file still opens");
         let named = named.unwrap();
         assert_eq!(named.get("used"), Some(&1));
