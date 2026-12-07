@@ -334,6 +334,18 @@ mod tests {
     use super::*;
     use crate::run::rerun;
 
+    /// Each gate declared with a closure reaches its code: on a root that is gone, each refuses.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot walk a tree")]
+    fn a_root_that_is_gone_stops_each_gate_its_closure_declares() {
+        use outpost::{duplicates, padding};
+        let ctx = crate::run::Ctx::at(std::path::Path::new("chock-no-such-root"));
+        let gates = [declared::GATE, declared::BUILDS];
+        for gate in gates.into_iter().chain([duplicates::GATE, padding::GATE]) {
+            assert!(crate::run::measured(&gate, &ctx).is_err(), "{}", gate.name);
+        }
+    }
+
     /// `rerun` is the one command AGENTS.md tells an agent to run, so it has to mean the same thing
     /// in every project. A recipe named `deps` ran `cargo machete` in the first tree to adopt chock.
     #[test]

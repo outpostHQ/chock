@@ -378,14 +378,23 @@ fn unformatted(stdout: &str, root: &Path) -> Vec<Finding> {
     let files: BTreeSet<String> = stdout
         .lines()
         .filter_map(diffed_file)
-        .map(Path::new)
-        .filter(|path| !path.has_root() || path.starts_with(root))
-        .map(|path| crate::project::relative(root, path))
+        .filter_map(|path| inside(root, Path::new(path)))
         .collect();
     files
         .into_iter()
         .map(|path| Finding::at(&path, UNFORMATTED))
         .collect()
+}
+
+/// `path` as the root shows it, where it lies inside: a relative one does. cargo fmt names a file
+/// by its canonical path, which on Windows starts with `\\?\`, so the canonical root holds it too.
+fn inside(root: &Path, path: &Path) -> Option<String> {
+    if !path.has_root() || path.starts_with(root) {
+        return Some(crate::project::relative(root, path));
+    }
+    let held = root.canonicalize().ok()?;
+    path.starts_with(&held)
+        .then(|| crate::project::relative(&held, path))
 }
 
 /// The path in a hunk header: `Diff in <path>:<line>:`, or `Diff in <path> at line <n>:` from
@@ -1889,6 +1898,25 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    /// cargo fmt names a file by its canonical path: on Windows a `\\?\` one, elsewhere one through
+    /// no link. The file is still the tree's own.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot make a directory")]
+    fn a_file_named_by_its_canonical_path_is_inside_the_root() {
+        let real = crate::testdir::tree("fmt-canonical", &[("src/lib.rs", "")]);
+        let held = crate::testdir::make("fmt-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&*real, held.join("root")).unwrap();
+        let root = if cfg!(unix) {
+            held.join("root")
+        } else {
+            real.to_path_buf()
+        };
+        let printed = real.canonicalize().unwrap().join("src").join("lib.rs");
+        assert_eq!(inside(&root, &printed).as_deref(), Some("src/lib.rs"));
+        assert_eq!(inside(&root, &held.join("x.rs")), None);
     }
 
     /// seed's `cargo fmt --all` named only `../outpost`, a path dependency in another repository.

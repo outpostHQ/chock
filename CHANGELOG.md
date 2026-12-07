@@ -18,11 +18,14 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   need the same traits have the same derive, as two files that need the same modules have the same
   imports, so types that share a derive and no field are no copy. On the judged Rust copies it
   finds the same 214 of 219 and reports no judged non-copy.
+- **`fmt` finds an unformatted file on Windows, and under a root reached through a link.** cargo
+  fmt names each file by its canonical path (`\\?\D:\…` on Windows), which chock read as a file
+  outside the tree, so the gate passed. It now matches the file against the canonical root too.
 - **In JSON, a gate's `fix` comes after `cannot_run_reason`, and its `findings` come last,** so a
   long list no longer hides the fields after it. No field changed its name or its value.
-- **Newest tools:** cargo-deny 0.22.3; mutest's nightly is nightly-2026-12-06, as the fork's
-  newest commit builds with; the VS Code extension takes vscode-languageclient 12 and needs VS
-  Code 1.91 or newer.
+- **Newest tools:** cargo-deny 0.22.3 and cargo-llvm-cov 0.9.3; mutest's nightly is
+  nightly-2026-12-06, as the fork's newest commit builds with; the VS Code extension takes
+  vscode-languageclient 12 and needs VS Code 1.91 or newer.
 
 ## [0.25.0] - 2026-12-05
 

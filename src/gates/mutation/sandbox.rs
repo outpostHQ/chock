@@ -190,10 +190,8 @@ mod tests {
         assert_eq!(env.first(), Some(&built));
         let (name, fences) = env.get(1).unwrap();
         assert_eq!(name, "GIT_CEILING_DIRECTORIES");
-        assert!(
-            std::env::split_paths(fences).any(|dir| dir == fence),
-            "{fences}"
-        );
+        let stops = std::env::split_paths(fences).any(|dir| dir == fence);
+        assert!(stops, "{fences}");
         let open = Sandbox {
             root: fence.join("tree"),
             fence: None,

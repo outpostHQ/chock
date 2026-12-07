@@ -647,6 +647,18 @@ mod tests {
         assert_eq!((here.dir.as_path(), here.env.len()), (root.as_ref(), 0));
     }
 
+    /// A root that can hold no scratch file stops the run before a setup script or mutest starts.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot start a process")]
+    fn a_root_that_holds_no_scratch_file_stops_before_mutest_starts() {
+        let dir = crate::testdir::tree("mutest-file-root", &[("file", "")]);
+        let refused = super::placed(&Ctx::at(&dir.join("file")), &dir).unwrap_err();
+        assert!(
+            refused.starts_with("cannot make a file for the setup"),
+            "{refused}"
+        );
+    }
+
     /// A failed run in a copy says where it ran; one in the tree itself says nothing more.
     #[test]
     fn a_failed_run_names_the_copy_only_where_it_ran_in_one() {

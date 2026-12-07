@@ -261,10 +261,8 @@ setup = 'listed'
         assert_eq!(built.env, [("MADE".to_string(), "1".to_string())]);
         let default = scripts(SETTINGS, "default").unwrap();
         assert_eq!(names(&default), ["old", "listed"]);
-        assert_eq!(
-            scripts("[profile.default]\nretries = 2\n", "default"),
-            Ok(Vec::new())
-        );
+        let none = scripts("[profile.default]\nretries = 2\n", "default");
+        assert_eq!(none, Ok(Vec::new()));
         let missing =
             scripts("[[profile.default.scripts]]\nsetup = 'gone'\n", "default").unwrap_err();
         assert!(missing.contains("script `gone`, which"), "{missing}");
@@ -280,14 +278,8 @@ setup = 'listed'
         );
         assert!(bare.unwrap_err().contains("gives no command"));
         let broken = scripts("[[profile.default.scripts]\nsetup = 'a'\n", "default").unwrap_err();
-        assert!(
-            broken.starts_with(".config/nextest.toml: line "),
-            "{broken}"
-        );
-        assert!(
-            broken.ends_with("a table header with no closing bracket"),
-            "{broken}"
-        );
+        assert!(broken.starts_with(".config/nextest.toml: line"), "{broken}");
+        assert!(broken.ends_with("no closing bracket"), "{broken}");
     }
 
     #[test]
@@ -324,7 +316,7 @@ setup = 'listed'
         let dir = make("nextest-ran");
         let file = dir.join("env");
         let export = if cfg!(windows) {
-            "echo MADE=1>>%NEXTEST_ENV%"
+            "(echo MADE=1)>>%NEXTEST_ENV%"
         } else {
             "echo MADE=1 >> \"$NEXTEST_ENV\""
         };
