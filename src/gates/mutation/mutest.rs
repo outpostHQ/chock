@@ -676,13 +676,13 @@ mod tests {
     /// A failed run in a copy says where it ran; one in the tree itself says nothing more.
     #[test]
     fn a_failed_run_names_the_copy_only_where_it_ran_in_one() {
-        let at = |dir: &str| Place {
+        let ran_in = |dir: &str| Place {
             dir: PathBuf::from(dir),
             env: Vec::new(),
         };
         let root = Path::new("w");
-        assert_eq!(super::copied(&at("w"), root), "");
-        let said = super::copied(&at("c"), root);
+        assert_eq!(super::copied(&ran_in("w"), root), "");
+        let said = super::copied(&ran_in("c"), root);
         assert!(said.contains("ran in a copy of the tree at c,"), "{said}");
     }
 

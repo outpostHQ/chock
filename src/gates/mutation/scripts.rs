@@ -36,14 +36,14 @@ pub(super) fn named(tree: &Path, target: &Path, profile: &str) -> Result<Vec<Scr
         crate::project::toml::parse(&text, |_| false).map_err(|why| format!("{CONFIG}: {why}"))?;
     let mut found = Vec::new();
     for name in rules(&doc, profile) {
-        let Some((line, at)) = defined(&doc, &name) else {
+        let Some((line, table)) = defined(&doc, &name) else {
             return Err(format!(
                 "a rule of the nextest profile `{profile}` names the setup script `{name}`, which \
                  {CONFIG} does not define"
             ));
         };
-        let words = command(&doc, &at, tree, target)?;
-        let inner = format!("{at}.command.env.");
+        let words = command(&doc, &table, tree, target)?;
+        let inner = format!("{table}.command.env.");
         let set = doc.keys.extract_if(.., |key, _| key.starts_with(&inner));
         let env = set.filter_map(|(mut key, (value, _))| {
             let Value::Text(value) = value else {
@@ -82,13 +82,13 @@ fn rules(doc: &Doc, profile: &str) -> Vec<String> {
 fn defined(doc: &Doc, name: &str) -> Option<(u32, String)> {
     [format!("scripts.setup.{name}"), format!("script.{name}")]
         .into_iter()
-        .find_map(|at| {
-            let inner = format!("{at}.");
+        .find_map(|table| {
+            let inner = format!("{table}.");
             let keys = doc.keys.iter().filter(|(key, _)| key.starts_with(&inner));
             let lines = keys
                 .map(|(_, (_, line))| *line)
-                .chain(doc.tables.get(&at).copied());
-            Some((lines.min()?, at))
+                .chain(doc.tables.get(&table).copied());
+            Some((lines.min()?, table))
         })
 }
 
