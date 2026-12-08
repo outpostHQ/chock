@@ -197,14 +197,13 @@ pub(crate) fn names_crate(sources: &[String], dependency: &str) -> bool {
     if ident.is_empty() {
         return false;
     }
-    sources.iter().any(|src| mentions(src, &ident))
-}
-
-/// A whole-identifier match, so a longer name that starts with this one does not count.
-fn mentions(src: &str, ident: &str) -> bool {
-    crate::gates::text::phrases::around(src, ident).any(|(before, after)| {
+    // A whole-identifier match, so a longer name that starts with this one does not count.
+    let alone = |(before, after): (Option<char>, Option<char>)| {
         !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
-    })
+    };
+    sources
+        .iter()
+        .any(|src| crate::gates::text::phrases::around(src, &ident).any(alone))
 }
 
 fn is_ident_char(c: char) -> bool {

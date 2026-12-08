@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-08
+
+- **Newest tools:** cargo-crap 0.11.0 and cargo-llvm-cov 0.9.4. cargo-crap now gives code that
+  no coverage run compiled, such as another system's, no coverage; chock judges no such function.
+
 ## [0.26.1] - 2026-12-07
 
 - **serde_json 1.0.157, for RUSTSEC-2026-0649 and -0650,** taken before it is 3 days old.

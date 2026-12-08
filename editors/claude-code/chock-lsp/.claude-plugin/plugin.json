@@ -1,6 +1,6 @@
 {
   "name": "chock-lsp",
-  "version": "0.26.1",
+  "version": "0.27.0",
   "description": "chock's copy warnings and rust-analyzer as one language server for Rust",
   "author": {
     "name": "chock"

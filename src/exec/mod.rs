@@ -543,17 +543,12 @@ fn describes_the_launching_package(name: &str) -> bool {
         || LAUNCHING_PACKAGE.contains(&name)
 }
 
-trait ClearEach {
-    fn env_remove_each(&mut self, names: &[&str]) -> &mut Self;
-}
-
-impl ClearEach for Command {
-    fn env_remove_each(&mut self, names: &[&str]) -> &mut Self {
-        for name in names {
-            self.env_remove(name);
-        }
-        self
+/// `command`, passing on none of `names` from the environment.
+fn without<'c>(command: &'c mut Command, names: &[&str]) -> &'c mut Command {
+    for name in names {
+        command.env_remove(name);
     }
+    command
 }
 
 /// How long a pipe may stay open after its process exits; a holder after that is a leftover child.
@@ -740,9 +735,7 @@ pub(crate) fn run_full(
     let (spawn, spawn_args) = spawned(program, args, crate::exec::budget::politely(program));
 
     let mut command = Command::new(spawn);
-    command
-        .args(&spawn_args)
-        .env_remove_each(&GIT_STATE)
+    without(command.args(&spawn_args), &GIT_STATE)
         .envs(crash_report(std::env::var_os("RUSTC_ICE").as_deref()))
         .envs(env.iter().copied())
         .env(DEPTH, depth().saturating_add(1).to_string())
@@ -1048,7 +1041,7 @@ mod tests {
         for name in GIT_STATE {
             command.env(name, "/somewhere/else");
         }
-        command.env("PATH", "/usr/bin").env_remove_each(&GIT_STATE);
+        without(command.env("PATH", "/usr/bin"), &GIT_STATE);
         // A removal shows up as a name with no value, so what survives is what the child inherits.
         let kept: Vec<String> = command
             .get_envs()
