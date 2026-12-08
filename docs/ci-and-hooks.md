@@ -221,10 +221,11 @@ minute less, and a `[profile.default-miri]` limit in the project's own nextest s
 it. Only `CHOCK_TIMEOUT` limits the whole run. At the end, chock prints one line: the build time, the number of groups, how many ran at once, and
 the sum of the test times.
 
-chock's own [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs the whole Miri suite as
-one job on each system, `chock run --ci miri`. Where the suite does not fit one CI job, split it
-into parts: `--miri-partition=K/N` runs part K of N, as nextest's `count:K/N` partition splits the
-tests. `--skip` leaves a slow gate out of the other job, so all jobs run at once:
+Where the suite does not fit one CI job, split it into parts: `--miri-partition=K/N` runs part K
+of N, as nextest's `count:K/N` partition splits the tests. Miri interprets the code of the system
+that `target` in `.chock/config.json` names on any host, so a Linux runner can run each system's
+parts, as chock's own [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) does. `--skip`
+leaves a slow gate out of the other job, so all jobs run at once:
 
 ```yaml
 - run: chock run --ci --skip=miri                                # every gate but miri
