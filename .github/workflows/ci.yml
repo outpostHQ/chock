@@ -376,6 +376,8 @@ jobs:
           path: |
             target/test-scratch/mutest-results-*
             target/test-scratch/mutest-journal-*
+            .chock/mutest-kills.json
+          include-hidden-files: true
           if-no-files-found: ignore
 
   # The Miri suite in 4 parts per OS, each on its own runner, for speed (owner, 2026-11-24). Miri
@@ -435,3 +437,11 @@ jobs:
       # One gate by name here: the job above runs every gate, and chock refuses a name it lacks.
       - name: The Miri suite
         run: chock run --ci miri --miri-partition=${{ matrix.part }}/4
+
+      - name: Keep each test's time, for .chock/part-times.json
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: miri-times-${{ matrix.system }}-${{ matrix.part }}
+          path: .chock/last-run.json
+          include-hidden-files: true

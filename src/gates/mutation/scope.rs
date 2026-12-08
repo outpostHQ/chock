@@ -12,7 +12,7 @@ use crate::run::{Ctx, Measurement};
 pub(super) fn of(ctx: &Ctx) -> Result<Option<Vec<String>>, String> {
     let named = by_name(ctx)?;
     if let Some(part) = ctx.scope.part {
-        return kept(ctx).map(|files| Some(parted(ctx, files, part)));
+        return kept(ctx).and_then(|files| parted(ctx, files, part).map(Some));
     }
     Ok(chosen(ctx, named).map(|files| {
         let kept = files.into_iter();
@@ -84,35 +84,16 @@ fn kept(ctx: &Ctx) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// The files of `part`: each file goes, largest first, to the part with the fewest lines so far,
-/// so the parts cost about the same and every file is in exactly one of them.
-fn parted(ctx: &Ctx, files: Vec<String>, part: Part) -> Vec<String> {
+/// The files of `part`, by the time this system's record holds for each, else by its lines.
+fn parted(ctx: &Ctx, files: Vec<String>, part: Part) -> Result<Vec<String>, String> {
     let lines = |file: &String| {
-        std::fs::read_to_string(ctx.root.join(file)).map_or(0, |text| text.lines().count())
+        let text = std::fs::read_to_string(ctx.root.join(file)).unwrap_or_default();
+        u64::try_from(text.lines().count()).unwrap_or(u64::MAX)
     };
-    let weighed = files.into_iter().map(|file| (lines(&file), file)).collect();
-    split(weighed, part)
-}
-
-/// The files of `part`, from each file with its weight.
-fn split(mut weighed: Vec<(usize, String)>, part: Part) -> Vec<String> {
-    weighed.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.cmp(y)));
-    let mut totals = vec![0_usize; usize::try_from(part.of).unwrap_or(1).max(1)];
-    let wanted = usize::try_from(part.index).unwrap_or(1).saturating_sub(1);
-    let mut files = Vec::new();
-    for (weight, file) in weighed {
-        // `totals` is never empty, so there is always a lightest part.
-        let lightest = (totals.iter_mut().enumerate()).min_by_key(|(at, total)| (**total, *at));
-        let mine = lightest.is_some_and(|(at, total)| {
-            *total = total.saturating_add(weight.max(1));
-            at == wanted
-        });
-        if mine {
-            files.push(file);
-        }
-    }
-    files.sort();
-    files
+    let name = crate::gates::tools::MUTEST.name;
+    let record = crate::run::parts::recorded(&ctx.root, name, crate::run::parts::system(None));
+    let sized = files.into_iter().map(|file| (lines(&file), file)).collect();
+    record.map(|record| crate::run::parts::of(sized, &record, part))
 }
 
 fn left_out(named: &[Unmutated], file: &str) -> bool {
@@ -255,55 +236,6 @@ mod tests {
         all.iter().map(ToString::to_string).collect()
     }
 
-    fn weighed(all: &[(usize, &str)]) -> Vec<(usize, String)> {
-        all.iter()
-            .map(|(n, file)| (*n, (*file).to_string()))
-            .collect()
-    }
-
-    /// Each file is in exactly one part, and the parts of a crate cost about the same.
-    #[test]
-    fn the_parts_of_a_partition_hold_every_file_once_and_weigh_about_the_same() {
-        let files = weighed(&[
-            (900, "src/a.rs"),
-            (100, "src/b.rs"),
-            (500, "src/c.rs"),
-            (400, "src/d.rs"),
-            (0, "src/e.rs"),
-            (300, "src/f.rs"),
-            (200, "src/g.rs"),
-        ]);
-        let parts: Vec<Vec<String>> = (1..=3)
-            .map(|index| split(files.clone(), Part { index, of: 3 }))
-            .collect();
-        let mut all: Vec<String> = parts.iter().flatten().cloned().collect();
-        all.sort();
-        let mut expected: Vec<String> = files.iter().map(|(_, file)| file.clone()).collect();
-        expected.sort();
-        assert_eq!(all, expected, "every file once, in no two parts");
-        assert_eq!(parts.first(), Some(&paths(&["src/a.rs"])));
-        // 900, 800 and 701 lines: a file of none still weighs one.
-        assert_eq!(
-            parts.get(1),
-            Some(&paths(&["src/b.rs", "src/c.rs", "src/g.rs"]))
-        );
-        assert_eq!(
-            parts.get(2),
-            Some(&paths(&["src/d.rs", "src/e.rs", "src/f.rs"]))
-        );
-        // The order the files arrive in does not move them between parts.
-        let mut turned = files;
-        turned.reverse();
-        assert_eq!(Some(&split(turned, Part { index: 2, of: 3 })), parts.get(1));
-        // More parts than files leaves the last parts empty, never a file out.
-        let one = weighed(&[(10, "src/a.rs")]);
-        assert_eq!(
-            split(one.clone(), Part { index: 1, of: 2 }),
-            paths(&["src/a.rs"])
-        );
-        assert_eq!(split(one, Part { index: 2, of: 2 }), Vec::<String>::new());
-    }
-
     /// A partition mutates its part of every source, less the files the project leaves out.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
@@ -327,6 +259,12 @@ mod tests {
         };
         assert_eq!(part(1), Ok(Some(paths(&["src/a.rs"]))));
         assert_eq!(part(2), Ok(Some(paths(&["src/c.rs"]))));
+        // A record where the short file takes longer turns the cut around. Mutant: lines alone.
+        let times = r#"{"src/a.rs": 10, "src/c.rs": 1000}"#;
+        let record = format!(r#"{{"mutest": {{"{}": {times}}}}}"#, std::env::consts::OS);
+        crate::testdir::put(&root, &[(crate::run::parts::FILE, &record)]);
+        assert_eq!(part(1), Ok(Some(paths(&["src/c.rs"]))));
+        assert_eq!(part(2), Ok(Some(paths(&["src/a.rs"]))));
     }
 
     #[test]

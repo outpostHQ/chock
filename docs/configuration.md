@@ -118,6 +118,7 @@ Each row holds these keys:
 | `operator`, `mutation` | the mutest operator, and the name mutest shows for the mutation |
 | `verdict` | `killed`, `survived` or `timed_out`; a crash counts as `killed` |
 | `tests` | each test that killed the mutation; always empty unless `mutest_exhaustive` is `true` |
+| `ms` | the milliseconds its tests took, each from start to result, process start included |
 | `body_sha256` | the SHA-256 of the function's text, from the line of its `fn` to its closing brace, in 64 lowercase hex digits, or `null` with `function` |
 
 An inline module and a function around a nested function are parts of the name too, as in

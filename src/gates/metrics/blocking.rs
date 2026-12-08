@@ -268,17 +268,17 @@ mod tests {
         assert!(!is_blocking_net(&[]));
     }
 
-    fn parts(segments: &[&str]) -> Vec<String> {
-        segments.iter().map(ToString::to_string).collect()
-    }
-
     #[test]
     fn is_blocking_net_classifies_every_arm_by_its_prefix_and_length() {
-        assert!(is_blocking_net(&parts(&["std", "net", "TcpStream"])));
-        assert!(!is_blocking_net(&parts(&["std", "io", "TcpStream"])));
-        assert!(is_blocking_net(&parts(&["net", "TcpStream"])));
-        assert!(!is_blocking_net(&parts(&["other", "TcpStream"])));
-        assert!(is_blocking_net(&parts(&["TcpStream"])));
-        assert!(!is_blocking_net(&parts(&["Other"])));
+        assert!(is_blocking_net(
+            &["std", "net", "TcpStream"].map(String::from)
+        ));
+        assert!(!is_blocking_net(
+            &["std", "io", "TcpStream"].map(String::from)
+        ));
+        assert!(is_blocking_net(&["net", "TcpStream"].map(String::from)));
+        assert!(!is_blocking_net(&["other", "TcpStream"].map(String::from)));
+        assert!(is_blocking_net(&["TcpStream"].map(String::from)));
+        assert!(!is_blocking_net(&["Other"].map(String::from)));
     }
 }

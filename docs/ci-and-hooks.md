@@ -222,7 +222,8 @@ it. Only `CHOCK_TIMEOUT` limits the whole run. At the end, chock prints one line
 the sum of the test times.
 
 Where the suite does not fit one CI job, split it into parts: `--miri-partition=K/N` runs part K
-of N, as nextest's `count:K/N` partition splits the tests. Miri interprets the code of the system
+of N, each test weighed by its time in `.chock/part-times.json` (the `tests_ms` of
+`.chock/last-run.json`), so the parts take about the same time. Miri interprets the code of the system
 that `target` in `.chock/config.json` names on any host, so a Linux runner can run each system's
 parts, as chock's own [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) does. `--skip`
 leaves a slow gate out of the other job, so all jobs run at once:

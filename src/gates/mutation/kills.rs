@@ -37,6 +37,8 @@ struct Row {
     mutation: String,
     verdict: &'static str,
     tests: Vec<String>,
+    /// The milliseconds its tests took, process start included, which a CI part's cut reads.
+    ms: u64,
     body_sha256: Option<String>,
 }
 
@@ -104,6 +106,7 @@ fn rows(root: &Path, kills: Vec<Kill>) -> Vec<Row> {
             mutation: kill.mutation,
             verdict: kill.verdict,
             tests: kill.tests,
+            ms: kill.ms,
         }
     };
     kills.into_iter().map(&mut row).collect()
@@ -148,6 +151,7 @@ mod tests {
             mutation: format!("change at {line}"),
             verdict,
             tests: vec![format!("tests::at_{line}")],
+            ms: 0,
         }
     }
 

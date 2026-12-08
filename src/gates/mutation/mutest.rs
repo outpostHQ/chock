@@ -254,7 +254,7 @@ fn accounted(ctx: &Ctx, out: &exec::Output, results: &Results) -> Result<(), Str
 }
 
 // `--isolate all`: even a safe mutation can abort, e.g. a `Default::default` that calls itself.
-// Mutants run in parallel, so survivors come from `results`, not the interleaved text.
+// Mutants run in parallel, so survivors and each test's time come from `results`, not the text.
 fn invocation<'a>(
     features: &'a [String],
     results: &'a str,
@@ -264,6 +264,8 @@ fn invocation<'a>(
     let mut argv = vec![
         "mutest",
         "run",
+        "-Z",
+        "write-json-eval-stream",
         "--call-graph-depth-limit",
         CALL_GRAPH_DEPTH,
         "--isolate",
@@ -1055,6 +1057,8 @@ mod tests {
             let mut argv = vec![
                 "mutest",
                 "run",
+                "-Z",
+                "write-json-eval-stream",
                 "--call-graph-depth-limit",
                 "3",
                 "--isolate",

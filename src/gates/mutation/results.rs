@@ -84,19 +84,23 @@ impl Results {
     }
 
     /// Each mutation the run evaluated, once, under the strongest verdict any target gave it, with
-    /// the tests that killed it where each test was read.
+    /// the tests that killed it where each test was read, and the time its tests took in all.
     pub(super) fn kills(&self) -> Result<Vec<Kill>, String> {
-        let mut joined: BTreeMap<Identity, (Mutation, Verdict, BTreeSet<String>)> = BTreeMap::new();
+        let mut joined: BTreeMap<Identity, Held> = BTreeMap::new();
         for evaluation in self.evaluations()? {
             let mutations = read(&evaluation.with_file_name("mutations.json"))?;
             let evaluated = read(&evaluation)?;
+            let took = took(&evaluation.with_file_name("evaluation.jsonl"));
             for (mutation, verdict, tests) in killed_in(&mutations, &evaluated, self.reads)? {
+                let spent = took.get(&mutation.id).copied().unwrap_or_default();
                 let identity = mutation.identity();
-                let held = joined
-                    .entry(identity)
-                    .or_insert((mutation, verdict, BTreeSet::new()));
+                let held =
+                    joined
+                        .entry(identity)
+                        .or_insert((mutation, verdict, BTreeSet::new(), 0));
                 held.1 = held.1.max(verdict);
                 held.2.extend(tests);
+                held.3 = held.3.saturating_add(spent);
             }
         }
         Ok(joined.into_values().filter_map(Kill::of).collect())
@@ -179,6 +183,38 @@ fn read(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
+/// A mutation across its targets: the strongest verdict, the tests that killed it, and the
+/// nanoseconds its tests took.
+type Held = (Mutation, Verdict, BTreeSet<String>, u64);
+
+/// A test of a mutation starting or ending, at a time in ns, in mutest's stream beside a target.
+#[derive(Deserialize)]
+struct Stream {
+    event: String,
+    time: u64,
+    mutation_id: u32,
+    test_name: String,
+}
+
+/// The nanoseconds each mutation's tests took, start to result with process start, from `path`.
+fn took(path: &Path) -> BTreeMap<u32, u64> {
+    let (mut started, mut took) = (BTreeMap::new(), BTreeMap::<u32, u64>::new());
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    for line in text
+        .lines()
+        .filter_map(|it| serde_json::from_str::<Stream>(it).ok())
+    {
+        let key = (line.mutation_id, line.test_name);
+        if line.event == "test_start" {
+            started.insert(key, line.time);
+        } else if let Some(start) = started.remove(&key) {
+            let total = took.entry(key.0).or_default();
+            *total = total.saturating_add(line.time.saturating_sub(start));
+        }
+    }
+    took
+}
+
 /// One mutation a run evaluated, under its strongest verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Kill {
@@ -192,11 +228,13 @@ pub(super) struct Kill {
     pub verdict: &'static str,
     /// The tests that detected it or made it crash, where each test was read.
     pub tests: Vec<String>,
+    /// The milliseconds its tests took, process start included; 0 where mutest wrote no stream.
+    pub ms: u64,
 }
 
 impl Kill {
     /// `None` for a mutation no test ran, which the run never evaluated.
-    fn of((mutation, verdict, tests): (Mutation, Verdict, BTreeSet<String>)) -> Option<Self> {
+    fn of((mutation, verdict, tests, ns): Held) -> Option<Self> {
         let verdict = match verdict {
             Verdict::NotRun => return None,
             Verdict::Undetected => "survived",
@@ -213,6 +251,7 @@ impl Kill {
             mutation: held.what,
             verdict,
             tests: tests.into_iter().collect(),
+            ms: ns / 1_000_000,
         })
     }
 }
@@ -874,8 +913,8 @@ mod tests {
         assert!(refused.contains("cannot remove mutest's"), "{refused}");
     }
 
-    /// Each evaluated mutation is one kill under its strongest verdict, survivors too, and names
-    /// its killers only where each test was read. Mutant: `Undetected => return None` drops survivors.
+    /// Each evaluated mutation is one kill, survivors too, naming killers only where each test was
+    /// read, with its tests' times summed over targets. Mutant: `Undetected => return None`.
     #[test]
     #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
     fn every_evaluated_mutation_is_one_kill_that_names_its_killers_only_where_each_test_was_read() {
@@ -898,6 +937,21 @@ mod tests {
             tested("D-T-.", &[("t::a", "D-T-."), ("t::b", "C....")]),
         );
         target("tests/x", tested("-D-..", &[("x::c", "-D-..")]));
+        // 5 ms in one target, 1 ms in the other; a result with no start adds none.
+        let lib = r#"{"format_version":1}
+{"event":"test_start","time":1000000,"mutation_id":1,"test_name":"t::a"}
+{"event":"test_result","time":6000000,"mutation_id":1,"test_name":"t::a"}
+{"event":"test_result","time":9000000,"mutation_id":3,"test_name":"t::a"}"#;
+        let x = r#"{"event":"test_start","time":0,"mutation_id":1,"test_name":"x::c"}
+{"event":"test_result","time":1000000,"mutation_id":1,"test_name":"x::c"}"#;
+        for (kind, stream) in [("lib", lib), ("tests/x", x)] {
+            let file = each
+                .directory
+                .join("fixture")
+                .join(kind)
+                .join("evaluation.jsonl");
+            std::fs::write(file, stream).unwrap();
+        }
         let index = |id: u32| usize::try_from(id).unwrap().saturating_sub(1);
         let kill = |id: u32, verdict: &'static str, tests: &[&str]| Kill {
             file: "src/a.rs".to_string(),
@@ -907,9 +961,13 @@ mod tests {
             mutation: format!("change {id}"),
             verdict,
             tests: tests.iter().map(ToString::to_string).collect(),
+            ms: 0,
         };
         let named = [
-            kill(1, "killed", &["t::a", "t::b"]),
+            Kill {
+                ms: 6,
+                ..kill(1, "killed", &["t::a", "t::b"])
+            },
             kill(2, "killed", &["x::c"]),
             kill(3, "timed_out", &[]),
             kill(4, "survived", &[]),

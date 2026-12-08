@@ -521,8 +521,9 @@ packages a change reaches by itself; [A fast push](ci-and-hooks.md#a-fast-push) 
 every other file. Its verdict answers for those files alone.
 
 `chock run mutest --mutest-partition=K/N` splits the files that the whole crate run mutates into N
-parts of about the same number of lines, and mutates only part K. Each file is in exactly one part,
-so N runs together mutate the whole crate. CI runs the N parts on separate runners at once.
+parts of about the same time by `.chock/part-times.json` (the `ms` of `.chock/mutest-kills.json`
+summed per file, else lines), and mutates only part K. Each file is in exactly one part, so N runs
+together mutate the whole crate. CI runs the N parts on separate runners at once.
 
 ## Output a finding points to
 

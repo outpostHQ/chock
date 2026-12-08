@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-08
+
+- **CI parts of about the same time:** `--mutest-partition` and `--miri-partition` weigh each file or
+  test by its time in `.chock/part-times.json`; each `.chock/mutest-kills.json` row gives its `ms`.
+
 ## [0.27.0] - 2026-12-08
 
 - **Newest tools:** cargo-crap 0.11.0 and cargo-llvm-cov 0.9.4. cargo-crap now gives code that

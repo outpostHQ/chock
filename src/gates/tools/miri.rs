@@ -43,17 +43,25 @@ impl Part {
         let (index, of) = text.split_once('/').ok_or_else(wrong)?;
         let index: u32 = index.parse().map_err(|_| wrong())?;
         let of: u32 = of.parse().map_err(|_| wrong())?;
-        if index == 0 || index > of {
-            return Err(wrong());
-        }
-        Ok(Self { index, of })
+        let part = (1..=of).contains(&index).then_some(Self { index, of });
+        part.ok_or_else(wrong)
     }
 }
 
 fn checked(ctx: &Ctx) -> Result<Outcome, String> {
     let prepared = asked(ctx).and_then(|asked| limited(ctx, &asked).map(|made| (asked, made)));
+    let ready = prepared.and_then(|made| timed(ctx).map(|cut| (made, cut)));
     let run = runner(ctx);
-    prepared.and_then(|(asked, (_limit, args))| suite(ctx, &asked, &args, &run))
+    ready.and_then(|((asked, (_limit, args)), cut)| suite(ctx, &asked, &args, &run, cut.as_ref()))
+}
+
+/// This run's part and the time the record holds for each test of the system it interprets.
+fn timed(ctx: &Ctx) -> Result<Option<groups::Cut>, String> {
+    let system = crate::run::parts::system(ctx.build_flag("--target"));
+    let times = || crate::run::parts::recorded(&ctx.root, GATE.name, system);
+    ctx.miri_part
+        .map(|part| times().map(|held| (part, held)))
+        .transpose()
 }
 
 /// How the suite runs one cargo command under miri, on the nightly the project pins.
@@ -108,6 +116,7 @@ fn suite(
     asked: &[String],
     args: &[String],
     run: &Interpret<'_>,
+    cut: Option<&groups::Cut>,
 ) -> Result<Outcome, String> {
     let started = std::time::Instant::now();
     let listed = run(&groups::listing(args), exec::deadline())
@@ -121,6 +130,7 @@ fn suite(
             &run(args, exec::deadline()).map_err(|failed| advice(&failed))?,
         );
     };
+    let grouped = groups::parted(grouped, cut);
     let recorded = crate::run::recorded_tests(&ctx.root, GATE.name);
     let (lanes, built) = (
         groups::slowest_first(&grouped, &recorded),
@@ -671,8 +681,21 @@ mod tests {
         };
         let args = invocation(&crate::project::config::Scope::default(), &[]);
         let ctx = Ctx::at(Path::new("/w"));
-        let outcome = suite(&ctx, &[], &args, &run);
+        let outcome = suite(&ctx, &[], &args, &run, None);
         (outcome, asked.into_inner().unwrap())
+    }
+
+    /// A part takes the times of the system its target names; a whole run takes none.
+    #[test]
+    #[cfg_attr(all(miri, windows), ignore = "Miri cannot make a directory on Windows")]
+    fn a_part_takes_the_times_of_the_system_its_target_names() {
+        let times = r#"{"miri": {"windows": {"chock t": 5}}}"#;
+        let root = crate::testdir::tree("miri-timed", &[(crate::run::parts::FILE, times)]);
+        let mut ctx = Ctx::at(&root).building(&["--target", "x86_64-pc-windows-msvc"]);
+        assert_eq!(timed(&ctx), Ok(None));
+        ctx.miri_part = Some(Part { index: 1, of: 2 });
+        let held = [("chock t".to_string(), 5)].into();
+        assert_eq!(timed(&ctx), Ok(Some((Part { index: 1, of: 2 }, held))));
     }
 
     /// The findings of a suite that ended and failed, each rendered.

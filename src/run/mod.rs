@@ -10,6 +10,7 @@ mod compare;
 mod context;
 mod lanes;
 mod measurement;
+pub(crate) mod parts;
 pub(crate) mod workers;
 pub use context::{
     Coverage, Ctx, Host, LCOV, Reach, Runner, Scope, coverage_for, default_coverage,

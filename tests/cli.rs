@@ -1875,7 +1875,7 @@ case "$*" in
   --version) printf 'cargo 1.98.1\n'; exit 0 ;;
   'mutest --version') printf 'cargo-mutest fixture\n'; exit 0 ;;
   'mutest run --help') printf '      --require-progress\n'; exit 0 ;;
-  'mutest run --call-graph-depth-limit 3 --isolate all --parallel-mutants --metadata-out-root-dir='*) ;;
+  'mutest run -Z write-json-eval-stream --call-graph-depth-limit 3 --isolate all --parallel-mutants --metadata-out-root-dir='*) ;;
   'metadata --no-deps --format-version 1') printf '%s\n' '{"workspace_default_members":["fixture"],"packages":[{"id":"fixture","name":"fixture","targets":[{"name":"fixture","kind":["lib"],"test":true},{"name":"commands","kind":["test"],"test":true}]}]}'; exit 0 ;;
   *) printf 'unexpected invocation\n' >&2; exit 1 ;;
 esac

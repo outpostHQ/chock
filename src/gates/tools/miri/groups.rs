@@ -1,9 +1,10 @@
 //! The suite in groups of tests, one interpreter to a group: each interpreter compiles the crate
 //! again before its first test, so one to a test spent most of the run compiling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::Part;
 use crate::exec;
 
 /// Tests one interpreter runs: enough that its compile is a small share, few enough to spread.
@@ -22,13 +23,13 @@ pub(super) struct Group {
     tests: Vec<String>,
 }
 
-/// nextest's list in JSON from the run's own arguments, so the list holds the tests the run would.
+/// nextest's list in JSON from the run's own arguments, less the part, which chock cuts by time.
 pub(super) fn listing(args: &[String]) -> Vec<String> {
-    let mut list: Vec<String> = args
-        .iter()
-        .filter(|arg| !["--no-tests=fail", "--no-fail-fast"].contains(&arg.as_str()))
-        .cloned()
-        .collect();
+    let run_only = |arg: &&String| {
+        ["--no-tests=fail", "--no-fail-fast"].contains(&arg.as_str())
+            || arg.starts_with("--partition=")
+    };
+    let mut list: Vec<String> = args.iter().filter(|arg| !run_only(arg)).cloned().collect();
     // The run `invocation` asks for always names `run`, and the list takes its place.
     let verb = list.iter_mut().find(|arg| *arg == "run");
     *verb.unwrap_or(&mut String::new()) = "list".to_string();
@@ -64,19 +65,65 @@ pub(super) fn grouped(json: &str) -> Option<Vec<Group>> {
         if tests.is_empty() {
             continue;
         }
-        let (target, count) = (
-            Arc::<[String]>::from(target?),
-            tests.len().div_ceil(PER_GROUP),
-        );
-        let binary = Arc::<str>::from(binary);
-        let dealt = (0..count).map(|first| tests.iter().skip(first).step_by(count).cloned());
-        groups.extend(dealt.map(|tests| Group {
-            binary: Arc::clone(&binary),
-            target: Arc::clone(&target),
-            tests: tests.collect(),
-        }));
+        groups.extend(dealt(binary.into(), target?.into(), tests));
     }
     (!groups.is_empty()).then_some(groups)
+}
+
+/// One binary's tests, at most `PER_GROUP` to a group, each group every n-th test.
+fn dealt(
+    binary: Arc<str>,
+    target: Arc<[String]>,
+    tests: Vec<String>,
+) -> impl Iterator<Item = Group> {
+    let count = tests.len().div_ceil(PER_GROUP);
+    (0..count).map(move |first| Group {
+        binary: Arc::clone(&binary),
+        target: Arc::clone(&target),
+        tests: tests.iter().skip(first).step_by(count).cloned().collect(),
+    })
+}
+
+/// A part of the suite, and each test's time on record.
+pub(super) type Cut = (Part, crate::run::parts::Held);
+
+/// The groups of the part `cut` names, every test weighed by its time, dealt again; all without one.
+pub(super) fn parted(groups: Vec<Group>, cut: Option<&Cut>) -> Vec<Group> {
+    let Some((part, record)) = cut else {
+        return groups;
+    };
+    let each = groups
+        .iter()
+        .flat_map(|group| group.tests.iter().map(|test| (1, key(&group.binary, test))));
+    let mine: BTreeSet<String> = crate::run::parts::of(each.collect(), record, *part)
+        .into_iter()
+        .collect();
+    let mut kept: BTreeMap<Arc<str>, Group> = BTreeMap::new();
+    for Group {
+        binary,
+        target,
+        tests,
+    } in groups
+    {
+        let ours: Vec<String> = tests
+            .into_iter()
+            .filter(|test| mine.contains(&key(&binary, test)))
+            .collect();
+        let tests = Vec::new();
+        kept.entry(Arc::clone(&binary))
+            .or_insert(Group {
+                binary,
+                target,
+                tests,
+            })
+            .tests
+            .extend(ours);
+    }
+    let regrouped = kept.into_values().map(|mut all| {
+        all.tests.sort();
+        dealt(all.binary, all.target, all.tests)
+    });
+    regrouped.flatten().collect()
 }
 
 /// The cargo arguments that pick a binary; `None` for a kind cargo has no flag for.
@@ -279,16 +326,34 @@ mod tests {
         }
     }
 
+    /// The list holds the whole suite, since chock cuts the part by time.
     #[test]
     fn the_list_is_asked_with_the_runs_own_selection_and_a_feature_named_run_is_kept() {
-        let partition = "--features run --partition=count:2/6";
-        let run = words(&format!(
-            "+nightly miri nextest run --no-tests=fail --no-fail-fast {partition}"
-        ));
-        let list = words(&format!(
-            "+nightly miri nextest list {partition} --message-format=json"
-        ));
+        let run = words(
+            "+nightly miri nextest run --no-tests=fail --no-fail-fast --features run \
+             --partition=count:2/6",
+        );
+        let list = words("+nightly miri nextest list --features run --message-format=json");
         assert_eq!(listing(&run), list);
+    }
+
+    /// A part holds the tests its times give it, dealt into each binary's groups again. Mutant:
+    /// every test weighs one, so the slow test shares its part.
+    #[test]
+    fn a_part_holds_the_tests_its_times_give_it_dealt_into_groups_again() {
+        let groups = vec![group("a", "quick slow"), group("b", "one two")];
+        let times = [
+            ("a slow", 900),
+            ("a quick", 10),
+            ("b one", 10),
+            ("b two", 10),
+        ];
+        let record: BTreeMap<String, u64> = times.map(|(test, ms)| (test.to_string(), ms)).into();
+        let cut = |index| Some((Part { index, of: 2 }, record.clone()));
+        let part = |index| parted(groups.clone(), cut(index).as_ref());
+        assert_eq!(part(1), [group("a", "slow")]);
+        assert_eq!(part(2), [group("a", "quick"), group("b", "one two")]);
+        assert_eq!(parted(groups.clone(), None), groups, "the whole suite");
     }
 
     fn suite(kind: &str, cases: &str) -> String {
